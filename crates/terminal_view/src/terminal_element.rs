@@ -28,7 +28,7 @@ use std::sync::Arc;
 use gpui::{
     AbsoluteLength, App, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId, Entity,
     FocusHandle, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId, HighlightStyle,
-    Hitbox, Hsla, InputHandler, InspectorElementId, InteractiveElement, Interactivity, IntoElement,
+    Hitbox, Hsla, InputHandler, InspectorElementId, InteractiveElement, Interactivity,
     LayoutId, Length, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point as GpuiPoint, ShapedLine, SharedString, StatefulInteractiveElement,
     StrikethroughStyle, TextRun, TextStyle, UTF16Selection, UnderlineStyle, WhiteSpace, Window,
@@ -1653,14 +1653,6 @@ impl Element for TerminalElement {
                 },
             );
         });
-    }
-}
-
-impl IntoElement for TerminalElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
