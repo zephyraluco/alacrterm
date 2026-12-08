@@ -567,29 +567,23 @@ fn open_unsaved_dialog(
             .child(div().text_sm().child(message))
             .footer(
                 DialogFooter::new()
-                    .child(
-                        Button::new("preview-close-discard")
-                            .label("丢弃")
-                            .on_click({
-                                let discard = discard.clone();
-                                move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    let Some(preview) = discard.upgrade() else {
-                                        return;
-                                    };
-                                    preview.update(cx, |this, cx| match scope {
-                                        UnsavedScope::Tab(id) => {
-                                            if let Some(ix) =
-                                                this.tabs.iter().position(|tab| tab.id == id)
-                                            {
-                                                this.close_tab(ix, window, cx);
-                                            }
-                                        }
-                                        UnsavedScope::Window => window.remove_window(),
-                                    });
+                    .child(Button::new("preview-close-discard").label("丢弃").on_click(
+                        move |_, window, cx| {
+                            window.close_dialog(cx);
+                            let Some(preview) = discard.upgrade() else {
+                                return;
+                            };
+                            preview.update(cx, |this, cx| match scope {
+                                UnsavedScope::Tab(id) => {
+                                    if let Some(ix) = this.tabs.iter().position(|tab| tab.id == id)
+                                    {
+                                        this.close_tab(ix, window, cx);
+                                    }
                                 }
-                            }),
-                    )
+                                UnsavedScope::Window => window.remove_window(),
+                            });
+                        },
+                    ))
                     .child(
                         Button::new("preview-close-cancel")
                             .label("取消")

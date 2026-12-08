@@ -4,6 +4,8 @@ members = [
     "crates/terminal",
     "crates/alacrterm",
     "crates/terminal_view",
+    "crates/completion",
+    "crates/shell_integration",
     "crates/util",
     "crates/ssh",
     "crates/settings",
@@ -15,18 +17,26 @@ members = [
 ]
 
 [workspace.package]
+version = "0.1.5"
 publish = false
 edition = "2024"
+
+[workspace.lints.clippy]
+redundant_clone = "warn"
+manual_while_let_some = "warn"
 
 [workspace.dependencies]
 terminal = { path = "crates/terminal" }
 terminal_view = { path = "crates/terminal_view" }
+completion = { path = "crates/completion" }
+shell_integration = { path = "crates/shell_integration" }
 util = { path = "crates/util" }
 ssh = { path = "crates/ssh" }
 settings = { path = "crates/settings" }
 platform = { path = "crates/platform" }
 session = { path = "crates/session" }
 transfer = { path = "crates/transfer" }
+updater = { path = "crates/updater" }
 
 # alacrterm 使用 zed git 上的 gpui；这里换成 gpui-kit 同款的 gpui-pre（lib 名即 gpui，代码零改动）
 gpui = { version = "0.3", package = "gpui-pre" }
@@ -34,29 +44,34 @@ gpui-kit = { git = "https://github.com/longbridge/gpui-kit", default-features = 
 
 alacritty_terminal = "0.26"
 anyhow = "1.0"
+async-channel = "2.5"
+cc = "1"
 rust-embed = { version = "8", features = ["include-exclude"] }
 libc = "0.2"
 log = "0.4"
+notify = "8.2"
 tracing = "0.1"
+russh = { version = "0.63", default-features = false, features = ["ring", "flate2"] }
+russh-sftp = "3.0.0"
+semver = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.11"
+similar = "2.7"
+tempfile = "3"
 thiserror = "2.0"
+tokio = "1"
 sysinfo = "0.39"
 schemars = "1"
 url = "2.2"
-parking_lot = "0.13"
+parking_lot = "0.12"
 percent-encoding = "2.3"
 futures = "0.3.32"
-itertools = "0.15.0"
+itertools = "0.14"
 regex = "1.5"
 dirs = "7.0"
-globset = "0.4"
-dunce = "1.0"
 shlex = "2.0"
 which = "8.0"
-nix = { version = "0.32", features = ["user"] }
-tendril = "0.5"
-pretty_assertions = "1"
 
 # [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

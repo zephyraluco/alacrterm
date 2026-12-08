@@ -294,7 +294,7 @@ impl AppRoot {
     }
 }
 
-/// 侧边栏内容：两种视图的行，统一交给 [`crate::components::Sidebar`]。
+/// 侧边栏内容：两种视图的行，统一交给 [`crate::components::SidebarList`]。
 #[derive(Clone)]
 enum SidebarContent {
     Sessions(sessions::SessionsItem),

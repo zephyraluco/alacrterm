@@ -149,7 +149,7 @@ mod tests {
         let mut book = TransferBook::default();
         let cancel = CancelToken::default();
         let source = SshFs::new(ssh::SshParams::new("example.test", 22, "user"));
-        let first = book.start(source.clone(), "first".into(), cancel.clone());
+        let first = book.start(source.clone(), "first".into(), cancel);
         book.cancel(first);
         assert!(book.transfer(first).unwrap().cancelling);
         assert_eq!(book.active_count(), 1);

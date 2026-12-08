@@ -181,7 +181,7 @@ fn verify_cancellable(path: &Path, asset: &Asset, cancel: &AtomicBool) -> Result
         }
         hasher.update(&buffer[..count]);
     }
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = crate::hex_lower(&hasher.finalize());
     ensure!(
         digest.eq_ignore_ascii_case(&asset.sha256),
         "安装包 SHA-256 校验失败"
@@ -257,7 +257,7 @@ mod tests {
                 asset: Asset {
                     url: format!("http://{address}/app.deb"),
                     size: 6,
-                    sha256: format!("{:x}", Sha256::digest(b"abcdef")),
+                    sha256: crate::hex_lower(&Sha256::digest(b"abcdef")),
                     kind: PackageKind::Deb,
                 },
             };
@@ -288,7 +288,7 @@ mod tests {
             stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 2-5/6\r\nConnection: close\r\n\r\ncdef").unwrap();
         });
         let temp = tempfile::tempdir().unwrap();
-        let digest = format!("{:x}", Sha256::digest(b"abcdef"));
+        let digest = crate::hex_lower(&Sha256::digest(b"abcdef"));
         let part = temp
             .path()
             .join(format!("alacrterm-0.2.0-{}.deb.part", &digest[..16]));
@@ -332,7 +332,7 @@ mod tests {
         let asset = Asset {
             url: "https://example.com/app.deb".into(),
             size: 3,
-            sha256: format!("{:x}", Sha256::digest(b"abc")),
+            sha256: crate::hex_lower(&Sha256::digest(b"abc")),
             kind: PackageKind::Deb,
         };
         assert!(verify(&path, &asset).is_ok());

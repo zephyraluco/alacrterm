@@ -41,3 +41,12 @@ pub fn data_dir() -> Result<PathBuf> {
         .context("找不到用户数据目录")?
         .join("Alacrterm/updates"))
 }
+
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}

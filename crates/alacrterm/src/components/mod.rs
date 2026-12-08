@@ -2,4 +2,4 @@
 
 mod sidebar;
 
-pub(crate) use sidebar::{Sidebar, SidebarRow};
+pub(crate) use sidebar::{SidebarList, SidebarRow};

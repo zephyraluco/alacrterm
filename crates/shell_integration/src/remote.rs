@@ -25,21 +25,21 @@ fn installation(version: &str, scripts: ShellIntegration, shells_file: &str) -> 
     format!(
         "sh -c {} -- {} {} {} {} \"$SHELL\" \"${{ZDOTDIR:-$HOME}}\" {}",
         quote(&lf(include_str!(
-            "../../../../scripts/shell_integration/install.sh"
+            "../../../scripts/shell_integration/install.sh"
         ))),
         quote(version),
         quote(&lf(&format!(
             "{}\n{}",
-            include_str!("../../../../scripts/shell_integration/history.sh"),
+            include_str!("../../../scripts/shell_integration/history.sh"),
             scripts.bash
         ))),
         quote(&lf(&format!(
             "{}\n{}",
-            include_str!("../../../../scripts/shell_integration/history.sh"),
+            include_str!("../../../scripts/shell_integration/history.sh"),
             scripts.zsh
         ))),
         quote(&lf(include_str!(
-            "../../../../scripts/shell_integration/loader.sh"
+            "../../../scripts/shell_integration/loader.sh"
         ))),
         quote(shells_file)
     )
@@ -215,7 +215,7 @@ mod tests {
                 std::fs::read_to_string(dir.join("bash.sh")).unwrap(),
                 format!(
                     "{}\n# updated\n",
-                    include_str!("../../../../scripts/shell_integration/history.sh")
+                    include_str!("../../../scripts/shell_integration/history.sh")
                 )
             );
             assert_eq!(
@@ -236,7 +236,7 @@ mod tests {
                 std::fs::read_to_string(dir.join("bash.sh")).unwrap(),
                 format!(
                     "{}\n# updated\n",
-                    include_str!("../../../../scripts/shell_integration/history.sh")
+                    include_str!("../../../scripts/shell_integration/history.sh")
                 )
             );
         }

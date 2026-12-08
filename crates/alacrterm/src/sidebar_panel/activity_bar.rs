@@ -18,7 +18,7 @@ use super::files::FilesState;
 use super::{Sidebar, SidebarContent, SidebarView};
 use crate::actions::{NewFolder, NewSession};
 use crate::assets::IconName;
-use crate::components::Sidebar as SidebarPanel;
+use crate::components::SidebarList;
 use crate::dialog::name::open_name_dialog;
 use crate::status_bar::{STATUS_BAR_ITEM_HEIGHT, new_status_bar};
 
@@ -90,7 +90,7 @@ pub(super) fn panel(sidebar: &mut Sidebar, cx: &mut Context<Sidebar>) -> AnyElem
             .collect(),
     };
 
-    let panel = SidebarPanel::new(SharedString::from(format!("sidebar-{}", active.id())))
+    let panel = SidebarList::new(SharedString::from(format!("sidebar-{}", active.id())))
         .header(sidebar.render_header(cx))
         // 工具栏只有「文件管理器」有（「会话」那条没有:它那一栏的动作在右键菜单里）。
         .toolbar(match active {
@@ -279,8 +279,7 @@ fn files_toolbar(files: Entity<FilesState>, cx: &mut Context<Sidebar>) -> AnyEle
     // ---- 重命名 ----
 
     let rename = {
-        let files = files.clone();
-        let label = status.selected.clone();
+        let label = status.selected;
         tool_button(
             "files-rename",
             IconName::CaseSensitive,
@@ -355,7 +354,7 @@ fn separator(color: &Hsla) -> AnyElement {
 /// 内部的 `ExternalPaths` 拖拽(见 `gpui_pre::window` 的 `FileDropEvent`),所以只要
 /// `.on_drop::<ExternalPaths>`;落到哪个目录由 `FilesState::upload_target_dir` 决定
 /// (选中项 ⇒ 它所在的目录,没选中 ⇒ 当前根目录)。
-fn files_panel(panel: SidebarPanel<SidebarContent>, files: Entity<FilesState>) -> AnyElement {
+fn files_panel(panel: SidebarList<SidebarContent>, files: Entity<FilesState>) -> AnyElement {
     let drop_target = files.clone();
     let upload_target = files.clone();
     let folder_target = files.clone();

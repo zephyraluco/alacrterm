@@ -19,8 +19,8 @@ ET.register_namespace('sparkle', SPARKLE)
 
 
 def version_for_tag(tag):
-    with (ROOT / 'crates/alacrterm/Cargo.toml').open('rb') as source:
-        version = tomllib.load(source)['package']['version']
+    with (ROOT / 'Cargo.toml').open('rb') as source:
+        version = tomllib.load(source)['workspace']['package']['version']
     if tag != f'v{version}' or not re.fullmatch(r'\d+\.\d+\.\d+', version):
         raise ValueError('Release tag must match the stable Cargo version: v<major>.<minor>.<patch>')
     return version

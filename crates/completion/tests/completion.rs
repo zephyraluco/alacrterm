@@ -1,5 +1,5 @@
-use alacrterm::completion::CompletionEngine;
-use alacrterm::completion::path_suggestions::PathQuery;
+use completion::CompletionEngine;
+use completion::path_suggestions::PathQuery;
 use std::sync::Arc;
 use terminal::PromptEvent;
 use terminal_view::SuggestionModel as Suggestions;
@@ -187,12 +187,10 @@ mod behavior {
         }
         state.refresh(false);
         let query = path_query(&state).unwrap();
-        state.merge_candidates(query.candidates(vec![
-            alacrterm::completion::path_suggestions::Entry {
-                name: "sample file".into(),
-                directory: false,
-            },
-        ]));
+        state.merge_candidates(query.candidates(vec![completion::path_suggestions::Entry {
+            name: "sample file".into(),
+            directory: false,
+        }]));
         let edit = state.accept().unwrap();
         assert_eq!(state.text, "cat sample\\ file other");
         assert!(!edit.contains('\n'));
@@ -380,11 +378,11 @@ mod cached_sessions {
         state.refresh(false);
         let query = path_query(&state).unwrap();
         state.merge_candidates(query.candidates(vec![
-            alacrterm::completion::path_suggestions::Entry {
+            completion::path_suggestions::Entry {
                 name: "alpha.txt".into(),
                 directory: false,
             },
-            alacrterm::completion::path_suggestions::Entry {
+            completion::path_suggestions::Entry {
                 name: "apple.txt".into(),
                 directory: false,
             },

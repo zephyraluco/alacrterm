@@ -3,14 +3,14 @@
 #[path = "../../ssh/examples/local_server.rs"]
 mod local_server;
 
-#[cfg(unix)]
-use alacrterm::shell_integration::VERSION;
-#[cfg(unix)]
-use alacrterm::shell_integration::protocol::decode;
-use alacrterm::shell_integration::remote::RemoteIntegration;
 use futures::StreamExt as _;
 #[cfg(unix)]
 use local_server::{BANNER, PASSWORD, PROMPT};
+#[cfg(unix)]
+use shell_integration::VERSION;
+#[cfg(unix)]
+use shell_integration::protocol::decode;
+use shell_integration::remote::RemoteIntegration;
 use ssh::{HostKeyDecision, HostKeyPolicy, SshEvent, SshParams, SshSession, SshSize};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 fn temp_known_hosts(name: &str) -> PathBuf {

@@ -4,12 +4,14 @@ Alacrterm 是基于 Rust、GPUI 和 gpui-kit 的桌面终端，支持本地 Shel
 
 ## 模块与依赖
 
-工作区包含 11 个 crate。应用层负责组装能力与交互策略，下层不依赖应用入口。
+工作区包含 13 个 crate。应用层负责组装能力与交互策略，下层不依赖应用入口。
 
 | Crate | 职责与主要入口 |
 | --- | --- |
-| `alacrterm` | `main.rs` 启动与 `AppRoot`；窗口、Dock 布局、侧边栏、对话框、配置适配、补全提供器、升级 UI |
+| `alacrterm` | `main.rs` 启动与 `AppRoot`；窗口、Dock 布局、侧边栏、对话框、配置适配、升级 UI |
 | `terminal_view` | `TerminalView` 的输入、焦点、IME、补全交互；`TerminalElement` 的网格布局与绘制 |
+| `completion` | 无 UI 的补全提供器、路径/项目/历史候选与排序策略、每格缓存 |
+| `shell_integration` | 本地与远端 Shell 集成脚本、安装策略及自定义 OSC 协议解码 |
 | `terminal` | `Terminal` 实体、模拟器状态、本地 PTY/SSH 后端适配、协议事件、目录和命令状态 |
 | `ssh` | russh 连接、认证、主机密钥、远端 PTY、辅助命令连接、SFTP 和 X11 信道 |
 | `settings` | 无 UI 的配置模型、校验、路径选择、偏好持久化、按键与配色解析 |
@@ -44,7 +46,7 @@ flowchart TD
 
 ## 布局、标签与焦点
 
-- `main.rs` 组装标题栏、左右面板、中央终端区及全局底部状态栏。`status_bar.rs` 承载面板切换和当前会话相关操作。
+- `lib.rs` / `main.rs` 组装标题栏、左右面板、中央终端区及全局底部状态栏。`sidebar_panel/activity_bar.rs` 承载面板切换和当前会话相关操作，`status_bar.rs` 提供主窗口与预览窗口共用的状态栏布局。
 - gpui-kit 的 `DockArea` / `TabGroup` 管理终端标签组与停靠分屏；`tab_bar.rs` 提供应用自己的标签栏外观、拖动、工具栏与焦点策略。
 - `terminal_panel.rs` 的 `TabPane` 管理标签内容和终端视图；`pane_layout.rs` 另有标签内部的二叉分屏树。Dock 标签组与标签内部格子是两个层级，不能用同一个索引或焦点状态代替。
 - 标签栏工具只在当前活动组显示。点击 `+` 打开 gpui-kit 菜单，可选择本地终端或保存的会话；菜单展开时保留该组的工具栏，避免菜单抢走焦点后入口消失。选择完成时才设置新终端的目标组。
@@ -209,7 +211,7 @@ GitHub Repository Secrets：
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked -p alacrterm -p terminal_view -p updater -p alacrterm-update-helper -p util -p settings -p session -p transfer -p platform
+cargo test --locked -p alacrterm -p terminal -p terminal_view -p completion -p shell_integration -p updater -p alacrterm-update-helper -p util -p settings -p session -p transfer -p platform
 cargo test --locked -p ssh --lib --test roundtrip
 python -m unittest discover -s scripts/test -p 'test_*.py'
 bash scripts/test/test_sparkle_state.sh

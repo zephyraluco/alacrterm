@@ -86,4 +86,5 @@ fn main() {
             .expect("failed to open window");
         });
     platform::shutdown_wayx();
+    drop(logging);
 }

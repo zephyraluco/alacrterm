@@ -176,7 +176,10 @@ impl AppRoot {
         let handler = target
             .is_ssh()
             .then(|| host_key::host_key_prompt_handler(root));
-        let options = crate::shell_integration::launch_options(settings.suggestions);
+        let options = crate::shell_integration::launch_options(
+            settings.suggestions,
+            Some(Arc::new(crate::x11::WayxTarget)),
+        );
         let view = cx.new(|cx| {
             let mut view = TerminalView::new(
                 working_directory,
@@ -373,7 +376,7 @@ impl AppRoot {
             cx.notify();
             return;
         };
-        let panel = panel_handle(tab.clone()).panel_id(cx);
+        let panel = panel_handle(tab).panel_id(cx);
         let slot = group
             .read(cx)
             .panels()
@@ -588,7 +591,10 @@ impl TabPane {
 
     /// 把渲染参数推给本页所有格子。
     pub(crate) fn set_render_settings(&mut self, settings: Arc<RenderSettings>, cx: &mut App) {
-        let options = crate::shell_integration::launch_options(settings.suggestions);
+        let options = crate::shell_integration::launch_options(
+            settings.suggestions,
+            Some(Arc::new(crate::x11::WayxTarget)),
+        );
         for view in &self.panes {
             view.update(cx, |view, cx| {
                 view.set_launch_options(options.clone(), cx);

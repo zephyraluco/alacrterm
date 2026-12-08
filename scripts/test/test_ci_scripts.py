@@ -17,8 +17,8 @@ class WorkflowScriptTests(unittest.TestCase):
             'MINISIGN_SECRET_KEY', 'SPARKLE_PRIVATE_KEY',
         ]
         env = dict.fromkeys(required, 'fixture')
-        with (ROOT / 'crates/alacrterm/Cargo.toml').open('rb') as source:
-            version = tomllib.load(source)['package']['version']
+        with (ROOT / 'Cargo.toml').open('rb') as source:
+            version = tomllib.load(source)['workspace']['package']['version']
         env['RELEASE_TAG'] = f'v{version}'
         script = ROOT / 'scripts/packaging/validate_release.py'
         with patch.dict(os.environ, env, clear=True):

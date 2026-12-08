@@ -116,7 +116,10 @@ fn installation_lock(data: &Path, executable: &Path) -> Result<InstallationLock>
         .to_string_lossy()
         .replace('/', "\\")
         .to_ascii_lowercase();
-    let name = format!("install-{:x}.lock", Sha256::digest(identity.as_bytes()));
+    let name = format!(
+        "install-{}.lock",
+        crate::hex_lower(&Sha256::digest(identity.as_bytes()))
+    );
     std::fs::create_dir_all(data)?;
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -399,7 +402,7 @@ mod tests {
         let manifest = serde_json::json!({
             "schema": 1, "channel": "stable", "version": "0.2.0", "notes": "test",
             "assets": { "windows-x64": { "url": "https://example.com/setup.exe", "size": 9,
-                "sha256": format!("{:x}", Sha256::digest(b"installer")), "kind": "exe" } }
+                "sha256": crate::hex_lower(&Sha256::digest(b"installer")), "kind": "exe" } }
         })
         .to_string();
         let key = minisign::KeyPair::generate_unencrypted_keypair().unwrap();

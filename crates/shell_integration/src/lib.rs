@@ -15,8 +15,8 @@ struct Scripts {
 }
 fn scripts() -> Scripts {
     Scripts {
-        bash: include_str!("../../../../scripts/shell_integration/bash.sh"),
-        zsh: include_str!("../../../../scripts/shell_integration/zsh.zsh"),
+        bash: include_str!("../../../scripts/shell_integration/bash.sh"),
+        zsh: include_str!("../../../scripts/shell_integration/zsh.zsh"),
     }
 }
 
@@ -43,16 +43,16 @@ impl LocalSessionSetup for LocalIntegration {
     }
 }
 
-/// 组装一个会话的启动配置（shell 集成、WayX X11 转发与 OSC 解析）。
-///
-/// 对 `lib` 目标公开，是因为库只导出模块给 `tests/` 使用，没有内部调用者；
-/// 真正的调用点在二进制的 `terminal_panel`。
-pub fn launch_options(settings: settings::SuggestionSettings) -> LaunchOptions {
+/// 组装一个会话的启动配置（shell 集成、X11 转发目标与 OSC 解析）。
+pub fn launch_options(
+    settings: settings::SuggestionSettings,
+    ssh_x11: Option<Arc<dyn ssh::X11Target>>,
+) -> LaunchOptions {
     let enabled = std::env::var_os("ALACRTERM_SHELL_INTEGRATION").as_deref()
         != Some(std::ffi::OsStr::new("0"));
     let history_enabled = settings.enabled && settings.history;
     LaunchOptions {
-        ssh_x11: Some(Arc::new(crate::x11::WayxTarget)),
+        ssh_x11,
         local_setup: enabled
             .then(|| Arc::new(LocalIntegration { history_enabled }) as Arc<dyn LocalSessionSetup>),
         ssh_setup: (enabled && settings.remote_integration).then(|| {

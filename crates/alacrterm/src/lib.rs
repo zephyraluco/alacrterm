@@ -13,7 +13,7 @@
 
 mod actions;
 pub mod assets;
-pub mod completion;
+pub use completion;
 mod components;
 pub mod config;
 mod dialog;
@@ -28,7 +28,7 @@ mod pane_layout;
 pub mod preview_cache;
 mod resource_registry;
 mod settings_window;
-pub mod shell_integration;
+pub use shell_integration;
 mod sidebar_panel;
 mod status_bar;
 mod system_icons;

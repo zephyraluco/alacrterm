@@ -357,7 +357,7 @@ impl FilesState {
                 .capture_action(completion_action::<MoveUp>(state.clone(), "up"))
                 .capture_action(completion_action::<MoveDown>(state.clone(), "down"))
                 .capture_action(completion_action::<Escape>(state.clone(), "escape"))
-                .capture_action(completion_action::<IndentInline>(state.clone(), "tab"))
+                .capture_action(completion_action::<IndentInline>(state, "tab"))
                 .child(
                     Input::new(&self.path_input)
                         .cleanable(false)

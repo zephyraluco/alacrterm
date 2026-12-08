@@ -379,7 +379,7 @@ impl AppRoot {
             });
         });
 
-        let font_reset_root = root.clone();
+        let font_reset_root = root;
         cx.on_action(move |_: &ResetFontSize, cx: &mut App| {
             crate::settings_window::update_render(&font_reset_root, cx, |settings| {
                 settings.font_size = RenderSettings::default().font_size;

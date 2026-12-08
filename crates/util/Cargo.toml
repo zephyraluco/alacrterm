@@ -1,48 +1,48 @@
 [package]
 name = "util"
-version = "0.1.5"
+version.workspace = true
 edition.workspace = true
-publish = false
+publish.workspace = true
 license = "Apache-2.0"
 description = "General-purpose path, shell, formatting and file cache utilities"
 
+[lints]
+workspace = true
 
 [lib]
 path = "src/util.rs"
 doctest = true
 
+[features]
+default = []
+logging = [
+    "dep:dirs",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+    "dep:tracing-appender",
+    "dep:tracing-log",
+    "dep:time",
+]
+watch = ["dep:anyhow", "dep:notify", "dep:async-channel"]
+shell = ["dep:serde", "dep:shlex", "dep:which"]
+paths = ["dep:regex", "dep:url", "dep:percent-encoding"]
+
 [dependencies]
-tempfile = "3"
-notify = "8.2"
-async-channel = "2.5"
-anyhow.workspace = true
-globset.workspace = true
-dunce.workspace = true
-itertools.workspace = true
 log.workspace = true
-regex.workspace = true
-schemars.workspace = true
-serde.workspace = true
-shlex.workspace = true
-url.workspace = true
-percent-encoding.workspace = true
-rust-embed.workspace = true
+tempfile.workspace = true
+
+anyhow = { workspace = true, optional = true }
+async-channel = { workspace = true, optional = true }
+notify = { workspace = true, optional = true }
+percent-encoding = { workspace = true, optional = true }
+regex = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+shlex = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-which.workspace = true
-dirs.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-nix.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-tendril.workspace = true
-
-[dev-dependencies]
-pretty_assertions.workspace = true
-
-[features]
-logging = ["dep:tracing", "dep:tracing-subscriber", "dep:tracing-appender", "dep:tracing-log", "dep:time"]
+dirs = { workspace = true, optional = true }
+which = { workspace = true, optional = true }
 
 [dependencies.tracing-subscriber]
 version = "0.3"

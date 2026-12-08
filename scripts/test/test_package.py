@@ -35,8 +35,7 @@ class PackagingTests(unittest.TestCase):
                 release.mkdir(parents=True)
                 for name in ['alacrterm', 'alacrterm.exe', 'alacrterm-update-helper.exe']:
                     (release / name).write_bytes(b'fixture')
-                (root / 'crates/alacrterm').mkdir(parents=True)
-                shutil.copy2(ROOT / 'crates/alacrterm/Cargo.toml', root / 'crates/alacrterm/Cargo.toml')
+                shutil.copy2(ROOT / 'Cargo.toml', root / 'Cargo.toml')
                 shutil.copytree(ROOT / 'themes', root / 'themes')
                 (root / 'plugins' / runtime / 'bin').mkdir(parents=True)
                 (root / 'plugins/windows/conpty').mkdir(parents=True)

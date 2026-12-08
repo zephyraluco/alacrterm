@@ -27,8 +27,8 @@ pub fn prepare(
     let script = dir.path().join("integration.ps1");
     let contents = format!(
         "{}\n{}",
-        include_str!("../../../../scripts/shell_integration/history.ps1"),
-        include_str!("../../../../scripts/shell_integration/powershell.ps1"),
+        include_str!("../../../scripts/shell_integration/history.ps1"),
+        include_str!("../../../scripts/shell_integration/powershell.ps1"),
     );
     std::fs::write(&script, contents.replace("\r\n", "\n"))?;
     env.insert(

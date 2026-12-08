@@ -28,8 +28,8 @@ def normalize_permissions(root):
 
 def main():
     os.chdir(ROOT)
-    with (ROOT / 'crates/alacrterm/Cargo.toml').open('rb') as manifest:
-        version = tomllib.load(manifest)['package']['version']
+    with (ROOT / 'Cargo.toml').open('rb') as manifest:
+        version = tomllib.load(manifest)['workspace']['package']['version']
     system = platform.system()
     key = {'Linux': 'linux-x64', 'Darwin': 'macos-arm64', 'Windows': 'windows-x64'}[system]
     expected = 'arm64' if system == 'Darwin' else 'amd64'

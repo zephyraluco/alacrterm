@@ -165,7 +165,7 @@ pub(super) fn show_text(
             let subs = vec![
                 // 改一笔就记一笔版本号(保存时按版本号判断「有没有没写回的改动」)。
                 cx.subscribe(&editor, |this, editor, event: &InputEvent, cx| {
-                    this.on_editor_event(editor.clone(), event, cx)
+                    this.on_editor_event(editor, event, cx)
                 }),
                 // 光标 / 选区 / 滚动都会让编辑器 `cx.notify()`,借它把状态栏那几个数刷新掉。
                 cx.observe(&editor, |_, _, cx| cx.notify()),

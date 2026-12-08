@@ -38,8 +38,8 @@ class ReleaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             dist = Path(temporary)
             release = self.fixture(dist)
-            with (release.ROOT / 'crates/alacrterm/Cargo.toml').open('rb') as source:
-                current = tomllib.load(source)['package']['version']
+            with (release.ROOT / 'Cargo.toml').open('rb') as source:
+                current = tomllib.load(source)['workspace']['package']['version']
             self.assertEqual(release.version_for_tag(f'v{current}'), current)
             major, minor, patch_version = map(int, current.split('.'))
             for tag in [current, f'v{major}.{minor}.{patch_version + 1}', f'v{current}-beta.1']:

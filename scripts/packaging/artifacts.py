@@ -12,8 +12,8 @@ PLATFORMS = ('linux-x64', 'windows-x64', 'macos-arm64')
 
 
 def version():
-    with (ROOT / 'crates/alacrterm/Cargo.toml').open('rb') as source:
-        return tomllib.load(source)['package']['version']
+    with (ROOT / 'Cargo.toml').open('rb') as source:
+        return tomllib.load(source)['workspace']['package']['version']
 
 
 def filenames(platform, release_version):

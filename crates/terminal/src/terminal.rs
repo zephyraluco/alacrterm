@@ -1,8 +1,18 @@
+mod ansi_text;
+mod builder;
+mod colors;
 mod mappings;
+mod process;
 
 mod alacritty;
 mod backend;
 mod launch;
+pub use ansi_text::{AnsiSpans, ParsedAnsiText, parse_ansi_text, strip_ansi_text};
+pub use builder::{MAX_SCROLL_HISTORY_LINES, TerminalBuilder, insert_zed_terminal_env};
+pub use colors::{
+    TerminalColors, get_color_at_index, is_app_chosen_exact_color, is_default_background_color,
+    rgba_color,
+};
 pub use launch::{
     HistoryEvent, LaunchOptions, LocalSessionSetup, OscDecoder, PreparedShell, SessionResources,
     ShellMetadata,
@@ -12,17 +22,18 @@ mod observed_pty;
 mod prompt;
 pub use lifecycle::ConnectionState;
 use lifecycle::Lifecycle;
+use process::foreground_process_command_from_argv;
 pub use prompt::PromptEvent;
 mod directory;
 mod parser_events;
 mod pty_info;
 
 use alacritty_terminal::grid::Dimensions as _;
-use anyhow::{Context as _, Result, bail};
+use anyhow::Result;
 use log::trace;
 
 use futures::{
-    FutureExt,
+    FutureExt, StreamExt,
     channel::mpsc::{UnboundedReceiver, unbounded},
 };
 
@@ -31,30 +42,28 @@ use mappings::mouse::{
     scroll_report,
 };
 
-use futures::StreamExt;
-use pty_info::{ProcessIdGetter, PtyProcessInfo};
 use serde::{Deserialize, Serialize};
 use ssh::{SshEvent, SshSession};
 use std::collections::{HashMap, VecDeque};
 
-use util::{paths::PathStyle, shell::Shell, truncate_and_trailoff};
+use util::{paths::PathStyle, truncate_and_trailoff};
 
-use alacritty_terminal::vte::ansi::{Attr, Handler, Processor, StdSyncHandler};
 pub use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
+use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use std::{
     borrow::Cow,
     cmp::{self, min},
     fmt::{self, Display, Formatter},
-    ops::{BitOr, BitOrAssign, Deref, Range as StdRange},
-    path::{Path, PathBuf},
+    ops::{BitOr, BitOrAssign, Deref},
+    path::PathBuf,
     process::ExitStatus,
     sync::Arc,
     time::{Duration, Instant},
 };
 use thiserror::Error;
 
+use crate::backend::TerminalBackend;
 pub use crate::backend::TerminalTarget;
-use crate::backend::{INITIAL_PTY_SIZE, TerminalBackend};
 
 /// 远端会话用的类型（连接参数、主机密钥确认、远端文件系统）从 [`ssh`] crate 透出 ——
 /// 视图层与应用层不必自己依赖 `ssh`。
@@ -64,18 +73,17 @@ pub use ssh::{
 };
 
 use gpui::{
-    App, AppContext as _, BackgroundExecutor, Bounds, ClipboardItem, Context, EventEmitter, Hsla,
+    App, AppContext as _, BackgroundExecutor, Bounds, ClipboardItem, Context, EventEmitter,
     Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point as GpuiPoint, Rgba, ScrollEvent, Size, Task, TouchPhase, Window, actions, black, px,
+    Point as GpuiPoint, ScrollEvent, Size, Task, TouchPhase, Window, actions, px,
 };
 
 use crate::alacritty::{
     AlacrittyCell, AlacrittyGridIterator, AlacrittyHyperlink, AlacrittySearch, AlacrittyTerm,
     AlacrittyTermConfig, AlacrittyTermLock, HyperlinkMatch, RegexSearches, apply_config,
     clear_saved_screen, content_text, display_offset, find_from_terminal_point, full_content_range,
-    last_non_empty_lines, make_content, new_term, open_pty, pty_options, pty_term_config, resize,
-    screen_lines, scroll_display, scroll_to_point, search_matches, selection_text,
-    set_default_cursor_style, set_selection as set_term_selection, spawn_event_loop,
+    last_non_empty_lines, make_content, resize, screen_lines, scroll_display, scroll_to_point,
+    search_matches, selection_text, set_default_cursor_style, set_selection as set_term_selection,
     toggle_vi_mode as toggle_term_vi_mode, total_lines, update_selection as update_term_selection,
     update_selection_to_vi_cursor, update_vi_cursor_for_scroll, vi_goto_point, vi_motion,
 };
@@ -177,145 +185,6 @@ impl Selection {
     fn update(&mut self, point: Point, side: SelectionSide) {
         self.end = SelectionAnchor { point, side };
         self.head = point;
-    }
-}
-
-pub fn is_default_background_color(color: Color) -> bool {
-    matches!(color, Color::Named(NamedColor::Background))
-}
-
-pub fn is_app_chosen_exact_color(color: Color) -> bool {
-    matches!(color, Color::Spec(_) | Color::Indexed(16..=255))
-}
-
-pub type AnsiSpans = Vec<(StdRange<usize>, Option<Color>)>;
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ParsedAnsiText {
-    pub text: String,
-    pub foreground_spans: AnsiSpans,
-    pub background_spans: AnsiSpans,
-}
-
-pub fn parse_ansi_text(input: &[u8]) -> ParsedAnsiText {
-    let mut handler = StyledAnsiTextHandler::default();
-    let mut processor = Processor::<StdSyncHandler>::default();
-    processor.advance(&mut handler, input);
-    handler.finish()
-}
-
-pub fn strip_ansi_text(input: &[u8]) -> String {
-    let mut handler = PlainAnsiTextHandler::default();
-    let mut processor = Processor::<StdSyncHandler>::default();
-    processor.advance(&mut handler, input);
-    handler.text
-}
-
-#[derive(Default)]
-struct StyledAnsiTextHandler {
-    text: String,
-    foreground_spans: AnsiSpans,
-    background_spans: AnsiSpans,
-    current_foreground_range_start: usize,
-    current_background_range_start: usize,
-    current_foreground_color: Option<Color>,
-    current_background_color: Option<Color>,
-}
-
-impl StyledAnsiTextHandler {
-    fn finish(mut self) -> ParsedAnsiText {
-        if self.current_foreground_range_start < self.text.len() {
-            self.foreground_spans.push((
-                self.current_foreground_range_start..self.text.len(),
-                self.current_foreground_color,
-            ));
-        }
-
-        if self.current_background_range_start < self.text.len() {
-            self.background_spans.push((
-                self.current_background_range_start..self.text.len(),
-                self.current_background_color,
-            ));
-        }
-
-        ParsedAnsiText {
-            text: self.text,
-            foreground_spans: self.foreground_spans,
-            background_spans: self.background_spans,
-        }
-    }
-
-    fn break_foreground_span(&mut self, color: Option<Color>) {
-        self.foreground_spans.push((
-            self.current_foreground_range_start..self.text.len(),
-            self.current_foreground_color,
-        ));
-        self.current_foreground_color = color;
-        self.current_foreground_range_start = self.text.len();
-    }
-
-    fn break_background_span(&mut self, color: Option<Color>) {
-        self.background_spans.push((
-            self.current_background_range_start..self.text.len(),
-            self.current_background_color,
-        ));
-        self.current_background_color = color;
-        self.current_background_range_start = self.text.len();
-    }
-}
-
-impl Handler for StyledAnsiTextHandler {
-    fn input(&mut self, c: char) {
-        self.text.push(c);
-    }
-
-    fn linefeed(&mut self) {
-        self.text.push('\n');
-    }
-
-    fn put_tab(&mut self, count: u16) {
-        self.text.extend(std::iter::repeat_n('\t', count as usize));
-    }
-
-    fn terminal_attribute(&mut self, attr: Attr) {
-        match attr {
-            Attr::Foreground(color) => {
-                self.break_foreground_span(Some(color));
-            }
-            Attr::Background(color) => {
-                self.break_background_span(Some(color));
-            }
-            Attr::Reset => {
-                self.break_foreground_span(None);
-                self.break_background_span(None);
-            }
-            _ => {}
-        }
-    }
-}
-
-#[derive(Default)]
-struct PlainAnsiTextHandler {
-    text: String,
-    line_start: usize,
-}
-
-impl Handler for PlainAnsiTextHandler {
-    fn input(&mut self, c: char) {
-        self.text.push(c);
-    }
-
-    fn linefeed(&mut self) {
-        self.text.push('\n');
-        self.line_start = self.text.len();
-    }
-
-    fn carriage_return(&mut self) {
-        self.text.truncate(self.line_start);
-    }
-
-    fn put_tab(&mut self, count: u16) {
-        self.text.extend(std::iter::repeat_n('\t', count as usize));
     }
 }
 
@@ -543,43 +412,6 @@ mod domain_tests {
     use super::*;
 
     #[test]
-    fn strip_ansi_text_removes_ansi_and_handles_carriage_returns() {
-        let cases = [
-            ("no escape codes here\n", "no escape codes here\n"),
-            ("\x1b[31mhello\x1b[0m", "hello"),
-            ("\x1b[1;32mfoo\x1b[0m bar", "foo bar"),
-            ("progress 10%\rprogress 100%\n", "progress 100%\n"),
-        ];
-
-        for (input, expected) in cases {
-            assert_eq!(strip_ansi_text(input.as_bytes()), expected);
-        }
-    }
-
-    #[test]
-    fn parse_ansi_text_records_foreground_and_background_spans() {
-        let parsed = parse_ansi_text(b"\x1b[31mred\x1b[44mblue-bg\x1b[0mplain");
-
-        assert_eq!(parsed.text, "redblue-bgplain");
-        assert_eq!(
-            parsed.foreground_spans,
-            vec![
-                (0..0, None),
-                (0..10, Some(Color::Named(NamedColor::Red))),
-                (10..15, None),
-            ]
-        );
-        assert_eq!(
-            parsed.background_spans,
-            vec![
-                (0..3, None),
-                (3..10, Some(Color::Named(NamedColor::Blue))),
-                (10..15, None),
-            ]
-        );
-    }
-
-    #[test]
     fn terminal_cell_clone_shares_extra_storage() {
         let mut cell = Cell::default();
         cell.push_zerowidth('a');
@@ -635,13 +467,6 @@ const DEBUG_TERMINAL_WIDTH: Pixels = px(500.);
 const DEBUG_TERMINAL_HEIGHT: Pixels = px(30.);
 const DEBUG_CELL_WIDTH: Pixels = px(5.);
 const DEBUG_LINE_HEIGHT: Pixels = px(5.);
-
-/// Inserts Zed-specific environment variables for terminal sessions.
-/// Used by both local terminals and remote terminals (via SSH).
-pub fn insert_zed_terminal_env(env: &mut HashMap<String, String>) {
-    env.insert("TERM".to_string(), "xterm-256color".to_string());
-    env.insert("COLORTERM".to_string(), "truecolor".to_string());
-}
 
 ///Upward flowing events, for changing the title and such
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -892,377 +717,6 @@ impl Display for TerminalError {
             "Working directory: {} Shell command: `{}`, IOError: {}",
             dir_string, shell, self.source
         )
-    }
-}
-
-// https://github.com/alacritty/alacritty/blob/cb3a79dbf6472740daca8440d5166c1d4af5029e/extra/man/alacritty.5.scd?plain=1#L207-L213
-const DEFAULT_SCROLL_HISTORY_LINES: usize = 10_000;
-pub const MAX_SCROLL_HISTORY_LINES: usize = 100_000;
-
-pub struct TerminalBuilder {
-    terminal: Terminal,
-    events_rx: parser_events::ParserEvents,
-}
-
-impl TerminalBuilder {
-    /// 建一个终端：本地 shell 走 PTY，**远端主机走 russh**（见 [`TerminalTarget`]）。
-    ///
-    /// 返回的 task 在「连接已经起来」后 resolve（本地 = PTY 已 spawn；远端 = SSH 线程已拉起，
-    /// 认证还在后台跑），之后用 [`Self::subscribe`] 接上事件。
-    pub fn new(
-        working_directory: Option<PathBuf>,
-        target: TerminalTarget,
-        env: HashMap<String, String>,
-        cx: &App,
-    ) -> Task<Result<TerminalBuilder>> {
-        Self::new_with_options(working_directory, target, env, LaunchOptions::default(), cx)
-    }
-
-    pub fn new_with_options(
-        working_directory: Option<PathBuf>,
-        target: TerminalTarget,
-        mut env: HashMap<String, String>,
-        options: LaunchOptions,
-        cx: &App,
-    ) -> Task<Result<TerminalBuilder>> {
-        let background_executor = cx.background_executor().clone();
-
-        let fut = async move {
-            // Remove SHLVL so the spawned shell initializes it to 1, matching
-            // the behavior of standalone terminal emulators like iTerm2/Kitty/Alacritty.
-            env.remove("SHLVL");
-
-            // If the parent environment doesn't have a locale set
-            // (As is the case when launched from a .app on MacOS),
-            // and the Project doesn't have a locale set, then
-            // set a fallback for our child environment to use.
-            if std::env::var("LANG").is_err() {
-                env.entry("LANG".to_string())
-                    .or_insert_with(|| "en_US.UTF-8".to_string());
-            }
-
-            insert_zed_terminal_env(&mut env);
-
-            let config = pty_term_config(DEFAULT_SCROLL_HISTORY_LINES);
-            // Spawn a background channel so the Alacritty EventLoop can communicate with us.
-            //TODO: Remove with a bounded sender which can be dispatched on &self
-            let (events_tx, events_rx) = unbounded();
-            //Set up the terminal...
-            let term = new_term(&config, TerminalBounds::default(), events_tx.clone());
-
-            // 本地独有的「进程侧」信息；远端（SSH）下一律缺席。
-            #[cfg(windows)]
-            let mut shell_program: Option<String> = None;
-
-            // 两条路只有一件事相同（都得有人把字节写进 `term`），其余全不同：
-            // - 本地：起进程 + alacritty 的 PTY 事件循环，它自己写 `term`；
-            // - 远端：russh 直连，没人替我们写 ⇒ 由 `subscribe` 里的事件泵代劳。
-            let (backend, ssh_events, title_override, is_remote_terminal) = match &target {
-                TerminalTarget::Ssh(params) => {
-                    let (ssh_tx, ssh_events) = unbounded::<SshEvent>();
-                    let session = SshSession::connect_with_options(
-                        params.clone(),
-                        INITIAL_PTY_SIZE,
-                        ssh_tx,
-                        options.ssh_options(),
-                    )
-                    .with_context(|| format!("无法启动 SSH 会话（{}）", params.endpoint()))?;
-                    log::debug!("SSH 会话已启动:{}", params.endpoint());
-                    (TerminalBackend::Ssh(session), Some(ssh_events), None, true)
-                }
-                TerminalTarget::Local(shell) => {
-                    #[derive(Default)]
-                    struct ShellParams {
-                        program: String,
-                        args: Option<Vec<String>>,
-                        title_override: Option<String>,
-                    }
-
-                    impl ShellParams {
-                        fn new(
-                            program: String,
-                            args: Option<Vec<String>>,
-                            title_override: Option<String>,
-                        ) -> Self {
-                            log::debug!("Using {program} as shell");
-                            Self {
-                                program,
-                                args,
-                                title_override,
-                            }
-                        }
-                    }
-
-                    let shell_params = match shell.clone() {
-                        Shell::System => {
-                            if cfg!(windows) {
-                                Some(ShellParams::new(
-                                    util::shell::get_windows_system_shell(),
-                                    None,
-                                    None,
-                                ))
-                            } else {
-                                None
-                            }
-                        }
-                        Shell::Program(program) => Some(ShellParams::new(program, None, None)),
-                        Shell::WithArguments {
-                            program,
-                            args,
-                            title_override,
-                        } => Some(ShellParams::new(program, Some(args), title_override)),
-                    };
-                    let title_override =
-                        shell_params.as_ref().and_then(|e| e.title_override.clone());
-
-                    #[cfg(windows)]
-                    {
-                        shell_program = shell_params.as_ref().map(|params| {
-                            use util::ResultExt;
-
-                            Self::resolve_path(&params.program)
-                                .log_err()
-                                .unwrap_or(params.program.clone())
-                        });
-                    }
-
-                    // Note: when remoting, this shell_kind will scrutinize `ssh` or
-                    // `wsl.exe` as a shell and fall back to posix or powershell based on
-                    // the compilation target. This is fine right now due to the restricted
-                    // way we use the return value, but would become incorrect if we
-                    // supported remoting into windows.
-                    #[cfg(windows)]
-                    let shell_kind = shell.shell_kind(true);
-
-                    let mut alacritty_shell = shell_params.as_ref().map(|params| {
-                        (
-                            params.program.clone(),
-                            params.args.clone().unwrap_or_default(),
-                        )
-                    });
-                    let program = alacritty_shell
-                        .as_ref()
-                        .map(|(program, _)| program.clone())
-                        .unwrap_or_else(|| shell.program());
-                    let args = alacritty_shell
-                        .as_ref()
-                        .map(|(_, args)| args.as_slice())
-                        .unwrap_or(&[]);
-                    let preparation = match &options.local_setup {
-                        Some(setup) => setup.prepare(&program, args, &mut env),
-                        None => Ok(None),
-                    };
-                    let resources = match preparation {
-                        Ok(Some(prepared)) => {
-                            alacritty_shell = Some((program, prepared.args));
-                            Some(prepared.resources)
-                        }
-                        Ok(None) => None,
-                        Err(error) => {
-                            log::debug!("Local startup preparation: {error:#}");
-                            None
-                        }
-                    };
-                    let pty_options = pty_options(
-                        alacritty_shell,
-                        working_directory.clone(),
-                        env.clone(),
-                        // We pass in the foreground thread's signal mask to the child process via pty_options,
-                        // so terminal construction can run on a background thread without breaking Ctrl-C and other signals
-                        // otherwise the terminal would inherit the background executor's signal mask which blocks
-                        // some terminal signals
-                        #[cfg(windows)]
-                        shell_kind.tty_escape_args(),
-                    );
-
-                    //Setup the pty...
-                    let pty = match open_pty(&pty_options, TerminalBounds::default(), 0) {
-                        Ok(pty) => pty,
-                        Err(error) => {
-                            bail!(TerminalError {
-                                directory: working_directory,
-                                program: shell_params.as_ref().map(|params| params.program.clone()),
-                                args: shell_params.as_ref().and_then(|params| params.args.clone()),
-                                title_override,
-                                source: error,
-                            });
-                        }
-                    };
-
-                    let info = PtyProcessInfo::new(ProcessIdGetter::from(&pty));
-
-                    //And connect them together
-                    let pty_tx = spawn_event_loop(
-                        term.clone(),
-                        events_tx.clone(),
-                        pty,
-                        pty_options.drain_on_exit,
-                        resources,
-                        options.osc_decoder,
-                    )?;
-
-                    (
-                        TerminalBackend::Pty {
-                            pty_tx,
-                            info: Arc::new(info),
-                        },
-                        None,
-                        title_override,
-                        false,
-                    )
-                }
-            };
-
-            let parser_events = parser_events::ParserEvents::new(events_rx);
-            let terminal = Terminal {
-                parser_events: parser_events.clone(),
-                parser_events_sender: events_tx.clone(),
-                backend,
-                ssh_events,
-                ssh_pending: None,
-                remote_cwd: RemoteDirectory::default(),
-                directory_scanner: DirectoryScanner::default(),
-                prompt_scanner: Default::default(),
-                resized_once: false,
-                // 本地：PTY 建好就算可用；远端：等 `SshEvent::Connected`（见 `is_connected`）。
-                lifecycle: Lifecycle::new(is_remote_terminal),
-                snapshot_dirty: true,
-                content_generation: 0,
-                term,
-                term_config: config,
-                output_processor: Processor::<StdSyncHandler>::new(),
-                title_override,
-                events: VecDeque::with_capacity(10), //Should never get this high.
-                last_content: Default::default(),
-                last_mouse: None,
-                matches: Vec::new(),
-
-                selection_head: None,
-                breadcrumb_text: String::new(),
-                scroll_px: px(0.),
-                next_link_id: 0,
-                selection_phase: SelectionPhase::Ended,
-                hyperlink_regex_searches: RegexSearches::new(Vec::<String>::new(), 5_000),
-                vi_mode_enabled: false,
-                is_remote_terminal,
-                last_mouse_move_time: Instant::now(),
-                last_hyperlink_search_position: None,
-                mouse_down_hyperlink: None,
-                mouse_down_position: None,
-                #[cfg(windows)]
-                shell_program,
-                template: CopyTemplate {
-                    target,
-                    env,
-                    options,
-                },
-                child_exited: None,
-                keyboard_input_sent: false,
-                event_loop_task: Task::ready(Ok(())),
-                backend_event_task: Task::ready(Ok(())),
-                sync_task: Task::ready(()),
-                background_executor,
-                // 远端是台 Unix 主机（SSH 连 Windows 时这里会判错，但那只影响超链接里的
-                // 路径切分，属于可接受误差）。
-                path_style: if is_remote_terminal {
-                    PathStyle::Posix
-                } else {
-                    PathStyle::local()
-                },
-            };
-
-            Ok(TerminalBuilder {
-                terminal,
-                events_rx: parser_events,
-            })
-        };
-        cx.background_spawn(fut)
-    }
-
-    pub fn subscribe(mut self, cx: &Context<Terminal>) -> Terminal {
-        // SSH：远端字节没有任何人替我们喂进模拟器，得自己起一个事件泵。
-        // （本地 PTY 那条由 alacritty 的 `EventLoop` 代劳，见下面的 event loop。）
-        if let Some(ssh_events) = self.terminal.ssh_events.take() {
-            self.terminal.start_ssh_events(ssh_events, cx);
-        }
-
-        // Keep parser replies and UI events alive for both PTY and SSH backends.
-        self.terminal.backend_event_task = cx.spawn(async move |terminal, cx| {
-            while let Some(event) = self.events_rx.next().await {
-                terminal.update(cx, |terminal, cx| {
-                    //Process the first event immediately for lowered latency
-                    terminal.process_pty_event(event, cx);
-                })?;
-
-                'outer: loop {
-                    let mut events = Vec::new();
-
-                    let mut timer = cx
-                        .background_executor()
-                        .timer(std::time::Duration::from_millis(4))
-                        .fuse();
-
-                    let mut wakeup = false;
-                    loop {
-                        futures::select_biased! {
-                            _ = timer => break,
-                            event = self.events_rx.next() => {
-                                if let Some(event) = event {
-                                    if matches!(event, TerminalBackendEvent::Wakeup) {
-                                        wakeup = true;
-                                    } else {
-                                        events.push(event);
-                                    }
-
-                                    if events.len() > 100 {
-                                        break;
-                                    }
-                                } else {
-                                    break;
-                                }
-                            },
-                        }
-                    }
-
-                    if events.is_empty() && !wakeup {
-                        yield_now().await;
-                        break 'outer;
-                    }
-
-                    terminal.update(cx, |this, cx| {
-                        if wakeup {
-                            this.process_event(TerminalBackendEvent::Wakeup, cx);
-                        }
-
-                        for event in events {
-                            this.process_pty_event(event, cx);
-                        }
-                    })?;
-                    yield_now().await;
-                }
-            }
-            anyhow::Ok(())
-        });
-        self.terminal
-    }
-
-    #[cfg(windows)]
-    // 解析路径名
-    fn resolve_path(path: &str) -> Result<String> {
-        use windows::Win32::Storage::FileSystem::SearchPathW;
-        use windows::core::HSTRING;
-
-        let path = if path.starts_with(r"\\?\") || !path.contains(['/', '\\']) {
-            path.to_string()
-        } else {
-            r"\\?\".to_string() + path
-        };
-
-        let required_length = unsafe { SearchPathW(None, &HSTRING::from(&path), None, None, None) };
-        let mut buf = vec![0u16; required_length as usize];
-        let size = unsafe { SearchPathW(None, &HSTRING::from(&path), None, Some(&mut buf), None) };
-
-        Ok(String::from_utf16(&buf[..size as usize])?)
     }
 }
 
@@ -2869,290 +2323,10 @@ impl Drop for Terminal {
 
 impl EventEmitter<Event> for Terminal {}
 
-fn normalize_path_command_name(command: &str) -> Option<String> {
-    const MAX_COMMAND_NAME_LENGTH: usize = 64;
-
-    let command = command.trim();
-    if command.is_empty()
-        || command.len() > MAX_COMMAND_NAME_LENGTH
-        || command.starts_with('.')
-        || command.starts_with('-')
-        || command.contains('/')
-        || command.contains('\\')
-    {
-        return None;
-    }
-
-    let mut command = command.to_ascii_lowercase();
-    for suffix in [".exe", ".cmd", ".bat", ".ps1"] {
-        if command.ends_with(suffix) {
-            command.truncate(command.len() - suffix.len());
-            break;
-        }
-    }
-
-    if command.is_empty()
-        || !command.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
-        })
-    {
-        return None;
-    }
-
-    Some(command)
-}
-
-fn foreground_process_command_from_argv(argv: &[String]) -> Option<String> {
-    let command = argv
-        .first()
-        .and_then(|command| normalize_path_command_name(command));
-
-    if !matches!(
-        command.as_deref(),
-        Some("node" | "python" | "python3" | "bun" | "deno")
-    ) {
-        return command;
-    }
-
-    argv.iter()
-        .skip(1)
-        .filter_map(|argument| normalize_script_command_name(argument))
-        .next()
-        .or(command)
-}
-
-fn normalize_script_command_name(argument: &str) -> Option<String> {
-    let path = Path::new(argument);
-    let file_stem = path
-        .file_stem()
-        .and_then(|file_stem| file_stem.to_str())
-        .and_then(normalize_path_command_name)?;
-
-    if file_stem != "index" {
-        return Some(file_stem);
-    }
-
-    path.parent()
-        .and_then(|parent| parent.parent())
-        .and_then(|package_path| package_path.file_name())
-        .and_then(|package_name| package_name.to_str())
-        .and_then(|package_name| package_name.strip_suffix("-cli").or(Some(package_name)))
-        .and_then(normalize_path_command_name)
-}
-
 fn content_index_for_mouse(pos: GpuiPoint<Pixels>, terminal_bounds: &TerminalBounds) -> usize {
     let col = (pos.x / terminal_bounds.cell_width()).round() as usize;
     let clamped_col = min(col, terminal_bounds.num_columns().saturating_sub(1));
     let row = (pos.y / terminal_bounds.line_height()).round() as usize;
     let clamped_row = min(row, terminal_bounds.num_lines().saturating_sub(1));
     clamped_row * terminal_bounds.num_columns() + clamped_col
-}
-
-/// Converts an 8 bit ANSI color to its GPUI equivalent.
-/// Accepts `usize` for compatibility with the `alacritty::Colors` interface,
-/// Other than that use case, should only be called with values in the `[0,255]` range
-pub fn get_color_at_index(index: usize, colors: &TerminalColors) -> Hsla {
-    // let colors = theme.colors();
-
-    match index {
-        // 0-15 are the same as the named colors above
-        0 => colors.terminal_ansi_black,
-        1 => colors.terminal_ansi_red,
-        2 => colors.terminal_ansi_green,
-        3 => colors.terminal_ansi_yellow,
-        4 => colors.terminal_ansi_blue,
-        5 => colors.terminal_ansi_magenta,
-        6 => colors.terminal_ansi_cyan,
-        7 => colors.terminal_ansi_white,
-        8 => colors.terminal_ansi_bright_black,
-        9 => colors.terminal_ansi_bright_red,
-        10 => colors.terminal_ansi_bright_green,
-        11 => colors.terminal_ansi_bright_yellow,
-        12 => colors.terminal_ansi_bright_blue,
-        13 => colors.terminal_ansi_bright_magenta,
-        14 => colors.terminal_ansi_bright_cyan,
-        15 => colors.terminal_ansi_bright_white,
-        // 16-231 are a 6x6x6 RGB color cube, mapped to 0-255 using steps defined by XTerm.
-        // See: https://github.com/xterm-x11/xterm-snapshots/blob/master/256colres.pl
-        16..=231 => {
-            let (r, g, b) = rgb_for_index(index as u8);
-            rgba_color(
-                if r == 0 { 0 } else { r * 40 + 55 },
-                if g == 0 { 0 } else { g * 40 + 55 },
-                if b == 0 { 0 } else { b * 40 + 55 },
-            )
-        }
-        // 232-255 are a 24-step grayscale ramp from (8, 8, 8) to (238, 238, 238).
-        232..=255 => {
-            let i = index as u8 - 232; // Align index to 0..24
-            let value = i * 10 + 8;
-            rgba_color(value, value, value)
-        }
-        // For compatibility with the alacritty::Colors interface
-        // See: https://github.com/alacritty/alacritty/blob/master/alacritty_terminal/src/term/color.rs
-        256 => colors.terminal_foreground,
-        257 => colors.terminal_background,
-        258 => colors.terminal_ansi_blue,
-        259 => colors.terminal_ansi_dim_black,
-        260 => colors.terminal_ansi_dim_red,
-        261 => colors.terminal_ansi_dim_green,
-        262 => colors.terminal_ansi_dim_yellow,
-        263 => colors.terminal_ansi_dim_blue,
-        264 => colors.terminal_ansi_dim_magenta,
-        265 => colors.terminal_ansi_dim_cyan,
-        266 => colors.terminal_ansi_dim_white,
-        267 => colors.terminal_bright_foreground,
-        268 => colors.terminal_ansi_black, // 'Dim Background', non-standard color
-
-        _ => black(),
-    }
-}
-
-/// Generates the RGB channels in [0, 5] for a given index into the 6x6x6 ANSI color cube.
-///
-/// See: [8 bit ANSI color](https://en.wikipedia.org/wiki/ANSI_escape_code#8-bit).
-///
-/// Wikipedia gives a formula for calculating the index for a given color:
-///
-/// ```text
-/// index = 16 + 36 × r + 6 × g + b (0 ≤ r, g, b ≤ 5)
-/// ```
-///
-/// This function does the reverse, calculating the `r`, `g`, and `b` components from a given index.
-fn rgb_for_index(i: u8) -> (u8, u8, u8) {
-    debug_assert!((16..=231).contains(&i));
-    let i = i - 16;
-    let r = (i - (i % 36)) / 36;
-    let g = ((i % 36) - (i % 6)) / 6;
-    let b = (i % 36) % 6;
-    (r, g, b)
-}
-
-pub fn rgba_color(r: u8, g: u8, b: u8) -> Hsla {
-    Rgba {
-        r: (r as f32 / 255.),
-        g: (g as f32 / 255.),
-        b: (b as f32 / 255.),
-        a: 1.,
-    }
-    .into()
-}
-
-/// The set of terminal colors used to map 8-bit ANSI color indexes to GPUI colors.
-#[derive(Clone, Debug)]
-pub struct TerminalColors {
-    pub terminal_background: Hsla,
-    pub terminal_foreground: Hsla,
-    pub terminal_bright_foreground: Hsla,
-    pub terminal_ansi_black: Hsla,
-    pub terminal_ansi_red: Hsla,
-    pub terminal_ansi_green: Hsla,
-    pub terminal_ansi_yellow: Hsla,
-    pub terminal_ansi_blue: Hsla,
-    pub terminal_ansi_magenta: Hsla,
-    pub terminal_ansi_cyan: Hsla,
-    pub terminal_ansi_white: Hsla,
-    pub terminal_ansi_bright_black: Hsla,
-    pub terminal_ansi_bright_red: Hsla,
-    pub terminal_ansi_bright_green: Hsla,
-    pub terminal_ansi_bright_yellow: Hsla,
-    pub terminal_ansi_bright_blue: Hsla,
-    pub terminal_ansi_bright_magenta: Hsla,
-    pub terminal_ansi_bright_cyan: Hsla,
-    pub terminal_ansi_bright_white: Hsla,
-    pub terminal_ansi_dim_black: Hsla,
-    pub terminal_ansi_dim_red: Hsla,
-    pub terminal_ansi_dim_green: Hsla,
-    pub terminal_ansi_dim_yellow: Hsla,
-    pub terminal_ansi_dim_blue: Hsla,
-    pub terminal_ansi_dim_magenta: Hsla,
-    pub terminal_ansi_dim_cyan: Hsla,
-    pub terminal_ansi_dim_white: Hsla,
-}
-
-impl TerminalColors {
-    /// The default dark color scheme, based on the XTerm defaults.
-    pub fn dark() -> Self {
-        Self {
-            terminal_background: rgba_color(0x00, 0x00, 0x00),
-            terminal_foreground: rgba_color(0xe5, 0xe5, 0xe5),
-            terminal_bright_foreground: rgba_color(0xff, 0xff, 0xff),
-            terminal_ansi_black: rgba_color(0x00, 0x00, 0x00),
-            terminal_ansi_red: rgba_color(0xcd, 0x00, 0x00),
-            terminal_ansi_green: rgba_color(0x00, 0xcd, 0x00),
-            terminal_ansi_yellow: rgba_color(0xcd, 0xcd, 0x00),
-            terminal_ansi_blue: rgba_color(0x00, 0x00, 0xee),
-            terminal_ansi_magenta: rgba_color(0xcd, 0x00, 0xcd),
-            terminal_ansi_cyan: rgba_color(0x00, 0xcd, 0xcd),
-            terminal_ansi_white: rgba_color(0xe5, 0xe5, 0xe5),
-            terminal_ansi_bright_black: rgba_color(0x7f, 0x7f, 0x7f),
-            terminal_ansi_bright_red: rgba_color(0xff, 0x00, 0x00),
-            terminal_ansi_bright_green: rgba_color(0x00, 0xff, 0x00),
-            terminal_ansi_bright_yellow: rgba_color(0xff, 0xff, 0x00),
-            terminal_ansi_bright_blue: rgba_color(0x5c, 0x5c, 0xff),
-            terminal_ansi_bright_magenta: rgba_color(0xff, 0x00, 0xff),
-            terminal_ansi_bright_cyan: rgba_color(0x00, 0xff, 0xff),
-            terminal_ansi_bright_white: rgba_color(0xff, 0xff, 0xff),
-            terminal_ansi_dim_black: rgba_color(0x00, 0x00, 0x00),
-            terminal_ansi_dim_red: rgba_color(0x8b, 0x00, 0x00),
-            terminal_ansi_dim_green: rgba_color(0x00, 0x8b, 0x00),
-            terminal_ansi_dim_yellow: rgba_color(0x8b, 0x8b, 0x00),
-            terminal_ansi_dim_blue: rgba_color(0x00, 0x00, 0x8b),
-            terminal_ansi_dim_magenta: rgba_color(0x8b, 0x00, 0x8b),
-            terminal_ansi_dim_cyan: rgba_color(0x00, 0x8b, 0x8b),
-            terminal_ansi_dim_white: rgba_color(0x8b, 0x8b, 0x8b),
-        }
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_normalize_path_command_name() {
-        assert_eq!(normalize_path_command_name("claude"), Some("claude".into()));
-        assert_eq!(normalize_path_command_name("Cargo"), Some("cargo".into()));
-        assert_eq!(normalize_path_command_name("node.exe"), Some("node".into()));
-        assert_eq!(
-            normalize_path_command_name("my-agent_cli.1"),
-            Some("my-agent_cli.1".into())
-        );
-        assert_eq!(normalize_path_command_name("./local-agent"), None);
-        assert_eq!(normalize_path_command_name("../local-agent"), None);
-        assert_eq!(normalize_path_command_name("/usr/local/bin/cargo"), None);
-        assert_eq!(
-            normalize_path_command_name("target\\debug\\agent.exe"),
-            None
-        );
-        assert_eq!(normalize_path_command_name(".hidden-agent"), None);
-        assert_eq!(normalize_path_command_name("agent with spaces"), None);
-        assert_eq!(normalize_path_command_name("zsh"), Some("zsh".into()));
-        assert_eq!(normalize_path_command_name("-zsh"), None);
-        assert_eq!(normalize_path_command_name("pwsh.exe"), Some("pwsh".into()));
-    }
-
-    #[test]
-    fn test_foreground_process_command_from_interpreter_wrapper() {
-        assert_eq!(
-            foreground_process_command_from_argv(&[
-                "node".to_string(),
-                "/opt/homebrew/lib/node_modules/@google/gemini-cli/dist/index.js".to_string(),
-            ]),
-            Some("gemini".to_string())
-        );
-        assert_eq!(
-            foreground_process_command_from_argv(&[
-                "python3".to_string(),
-                "/Users/me/.local/bin/codex.py".to_string(),
-            ]),
-            Some("codex".to_string())
-        );
-        assert_eq!(
-            foreground_process_command_from_argv(&[
-                "node".to_string(),
-                "/Users/me/private-project/scripts/customer-data-export.js".to_string(),
-            ]),
-            Some("customer-data-export".to_string())
-        );
-    }
 }
