@@ -756,6 +756,7 @@ async fn download_file(
 #[cfg(all(test, unix))]
 mod staged_upload_tests {
     use super::*;
+    use russh_sftp::client::RawSftpSession;
     use std::os::{fd::OwnedFd, unix::net::UnixStream};
     use std::process::{Child, Command, Stdio};
     struct Server(Child);
