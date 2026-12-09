@@ -1,7 +1,6 @@
 <div align="center">
 
 <h1>ALACRTERM</h1>
-<h2><em>Local terminals, SSH sessions, file management, and X11 forwarding in one workspace</em></h2>
 
 <p>
   <a href="https://github.com/zephyraluco/alacrterm/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/zephyraluco/alacrterm/test.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=Test" alt="Test"></a>
@@ -26,8 +25,6 @@
 ---
 
 Alacrterm is a desktop terminal built from scratch with Rust, GPUI, and gpui-kit, with terminal emulation powered by Alacritty. Organize local shells and remote SSH connections across tabs and split panes, browse and edit remote files over SFTP, monitor Linux host metrics in real time, and run remote graphical applications through a bundled X Server.
-
-It is structured as a layered 13-crate workspace: pure-Rust `ssh`, `settings`, `session`, `transfer`, `platform`, `updater`, and `util` crates stay independent of the UI layer, while `terminal`, `terminal_view`, `shell_integration`, `completion`, and `alacrterm` assemble rendering, interactive completion, and workspace layout on top.
 
 <p align="center">
   <img src="./docs/screenshots/welcome.png" alt="Alacrterm welcome screen">

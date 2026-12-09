@@ -1,7 +1,6 @@
 <div align="center">
 
 <h1>ALACRTERM</h1>
-<h2><em>将本地终端、SSH 会话、文件管理和 X11 转发放在同一个工作区</em></h2>
 
 <p>
   <a href="https://github.com/zephyraluco/alacrterm/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/zephyraluco/alacrterm/test.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=Test" alt="Test"></a>
@@ -26,8 +25,6 @@
 ---
 
 Alacrterm 是使用 Rust、GPUI 和 gpui-kit 构建的桌面终端，终端模拟基于 Alacritty。你可以在标签和分屏之间组织本地 Shell 与远程 SSH 连接，通过 SFTP 浏览和编辑远端文件，在底栏实时查看 Linux 远端主机指标，并通过内置 X Server 运行远端图形程序。
-
-项目采用分层的 13-crate 工作区结构：`ssh`、`settings`、`session`、`transfer`、`platform`、`updater` 与 `util` 等下层能力完全脱离 UI，而 `terminal`、`terminal_view`、`shell_integration`、`completion` 与 `alacrterm` 在其之上组装终端渲染、交互式补全与桌面工作区。
 
 <p align="center">
   <img src="./docs/screenshots/welcome.png" alt="Alacrterm 欢迎页">
