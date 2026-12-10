@@ -48,37 +48,6 @@ impl SessionSummary {
     }
 }
 
-/// Menu metadata intentionally excludes connection credentials.
-#[derive(Clone)]
-pub(crate) enum SessionMenuEntry {
-    Folder {
-        name: String,
-        children: Vec<SessionMenuEntry>,
-    },
-    Session {
-        id: u64,
-        name: String,
-    },
-}
-
-impl SessionMenuEntry {
-    fn from_entries(entries: &[SessionEntry]) -> Vec<Self> {
-        entries
-            .iter()
-            .map(|entry| match entry {
-                SessionEntry::Folder(folder) => Self::Folder {
-                    name: folder.name.clone(),
-                    children: Self::from_entries(&folder.children),
-                },
-                SessionEntry::Session(record) => Self::Session {
-                    id: record.id,
-                    name: record.name.clone(),
-                },
-            })
-            .collect()
-    }
-}
-
 /// 已保存会话记录的状态。
 pub(crate) struct SessionsState {
     tree: SessionTree,
@@ -102,10 +71,6 @@ impl SessionsState {
 
     fn entry(&self, path: &[usize]) -> Option<&SessionEntry> {
         self.tree.entry(path)
-    }
-
-    pub(crate) fn menu_entries(&self) -> Vec<SessionMenuEntry> {
-        SessionMenuEntry::from_entries(self.tree.entries())
     }
 
     pub(crate) fn summaries(&self) -> Vec<SessionSummary> {
@@ -262,20 +227,33 @@ mod menu_tests {
     }
 
     #[test]
-    fn menu_includes_collapsed_folders_and_resolves_ids_after_tree_changes() {
+    fn summaries_include_collapsed_folders_and_resolve_ids_after_tree_changes() {
         let mut folder = SessionFolder::new(1, "Servers".into());
         folder.children.push(record(2, "Nested"));
         let mut state = SessionsState {
             tree: SessionTree::new(vec![SessionEntry::Folder(folder), record(3, "Root")]),
             expanded: vec![],
         };
-        let entries = state.menu_entries();
-        let SessionMenuEntry::Folder { name, children } = &entries[0] else {
-            panic!("missing folder");
-        };
-        assert_eq!(name, "Servers");
-        assert!(
-            matches!(&children[0], SessionMenuEntry::Session { id: 2, name } if name == "Nested")
+        assert_eq!(
+            state.summaries(),
+            vec![
+                SessionSummary {
+                    id: 2,
+                    name: "Nested".into(),
+                    folder: Some("Servers".into()),
+                    user: "test".into(),
+                    host: "example.invalid".into(),
+                    port: 22,
+                },
+                SessionSummary {
+                    id: 3,
+                    name: "Root".into(),
+                    folder: None,
+                    user: "test".into(),
+                    host: "example.invalid".into(),
+                    port: 22,
+                },
+            ]
         );
         assert!(state.tree.move_entry(&[0, 0], &[]).is_some());
         assert_eq!(

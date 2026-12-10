@@ -169,7 +169,6 @@ struct TabBarState {
     scroll: ScrollHandle,
     last_active: Cell<Option<usize>>,
     hovered: Cell<Option<usize>>,
-    menu_group: Cell<Option<NodeId>>,
     /// 应用根视图。
     root: WeakEntity<AppRoot>,
     group_focus: RefCell<HashMap<NodeId, FocusHandle>>,
@@ -181,7 +180,6 @@ impl TabBarState {
             scroll: ScrollHandle::default(),
             last_active: Cell::new(None),
             hovered: Cell::new(None),
-            menu_group: Cell::new(None),
             root,
             group_focus: RefCell::new(HashMap::new()),
         }
@@ -322,22 +320,10 @@ impl TerminalTabBar {
                 group.is_zoomed()
                     || panel.focus_handle(cx).contains_focused(window, cx)
                     || group_focus.contains_focused(window, cx)
-                    || self.state.menu_group.get() == Some(group.node())
             })
             .and_then(|panel| PanelHandle::of(panel))
             .and_then(|handle| handle.view().downcast::<TabPane>().ok())
-            .map(|pane| {
-                let state = self.state.clone();
-                let node = group.node();
-                pane.read(cx).new_terminal_menu(move |open, _, cx| {
-                    if *open {
-                        state.menu_group.set(Some(node));
-                    } else if state.menu_group.get() == Some(node) {
-                        state.menu_group.set(None);
-                    }
-                    cx.refresh_windows();
-                })
-            });
+            .map(|pane| pane.read(cx).new_terminal_button());
 
         let (bar_bg, border) = (cx.theme().tab_bar, cx.theme().border);
 
@@ -393,7 +379,7 @@ impl TerminalTabBar {
                             ),
                     ),
             )
-            .when_some(toolbar, |this, menu| {
+            .when_some(toolbar, |this, new_terminal| {
                 this.child(
                     h_flex()
                         .id("terminal-toolbar")
@@ -406,7 +392,7 @@ impl TerminalTabBar {
                         .gap_1()
                         .border_l_1()
                         .border_color(border)
-                        .child(menu)
+                        .child(new_terminal)
                         .child(
                             Button::new("zoom-terminal-group")
                                 .xsmall()
