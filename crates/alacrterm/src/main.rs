@@ -59,7 +59,7 @@ fn main() {
             preview_cache::PreviewCache::install(cx);
 
             let bounds = Bounds::centered(None, size(px(1100.), px(700.)), cx);
-            cx.open_window(
+            let opening = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     app_id: Some("alacrterm".into()),
@@ -82,8 +82,11 @@ fn main() {
                     keymap::install(cx);
                     cx.new(|cx| Root::new(root, window, cx))
                 },
-            )
-            .expect("failed to open window");
+            );
+            cx.spawn(async move |_| {
+                opening.await.expect("failed to open window");
+            })
+            .detach();
         });
     platform::shutdown_wayx();
     drop(logging);

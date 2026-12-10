@@ -701,7 +701,7 @@ impl AppRoot {
     /// **一个窗口多个标签**(见模块文档):窗口没开就开一个(首标签就是这个请求),已经开了就
     /// 往里加一个标签(同一个远端路径的直接切过去)。主窗口关掉时这个窗口跟着退出应用,见
     /// [`EditorWindow::new`] 的订阅。
-    pub(crate) fn open_editor_window(&mut self, request: FileOpenRequest, cx: &mut App) {
+    pub(crate) fn open_editor_window(&mut self, request: FileOpenRequest, cx: &mut Context<Self>) {
         if self.closing {
             return;
         }
@@ -746,13 +746,23 @@ impl AppRoot {
             titlebar.title = Some(title);
         }
 
-        match cx.open_window(options, move |window, cx| {
+        let opening = cx.open_window(options, move |window, cx| {
             let view = cx.new(|cx| EditorWindow::new(request, main_window, window, cx));
             cx.new(|cx| Root::new(view, window, cx))
-        }) {
-            Ok(handle) => self.editor_window = Some(handle),
+        });
+        cx.spawn(async move |this, cx| match opening.await {
+            Ok(handle) => {
+                let _ = this.update(cx, |this, cx| {
+                    if this.closing {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    } else {
+                        this.editor_window = Some(handle);
+                    }
+                });
+            }
             Err(error) => log::error!("failed to open preview window: {error:#}"),
-        }
+        })
+        .detach();
     }
 }
 

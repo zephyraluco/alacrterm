@@ -74,7 +74,7 @@ pub(crate) struct ProcessInfo {
 
 /// Fetches Zed-relevant Pseudo-Terminal (PTY) process information
 pub(crate) struct PtyProcessInfo {
-    system: RwLock<System>,
+    system: RwLock<Option<System>>,
     refresh_kind: ProcessRefreshKind,
     pid_getter: ProcessIdGetter,
     pub(crate) current: RwLock<Option<ProcessInfo>>,
@@ -88,7 +88,13 @@ impl PtyProcessInfo {
             .with_cwd(UpdateKind::Always)
             .with_exe(UpdateKind::Always);
         let refresh_kind = RefreshKind::nothing().with_processes(process_refresh_kind);
-        let system = System::new_with_specifics(refresh_kind);
+        let system = match System::new_with_specifics(refresh_kind) {
+            Ok(system) => Some(system),
+            Err(error) => {
+                log::warn!("failed to initialize process monitor: {error}");
+                None
+            }
+        };
 
         PtyProcessInfo {
             system: RwLock::new(system),
@@ -101,13 +107,14 @@ impl PtyProcessInfo {
 
     fn refresh(&self) -> Option<MappedRwLockReadGuard<'_, Process>> {
         let pid = self.pid_getter.pid()?;
-        if self.system.write().refresh_processes_specifics(
+        if self.system.write().as_mut()?.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::Some(&[pid]),
             true,
             self.refresh_kind,
         ) == 1
         {
-            RwLockReadGuard::try_map(self.system.read(), |system| system.process(pid)).ok()
+            RwLockReadGuard::try_map(self.system.read(), |system| system.as_ref()?.process(pid))
+                .ok()
         } else {
             None
         }
@@ -115,7 +122,7 @@ impl PtyProcessInfo {
 
     fn get_child(&self) -> Option<MappedRwLockReadGuard<'_, Process>> {
         let pid = self.pid_getter.fallback_pid();
-        RwLockReadGuard::try_map(self.system.read(), |system| system.process(pid)).ok()
+        RwLockReadGuard::try_map(self.system.read(), |system| system.as_ref()?.process(pid)).ok()
     }
 
     // 从 Zed 移植后本仓库暂未使用（保留备用），显式允许以免每次编译都报 dead_code。

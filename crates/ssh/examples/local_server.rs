@@ -48,7 +48,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use russh::server::{Auth, Msg, Server as _, Session};
 use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, Status,
+    StatusCode, Version,
 };
 use tokio::net::TcpListener;
 
@@ -229,7 +230,7 @@ impl russh::server::Handler for LocalServer {
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        _key: &russh::keys::ssh_key::PublicKey,
+        _key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         Ok(reject())
     }
@@ -620,9 +621,9 @@ fn host_key() -> russh::keys::PrivateKey {
 #[derive(Default)]
 struct FsSession {
     /// 已经列过一次的目录句柄:`readdir` 第二次起回 `SSH_FX_EOF`(协议约定靠它收尾)。
-    listed: HashSet<String>,
+    listed: HashSet<SftpHandle>,
     /// 打开着的文件:句柄 → 文件。`read` / `write` 都带偏移,所以按偏移 seek 即可。
-    open_files: HashMap<String, std::fs::File>,
+    open_files: HashMap<SftpHandle, std::fs::File>,
     /// 自增的文件句柄(与目录句柄用路径当句柄的约定区分开:这里一律是 `fh-N`)。
     next_handle: u64,
 }
@@ -646,7 +647,7 @@ impl russh_sftp::server::Handler for FsSession {
         Ok(version)
     }
 
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
         self.listed.remove(&handle);
         // 关文件 = 丢掉 `std::fs::File`(它的 `Drop` 会 flush)。
         self.open_files.remove(&handle);
@@ -683,7 +684,7 @@ impl russh_sftp::server::Handler for FsSession {
         let file = options.open(&path).map_err(|_| StatusCode::NoSuchFile)?;
 
         self.next_handle += 1;
-        let handle = format!("fh-{}", self.next_handle);
+        let handle = SftpHandle::from(format!("fh-{}", self.next_handle));
         self.open_files.insert(handle.clone(), file);
         Ok(Handle { id, handle })
     }
@@ -691,7 +692,7 @@ impl russh_sftp::server::Handler for FsSession {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
@@ -712,7 +713,7 @@ impl russh_sftp::server::Handler for FsSession {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
@@ -811,16 +812,17 @@ impl russh_sftp::server::Handler for FsSession {
         }
         Ok(Handle {
             id,
-            handle: dir.to_string_lossy().to_string(),
+            handle: dir.to_string_lossy().into_owned().into(),
         })
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
         // 第一次列完就记下,第二次回 EOF(客户端据此停止读取)。
         if !self.listed.insert(handle.clone()) {
             return Err(StatusCode::Eof);
         }
-        let entries = std::fs::read_dir(&handle).map_err(|_| StatusCode::NoSuchFile)?;
+        let dir = std::str::from_utf8(handle.as_bytes()).map_err(|_| StatusCode::NoSuchFile)?;
+        let entries = std::fs::read_dir(dir).map_err(|_| StatusCode::NoSuchFile)?;
         let files = entries
             .flatten()
             .filter_map(|entry| {

@@ -598,13 +598,23 @@ impl AppRoot {
 
         // 外层包一层 gpui-kit `Root`。
         let app_root = cx.entity().downgrade();
-        match cx.open_window(options, |window, cx| {
+        let opening = cx.open_window(options, move |window, cx| {
             let view = cx.new(|cx| SettingsWindow::new(main_window, app_root, window, cx));
             cx.new(|cx| Root::new(view, window, cx))
-        }) {
-            Ok(handle) => self.settings_window = Some(handle),
+        });
+        cx.spawn(async move |this, cx| match opening.await {
+            Ok(handle) => {
+                let _ = this.update(cx, |this, cx| {
+                    if this.closing {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    } else {
+                        this.settings_window = Some(handle);
+                    }
+                });
+            }
             Err(err) => log::error!("failed to open settings window: {err:#}"),
-        }
+        })
+        .detach();
     }
 }
 

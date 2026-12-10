@@ -242,7 +242,7 @@ pub fn run(plan: &Path) -> Result<()> {
         );
         std::thread::sleep(Duration::from_millis(25));
     }
-    let mut system = System::new();
+    let mut system = System::new().context("无法初始化进程监视器")?;
     let waiting = Instant::now();
     // Wait for every instance and owned WayX process, rather than only the requesting PID.
     loop {
