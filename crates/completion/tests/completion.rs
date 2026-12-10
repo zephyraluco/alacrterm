@@ -581,4 +581,59 @@ mod imported_history {
         state.refilter_cached();
         assert_eq!(state.candidates[150].insert_text, "echo 0049");
     }
+
+    #[test]
+    fn selection_resets_to_first_candidate_on_new_query_and_late_top_results() {
+        let mut state = state();
+        for name in ["X:", "XblGameSaveTask.exe", "XboxPcAppAdminServer.exe"] {
+            state.add_command(name);
+        }
+        editing(&mut state, "powershell", "x");
+        state.refresh_in_place(false, true);
+        assert_eq!(state.candidates[0].insert_text, "X:");
+
+        // Narrow to "xbo" so XboxPcAppAdminServer.exe becomes index 0, then backspace
+        // back to "x": the broader query is a new revision and must select index 0 ("X:")
+        // instead of following XboxPcAppAdminServer.exe down to index 2.
+        state.input("bo");
+        state.refresh_in_place(false, true);
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.candidates[0].insert_text, "XboxPcAppAdminServer.exe");
+
+        state.edit_key("backspace", false);
+        state.refilter_cached();
+        state.edit_key("backspace", false);
+        state.refilter_cached();
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.candidates[0].insert_text, "X:");
+
+        // Stepping down, dismissing, and starting a fresh prompt must also select index 0
+        // even when deferred results arrive for an initially empty list.
+        state.step(2);
+        assert_eq!(state.selected, 2);
+        state.dismiss();
+        assert_eq!(state.selected, 0);
+        state.phase(PromptEvent::Prompt);
+        state.phase(PromptEvent::Input);
+        state.input("z");
+        state.replace_deferred(vec![
+            Candidate::new("z-top".into(), 1, Kind::Command, Source::Filesystem, 2000),
+            Candidate::new("z-mid".into(), 1, Kind::Command, Source::Filesystem, 1500),
+            Candidate::new("z-low".into(), 1, Kind::Command, Source::Filesystem, 1000),
+        ]);
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.candidates[0].insert_text, "z-top");
+
+        // On the same revision, default index 0 stays at index 0 when a higher-ranked
+        // candidate arrives later, whereas a manual non-zero selection is preserved.
+        state.merge_candidates(vec![Candidate::new(
+            "z-best".into(),
+            1,
+            Kind::Command,
+            Source::Filesystem,
+            3000,
+        )]);
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.candidates[0].insert_text, "z-best");
+    }
 }
