@@ -1,4 +1,4 @@
-//! 侧边栏面板与全局底部状态栏的装配。
+//! 侧边栏面板内容与工具栏的装配。
 
 use std::path::PathBuf;
 
@@ -7,7 +7,7 @@ use gpui::{
     IntoElement, ParentElement as _, PathPromptOptions, SharedString, Styled as _, Window, div, px,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Placement, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Placement, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{ContextMenuExt as _, PopupMenuItem},
@@ -20,54 +20,6 @@ use crate::actions::{NewFolder, NewSession};
 use crate::assets::IconName;
 use crate::components::SidebarList;
 use crate::dialog::name::open_name_dialog;
-use crate::status_bar::{STATUS_BAR_ITEM_HEIGHT, new_status_bar};
-
-/// 全窗口底栏：紧凑的视图切换按钮，侧边栏折叠时仍可操作。
-pub(super) fn status_bar(
-    sidebar: &Sidebar,
-    right: &Entity<Sidebar>,
-    monitor: Entity<crate::system_monitor::SystemMonitor>,
-    cx: &mut Context<Sidebar>,
-) -> AnyElement {
-    let files_enabled = right.read(cx).files_view_available(cx);
-    SidebarView::ALL
-        .into_iter()
-        .filter(|view| view.visible_with(files_enabled))
-        .fold(new_status_bar().child(monitor), |bar, view| {
-            let (state, selected) = match view {
-                SidebarView::Sessions => (cx.weak_entity(), sidebar.panel_visible(cx)),
-                SidebarView::Files => (right.downgrade(), right.read(cx).panel_visible(cx)),
-            };
-            let button = Button::new(view.id())
-                .ghost()
-                .small()
-                .h(STATUS_BAR_ITEM_HEIGHT)
-                .w(STATUS_BAR_ITEM_HEIGHT)
-                .icon(crate::assets::ui_icon(view.icon()))
-                .tooltip(view.tooltip())
-                .tooltip_placement(Placement::Top)
-                .accessibility_label(view.tooltip())
-                .selected(selected)
-                .on_click(move |_, _, cx| {
-                    let _ = state.update(cx, |sidebar, cx| sidebar.toggle_view(view, cx));
-                });
-            match view {
-                SidebarView::Sessions => bar.left(
-                    h_flex()
-                        .items_center()
-                        .child(button)
-                        .child(separator(&cx.theme().border)),
-                ),
-                SidebarView::Files => bar.right(
-                    h_flex()
-                        .items_center()
-                        .child(separator(&cx.theme().border))
-                        .child(button),
-                ),
-            }
-        })
-        .into_any_element()
-}
 
 /// 面板内容不再为竖向图标栏预留空间。
 pub(super) fn panel(sidebar: &mut Sidebar, cx: &mut Context<Sidebar>) -> AnyElement {
@@ -97,17 +49,17 @@ pub(super) fn panel(sidebar: &mut Sidebar, cx: &mut Context<Sidebar>) -> AnyElem
             SidebarView::Sessions => None,
             SidebarView::Files => {
                 let files = sidebar.files.read(cx);
-                let ready = files.status().ready;
+                let ready = files.status(cx).ready;
                 let path_input = files.render_path_input(sidebar.files.clone(), cx);
-                Some(
+                (ready || path_input.is_some()).then(|| {
                     v_flex()
                         .w_full()
                         .flex_none()
                         .gap_2()
                         .children(ready.then(|| files_toolbar(sidebar.files.clone(), cx)))
                         .children(path_input)
-                        .into_any_element(),
-                )
+                        .into_any_element()
+                })
             }
         })
         .children(rows);
@@ -161,7 +113,7 @@ pub(super) fn panel(sidebar: &mut Sidebar, cx: &mut Context<Sidebar>) -> AnyElem
 /// **行右键菜单**里（上传文件夹 / 下载到下载目录 / 复制远端路径，见 `files::row_menu`）
 /// 与**面板右键菜单**里（上传 / 刷新）。
 fn files_toolbar(files: Entity<FilesState>, cx: &mut Context<Sidebar>) -> AnyElement {
-    let status = files.read(cx).status();
+    let status = files.read(cx).status(cx);
     let has_selection = status.selected.is_some();
     let dir = status.selected_is_dir;
     let ready = status.ready;

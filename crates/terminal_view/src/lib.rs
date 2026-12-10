@@ -264,9 +264,9 @@ impl TerminalView {
         self.completion.model.service = Some(service);
     }
 
-    /// Retry only a disconnected SSH pane; keep the same view and scrollback.
+    /// Reconnect an SSH pane while keeping the same view and scrollback.
     pub fn reconnect(&mut self, cx: &mut gpui::Context<Self>) {
-        if !self.remote || !self.has_exited(cx) {
+        if !self.remote {
             return;
         }
         if let Some(terminal) = &self.terminal

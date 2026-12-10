@@ -1,5 +1,4 @@
 //! 左右独立的可折叠面板，分别显示会话和文件视图。
-//! 视图切换入口位于全局底部状态栏。
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Pixels,
@@ -64,9 +63,6 @@ pub(crate) enum SidebarView {
 }
 
 impl SidebarView {
-    /// 全部视图（按摆放顺序）。
-    pub(super) const ALL: [SidebarView; 2] = [Self::Sessions, Self::Files];
-
     /// 这个视图当前是否摆出来。
     fn visible_with(self, files_enabled: bool) -> bool {
         match self {
@@ -75,27 +71,11 @@ impl SidebarView {
         }
     }
 
-    /// 图标名。
-    fn icon(self) -> IconName {
-        match self {
-            Self::Sessions => IconName::SquareTerminal,
-            Self::Files => IconName::Folder,
-        }
-    }
-
     /// 标签文字。
     fn label(self) -> &'static str {
         match self {
             Self::Sessions => "会话",
             Self::Files => "文件管理器",
-        }
-    }
-
-    /// 悬停提示与无障碍名称。
-    fn tooltip(self) -> &'static str {
-        match self {
-            Self::Sessions => "终端会话",
-            Self::Files => "当前终端目录下的内容",
         }
     }
 
@@ -152,15 +132,6 @@ impl Sidebar {
         }
     }
 
-    pub(crate) fn render_status_bar(
-        &self,
-        right: &Entity<Sidebar>,
-        monitor: Entity<crate::system_monitor::SystemMonitor>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        activity_bar::status_bar(self, right, monitor, cx)
-    }
-
     pub(crate) fn panel_visible(&self, cx: &App) -> bool {
         self.visible && self.active_view(cx).is_some()
     }
@@ -169,7 +140,7 @@ impl Sidebar {
         self.visible
     }
 
-    fn files_view_available(&self, cx: &App) -> bool {
+    pub(crate) fn files_view_available(&self, cx: &App) -> bool {
         self.files_enabled || self.files.read(cx).has_transfers(cx)
     }
 
@@ -291,6 +262,18 @@ impl AppRoot {
             SidebarView::Files => &self.right_sidebar,
         };
         sidebar.update(cx, |sidebar, cx| sidebar.open_view(view, cx));
+    }
+
+    /// 切换右侧 SFTP 文件管理器面板。
+    pub(crate) fn toggle_files_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.right_sidebar.update(cx, |sidebar, cx| {
+            sidebar.toggle_view(SidebarView::Files, cx)
+        });
+    }
+
+    /// 右侧 SFTP 文件管理器面板当前是否展开。
+    pub(crate) fn is_files_sidebar_visible(&self, cx: &App) -> bool {
+        self.right_sidebar.read(cx).panel_visible(cx)
     }
 }
 

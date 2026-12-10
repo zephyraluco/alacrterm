@@ -31,12 +31,13 @@
 //! ⚠️ **成功不推通知**:进度行消失 + 列表重读就是反馈(传上去的文件会自己出现在树里),
 //! 弹 toast 只会盖住用户正在看的东西;失败才推(见 [`FilesState::report_error`])。
 
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, PathPromptOptions, Pixels, SharedString,
-    Subscription, WeakEntity, Window, px,
+    Subscription, Task, WeakEntity, Window, px,
 };
 use gpui_kit::component::{input::InputState, notification::Notification};
 use terminal::{RemoteEntry, SessionId, SshError, SshFs, Transfer};
@@ -56,6 +57,8 @@ pub(super) use view::FilesItem;
 
 /// 路径输入框那一行的高度。
 const PATH_ROW_HEIGHT: Pixels = px(36.);
+/// 每个会话在内存中缓存的远端目录上限（LRU，返回/重进目录时瞬切并后台刷新）。
+const DIR_CACHE_LIMIT: usize = 32;
 
 /// 条目索引，沿用侧边栏动作的下标路径表示。
 type FilePath = Vec<usize>;
@@ -125,11 +128,20 @@ fn unique_path(path: PathBuf) -> PathBuf {
     path
 }
 
+#[derive(Clone)]
 struct FileNode {
     name: SharedString,
     path: String,
     is_dir: bool,
     size: u64,
+}
+
+#[derive(Clone)]
+struct CachedSession {
+    root: String,
+    home: Option<String>,
+    followed: Option<String>,
+    entries: Vec<FileNode>,
 }
 
 /// 把 SFTP 列出的一层目录转成节点。
@@ -173,6 +185,9 @@ pub(super) struct FilesStatus {
 
 /// 「文件管理器」视图的状态。
 pub(crate) struct FilesState {
+    /// 当前活动终端对应的远端文件系统（切换未加载完成前可能与 `fs` 不同）。
+    target_fs: Option<SshFs>,
+    /// 当前面板正在展示的远端文件系统。
     fs: Option<SshFs>,
     root: Option<String>,
     entries: Option<Vec<FileNode>>,
@@ -188,13 +203,25 @@ pub(crate) struct FilesState {
     /// 即「终端上一次报的目录」:shell 每次画提示符都会报一遍同一个目录,靠它去重;
     /// 用户在路径框里跳到别处、而 shell 没动时,也不会被拽回去。
     followed: Option<String>,
+    /// 切到新会话且后台尚在首次加载时暂存的终端目录。
+    pending_follow: Option<String>,
     /// 远端家目录:终端报的目录可能是 `~` / `~/x`(见
     /// [`FilesState::follow_terminal`]),展开要用它。问到之前为 `None`。
     home: Option<String>,
     /// 导航请求序号：只认最新一次（见 [`FilesState::navigate_to`]）。
     nav_seq: u64,
+    /// 会话首次加载序号：快速切换多个远端窗格时丢弃过期的加载结果。
+    session_load_seq: u64,
     /// 会话代数：换会话 / 重置时自增，旧会话的回包据此丢弃。
     generation: u64,
+    /// 已访问会话的目录快照：切回同一会话时直接展示，再在后台静默刷新。
+    session_cache: HashMap<SessionId, CachedSession>,
+    /// 每个会话的目录条目 LRU 缓存：进出已访问目录零延迟切换，随后后台刷新。
+    dir_cache: HashMap<SessionId, VecDeque<(String, Vec<FileNode>)>>,
+    /// 当前在途的目录跳转/刷新任务：新操作到来时替换丢弃，使旧请求在 SFTP 队列中直接取消。
+    browse_task: Option<Task<()>>,
+    /// 当前在途的新会话首次加载任务：切走时替换丢弃以取消过期连接/读取。
+    session_task: Option<Task<()>>,
     /// 当前目录的可见行缓存（见 [`RowCache`]）。
     rows: RowCache<FileRow>,
     /// 应用级传输管理器（任务与会话生命周期无关，见 [`crate::transfer_manager`]）。
@@ -219,6 +246,9 @@ impl FilesState {
     }
 
     pub(crate) fn reload_from(&mut self, session: SessionId, dir: &str, cx: &mut Context<Self>) {
+        if let Some(entries) = self.dir_cache.get_mut(&session) {
+            entries.retain(|(path, _)| path != dir);
+        }
         if self.fs.as_ref().map(SshFs::session_id) == Some(session) {
             self.reload_dir(dir, cx);
         }
@@ -238,6 +268,7 @@ impl FilesState {
         );
         let transfer_sub = cx.observe(&transfers, |_, _, cx| cx.notify());
         Self {
+            target_fs: None,
             fs: None,
             root: None,
             entries: None,
@@ -249,9 +280,15 @@ impl FilesState {
             completion: PathCompletion::default(),
             navigation_error: None,
             followed: None,
+            pending_follow: None,
             home: None,
             nav_seq: 0,
+            session_load_seq: 0,
             generation: 0,
+            session_cache: HashMap::new(),
+            dir_cache: HashMap::new(),
+            browse_task: None,
+            session_task: None,
             rows: RowCache::default(),
             transfers,
             _transfer_sub: transfer_sub,
@@ -260,21 +297,111 @@ impl FilesState {
         }
     }
 
-    /// 与当前会话对齐。
-    pub(crate) fn sync(&mut self, fs: Option<SshFs>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.fs != fs {
-            self.completion = PathCompletion::default();
+    fn save_current_session(&mut self) {
+        if let (Some(fs), Some(root), Some(entries)) =
+            (self.fs.as_ref(), self.root.as_ref(), self.entries.as_ref())
+        {
+            let session = fs.session_id();
+            let root = root.clone();
+            let entries = entries.clone();
+            self.session_cache.insert(
+                session,
+                CachedSession {
+                    root: root.clone(),
+                    home: self.home.clone(),
+                    followed: self.followed.clone(),
+                    entries: entries.clone(),
+                },
+            );
+            self.store_dir_cache(session, root, entries);
+        }
+    }
+
+    fn cached_dir(&mut self, session: SessionId, path: &str) -> Option<Vec<FileNode>> {
+        let queue = self.dir_cache.get_mut(&session)?;
+        let ix = queue.iter().position(|(cached, _)| cached == path)?;
+        let (key, entries) = queue.remove(ix)?;
+        queue.push_back((key, entries.clone()));
+        Some(entries)
+    }
+
+    fn store_dir_cache(&mut self, session: SessionId, path: String, entries: Vec<FileNode>) {
+        let queue = self.dir_cache.entry(session).or_default();
+        queue.retain(|(cached, _)| cached != &path);
+        queue.push_back((path, entries));
+        while queue.len() > DIR_CACHE_LIMIT {
+            queue.pop_front();
+        }
+    }
+
+    /// 与当前会话对齐；切换远端会话时优先直接展示缓存或保留旧目录，不出现空白闪烁。
+    pub(crate) fn sync(
+        &mut self,
+        fs: Option<SshFs>,
+        directory: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.target_fs != fs {
+            self.save_current_session();
+            self.target_fs = fs.clone();
+            self.pending_follow = directory.map(ToOwned::to_owned);
             self.navigation_error = None;
-            self.fs = fs;
-            self.root = None;
-            self.followed = None;
-            self.home = None;
-            self.reset(window, cx);
+            self.session_load_seq += 1;
+
+            match fs {
+                None => {
+                    self.browse_task = None;
+                    self.session_task = None;
+                    self.completion = PathCompletion::default();
+                    self.fs = None;
+                    self.root = None;
+                    self.followed = None;
+                    self.home = None;
+                    self.entries = None;
+                    self.error = None;
+                    self.loading.clear();
+                    self.selected = None;
+                    self.generation += 1;
+                    self.rows.bump();
+                    self.path_input_pending = false;
+                    self.sync_path_input(window, cx);
+                    cx.notify();
+                }
+                Some(next_fs) => {
+                    if let Some(cached) = self.session_cache.get(&next_fs.session_id()).cloned() {
+                        let refresh_dir = cached.root.clone();
+                        self.session_task = None;
+                        self.browse_task = None;
+                        self.completion = PathCompletion::default();
+                        self.fs = Some(next_fs.clone());
+                        self.root = Some(cached.root);
+                        self.home = cached.home;
+                        self.followed = cached.followed;
+                        self.entries = Some(cached.entries);
+                        self.error = None;
+                        self.loading.clear();
+                        self.selected = None;
+                        self.generation += 1;
+                        self.rows.bump();
+                        self.path_input_pending = false;
+                        self.sync_path_input(window, cx);
+                        // 立刻展示缓存内容，同时在后台静默刷新以获取最新目录项。
+                        self.spawn_load(next_fs, refresh_dir, cx);
+                        cx.notify();
+                    } else {
+                        // 首次切到未缓存的远端会话：保留当前面板内容，加载完成后一次性切换。
+                        let seq = self.session_load_seq;
+                        self.spawn_session_load(next_fs, directory.map(ToOwned::to_owned), seq, cx);
+                    }
+                }
+            }
             return;
         }
         if self.path_input_pending {
             self.path_input_pending = false;
             self.sync_path_input(window, cx);
+            cx.notify();
         }
         self.show_navigation_error(window, cx);
     }
@@ -296,6 +423,10 @@ impl FilesState {
         let Some(directory) = directory else {
             return;
         };
+        if self.target_fs != self.fs {
+            self.pending_follow = Some(directory.to_string());
+            return;
+        }
         let Some(directory) = expand_home(directory, self.home.as_deref()) else {
             return;
         };
@@ -311,7 +442,7 @@ impl FilesState {
         self.navigate_to(directory, cx);
     }
 
-    /// 只在确认后导航；直接读目录以保留不存在、非目录、权限等错误。
+    /// 只在确认后导航；命中目录缓存时瞬切并后台静默刷新，未命中时直接 `list_dir` 跳过前置 `stat`。
     fn navigate_to(&mut self, text: &str, cx: &mut Context<Self>) {
         let Some(fs) = self.fs.clone() else { return };
         let Some(path) = path_input::resolve_path(
@@ -325,60 +456,87 @@ impl FilesState {
             );
             return;
         };
+        let session_id = fs.session_id();
         self.completion.dismiss();
         self.path_input_pending = false;
         self.generation += 1;
         self.nav_seq += 1;
         self.loading.clear();
+        let had_cache = if let Some(cached) = self.cached_dir(session_id, &path) {
+            self.completion.cache.clear();
+            self.completion.base = Some(path.clone());
+            self.root = Some(path.clone());
+            self.entries = Some(cached);
+            self.error = None;
+            self.selected = None;
+            self.rows.bump();
+            self.save_current_session();
+            self.path_input_pending = true;
+            self.schedule_path_sync(cx);
+            cx.notify();
+            true
+        } else {
+            false
+        };
         let generation = self.generation;
         let seq = self.nav_seq;
-        let task = cx.background_spawn({
+        let bg = cx.background_spawn({
             let path = path.clone();
             async move {
-                let metadata = fs
-                    .stat(path.clone())
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if !metadata.is_dir {
-                    return Err("目标路径不是目录".to_string());
+                match fs.list_dir(path.clone()).await {
+                    Ok(entries) => Ok(entries),
+                    Err(list_error) => {
+                        // 仅在 list_dir 失败时补查一次 stat，以区分「路径存在但不是目录」。
+                        if let Ok(metadata) = fs.stat(path).await
+                            && !metadata.is_dir
+                        {
+                            return Err("目标路径不是目录".to_string());
+                        }
+                        Err(list_error.to_string())
+                    }
                 }
-                fs.list_dir(path).await.map_err(|error| error.to_string())
             }
         });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
+        self.browse_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg.await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation || this.nav_seq != seq {
                     return;
                 }
                 match result {
                     Ok(entries) => {
+                        let nodes = nodes_from(&path, entries);
+                        this.store_dir_cache(session_id, path.clone(), nodes.clone());
                         this.completion.cache.clear();
                         this.completion.base = Some(path.clone());
                         this.root = Some(path.clone());
-                        this.entries = Some(nodes_from(&path, entries));
+                        this.entries = Some(nodes);
                         this.error = None;
-                        this.selected = None;
+                        if !had_cache {
+                            this.selected = None;
+                            this.path_input_pending = true;
+                            this.schedule_path_sync(cx);
+                        }
                         this.rows.bump();
-                        this.path_input_pending = true;
-                        this.schedule_path_sync(cx);
+                        this.save_current_session();
                     }
                     Err(error) => this.navigation_failed(format!("无法打开 {path}：{error}"), cx),
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn navigation_failed(&mut self, message: String, cx: &mut Context<Self>) {
         self.generation += 1;
-        self.root = None;
-        self.entries = None;
-        self.error = Some(message.clone());
+        if self.root.is_none() || self.entries.is_none() {
+            self.root = None;
+            self.entries = None;
+            self.error = Some(message.clone());
+            self.selected = None;
+            self.rows.bump();
+        }
         self.loading.clear();
-        self.selected = None;
-        self.rows.bump();
         self.path_input_pending = false;
         self.completion.dismiss();
         self.navigation_error = Some(message);
@@ -404,69 +562,77 @@ impl FilesState {
             .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
-    /// 重置:清空整棵树并重读根目录。
-    fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_path_input(window, cx);
-        self.reset_no_window(cx);
-    }
-
-    /// 重置状态并按需重读根目录。
-    fn reset_no_window(&mut self, cx: &mut Context<Self>) {
-        self.completion.dismiss();
-        self.completion.cache.clear();
-        self.path_input_pending = true;
-        self.generation += 1;
-        self.entries = None;
-        self.error = None;
-        self.loading.clear();
-        self.selected = None;
-        self.rows.bump();
-        match (self.fs.clone(), self.root.clone()) {
-            (Some(fs), Some(root)) => self.spawn_load(fs, root, cx),
-            (Some(fs), None) => self.spawn_home(fs, cx),
-            (None, _) => {}
-        }
-        cx.notify();
-    }
-
-    /// 取远端家目录作为起始根目录。
-    fn spawn_home(&mut self, fs: SshFs, cx: &mut Context<Self>) {
-        let generation = self.generation;
-        let task = cx.background_spawn(async move { fs.home_dir().await });
-        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+    /// 后台一次性加载新会话的家目录与初始目录列表，就绪后原子切换。
+    fn spawn_session_load(
+        &mut self,
+        fs: SshFs,
+        initial_dir: Option<String>,
+        seq: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.background_spawn({
+            let fs = fs.clone();
+            async move {
+                let home = fs.home_dir().await?;
+                let target = initial_dir
+                    .as_deref()
+                    .and_then(|dir| expand_home(dir, Some(&home)))
+                    .unwrap_or_else(|| home.clone());
+                let (dir, entries) = match fs.list_dir(target.clone()).await {
+                    Ok(entries) => (target, entries),
+                    Err(_) if target != home => (home.clone(), fs.list_dir(home.clone()).await?),
+                    Err(error) => return Err(error),
+                };
+                Ok::<_, SshError>((home, dir, entries))
+            }
+        });
+        self.session_task = Some(cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut cx = cx.clone();
             async move {
-                let home = task.await;
+                let result = task.await;
                 let _ = this.update(&mut cx, |this, cx| {
-                    if this.generation != generation {
+                    if this.session_load_seq != seq || this.target_fs.as_ref() != Some(&fs) {
                         return;
                     }
-                    match home {
-                        Ok(home) => {
-                            this.home = Some(home.clone());
-                            // 家目录可能晚于终端上报的 `~` 到达：算完赶紧让根视图重跑一次
-                            // 上下文同步，否则 `~` 那条目录没人展开（以前靠逐帧兜底）。
-                            let app_root = this.app_root.clone();
-                            if let Some(root) = app_root.upgrade() {
-                                root.update(cx, |root, cx| root.schedule_context_sync(cx));
+                    this.save_current_session();
+                    this.browse_task = None;
+                    this.completion = PathCompletion::default();
+                    this.generation += 1;
+                    this.loading.clear();
+                    this.selected = None;
+                    this.rows.bump();
+                    match result {
+                        Ok((home, dir, entries)) => {
+                            let pending = this.pending_follow.take();
+                            let nodes = nodes_from(&dir, entries);
+                            this.fs = Some(fs);
+                            this.home = Some(home);
+                            this.root = Some(dir.clone());
+                            this.followed = Some(dir);
+                            this.entries = Some(nodes);
+                            this.error = None;
+                            this.path_input_pending = true;
+                            this.save_current_session();
+                            this.schedule_path_sync(cx);
+                            if let Some(pending) = pending {
+                                this.follow_terminal(Some(&pending), cx);
                             }
-                            // 终端已经报过目录、并且已经跳过去了(见 `follow_terminal`):
-                            // 别拿家目录盖回来 —— 两条路都是异步的,谁先回来不一定。
-                            if this.root.is_some() {
-                                return;
-                            }
-                            this.root = Some(home);
-                            this.reset_no_window(cx);
                         }
                         Err(error) => {
+                            this.fs = Some(fs);
+                            this.home = None;
+                            this.root = None;
+                            this.followed = None;
+                            this.entries = None;
                             this.error = Some(error.to_string());
-                            cx.notify();
+                            this.path_input_pending = true;
+                            this.schedule_path_sync(cx);
                         }
                     }
+                    cx.notify();
                 });
             }
-        })
-        .detach();
+        }));
     }
 
     /// 后台重读当前目录。
@@ -478,14 +644,14 @@ impl FilesState {
         }
         self.loading.push(dir.clone());
         let generation = self.generation;
-        let task = cx.background_spawn({
+        let bg = cx.background_spawn({
             let dir = dir.clone();
             async move { fs.list_dir(dir).await }
         });
-        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+        self.browse_task = Some(cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut cx = cx.clone();
             async move {
-                let result = task.await;
+                let result = bg.await;
                 let _ = this.update(&mut cx, |this, cx| {
                     this.loading.retain(|pending| pending != &dir);
                     if this.generation != generation {
@@ -503,11 +669,11 @@ impl FilesState {
                         }
                     };
                     this.entries = Some(entries);
+                    this.save_current_session();
                     cx.notify();
                 });
             }
-        })
-        .detach();
+        }));
     }
 
     fn rows(&mut self) -> Rc<Vec<FileRow>> {
@@ -922,11 +1088,11 @@ impl FilesState {
     }
 
     /// 状态栏 / 工具栏那几枚按钮要的判据（见 [`FilesStatus`]）。
-    pub(super) fn status(&self) -> FilesStatus {
+    pub(super) fn status(&self, cx: &App) -> FilesStatus {
         let selected = self.selected.as_deref().and_then(|path| self.node(path));
         FilesStatus {
-            // 根目录还没问到时就当不可用：上传没处落、刷新也没得刷。
-            ready: self.fs.is_some() && self.root.is_some(),
+            // 根目录与路径框尚未就绪时暂不显示工具栏，避免与加载中间态错位。
+            ready: self.fs.is_some() && self.root.is_some() && self.path_input_visible(cx),
             can_go_up: self.root.as_deref().and_then(parent_dir).is_some(),
             selected: selected.map(|node| node.name.clone()),
             selected_is_dir: selected.is_some_and(|node| node.is_dir),
@@ -938,7 +1104,7 @@ impl FilesState {
         let transfers = self.transfers.read(cx).transfers().to_vec();
         if transfers.is_empty()
             && self.error.is_none()
-            && (self.root.is_none() || self.entries.is_none())
+            && (self.root.is_none() || self.entries.is_none() || !self.path_input_visible(cx))
         {
             return Vec::new();
         }

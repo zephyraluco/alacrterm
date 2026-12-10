@@ -2212,11 +2212,8 @@ impl Terminal {
         self.template.options = options;
     }
 
-    /// Reconnect a finished SSH session while retaining its terminal grid and history.
+    /// Reconnect an SSH session while retaining its terminal grid and history.
     pub fn reconnect(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.lifecycle.state() != ConnectionState::Exited {
-            return false;
-        }
         let TerminalTarget::Ssh(params) = &self.template.target else {
             return false;
         };

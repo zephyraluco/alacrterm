@@ -267,12 +267,26 @@ impl FilesState {
         true
     }
 
+    /// 仅在已有远端路径、正在编辑或保留了失败输入时显示路径框，避免加载期间出现空白占位框。
+    pub(super) fn path_input_visible(&self, cx: &App) -> bool {
+        should_show_path_input(
+            self.fs.is_some(),
+            self.root.is_some(),
+            self.error.is_some(),
+            self.path_input_pending,
+            self.completion.editing,
+            !self.path_input.read(cx).value().is_empty(),
+        )
+    }
+
     pub(in crate::sidebar_panel) fn render_path_input(
         &self,
         state: Entity<Self>,
         cx: &App,
     ) -> Option<AnyElement> {
-        self.fs.as_ref()?;
+        if !self.path_input_visible(cx) {
+            return None;
+        }
         let popup = (self.completion.open && !self.completion.loading).then(|| {
             let mut rows = Vec::new();
             for (ix, path) in self.completion.candidates.iter().enumerate() {
@@ -383,6 +397,24 @@ impl FilesState {
                     ),
                 )
         });
+    }
+}
+
+fn should_show_path_input(
+    has_fs: bool,
+    has_root: bool,
+    has_error: bool,
+    path_input_pending: bool,
+    editing: bool,
+    has_text: bool,
+) -> bool {
+    if !has_fs {
+        return false;
+    }
+    if has_root {
+        !path_input_pending || has_text || editing
+    } else {
+        editing || (has_error && has_text)
     }
 }
 
@@ -537,5 +569,31 @@ mod tests {
             ["/usr/local/", "/usr/lost/"]
         );
         assert!(!directory_candidates("/", "", &entries).contains(&"/../".into()));
+    }
+
+    #[test]
+    fn path_input_stays_hidden_while_initial_remote_directory_is_loading() {
+        assert!(!should_show_path_input(
+            false, false, false, false, false, false
+        ));
+        assert!(!should_show_path_input(
+            true, false, false, false, false, false
+        ));
+        assert!(!should_show_path_input(
+            true, true, false, true, false, false
+        ));
+        assert!(!should_show_path_input(
+            true, false, true, false, false, false
+        ));
+        assert!(should_show_path_input(
+            true, true, false, false, false, true
+        ));
+        assert!(should_show_path_input(true, true, false, true, false, true));
+        assert!(should_show_path_input(
+            true, true, false, false, true, false
+        ));
+        assert!(should_show_path_input(
+            true, false, true, false, false, true
+        ));
     }
 }
