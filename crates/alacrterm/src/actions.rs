@@ -15,7 +15,6 @@ use terminal_view::RenderSettings;
 
 use crate::AppRoot;
 use crate::pane_layout::Dir;
-use crate::sidebar_panel::SidebarView;
 use crate::sidebar_panel::sessions::SessionPath;
 
 actions!(
@@ -37,9 +36,7 @@ actions!(
         FocusPaneRight,
         FocusPaneUp,
         FocusPaneDown,
-        // 侧边栏
-        ToggleSidebar,
-        ShowSessionsView,
+        // 面板
         ShowFilesView,
         // 终端操作
         CopyText,
@@ -273,24 +270,10 @@ impl AppRoot {
             });
         });
 
-        // 侧边栏：不需要窗口。
-        let sidebar_toggle = root.clone();
-        cx.on_action(move |_: &ToggleSidebar, cx: &mut App| {
-            let _ = sidebar_toggle.update(cx, |this, cx| this.toggle_sidebar(cx));
-        });
-
-        let sidebar_sessions = root.clone();
-        cx.on_action(move |_: &ShowSessionsView, cx: &mut App| {
-            let _ = sidebar_sessions.update(cx, |this, cx| {
-                this.open_sidebar_view(SidebarView::Sessions, cx)
-            });
-        });
-
+        // 文件管理器面板：不需要窗口。
         let sidebar_files = root.clone();
         cx.on_action(move |_: &ShowFilesView, cx: &mut App| {
-            let _ = sidebar_files.update(cx, |this, cx| {
-                this.open_sidebar_view(SidebarView::Files, cx)
-            });
+            let _ = sidebar_files.update(cx, |this, cx| this.open_files_sidebar(cx));
         });
 
         // 终端操作：作用于「当前会话」，不需要窗口。

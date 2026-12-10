@@ -15,79 +15,48 @@ use gpui_kit::component::{
 };
 
 use super::files::FilesState;
-use super::{Sidebar, SidebarContent, SidebarView};
-use crate::actions::{NewFolder, NewSession};
+use super::{Sidebar, SidebarContent};
 use crate::assets::IconName;
 use crate::components::SidebarList;
 use crate::dialog::name::open_name_dialog;
 
-/// 面板内容不再为竖向图标栏预留空间。
+/// 渲染 SFTP 文件管理器面板。
 pub(super) fn panel(sidebar: &mut Sidebar, cx: &mut Context<Sidebar>) -> AnyElement {
-    let Some(active) = sidebar.visible().then(|| sidebar.active_view(cx)).flatten() else {
+    if !sidebar.panel_visible(cx) {
         return div().into_any_element();
-    };
+    }
 
-    let rows: Vec<SidebarContent> = match active {
-        SidebarView::Sessions => sidebar
-            .sessions
-            .update(cx, |sessions, cx| sessions.sidebar_items(cx))
-            .into_iter()
-            .map(SidebarContent::Sessions)
-            .collect(),
-        SidebarView::Files => sidebar
-            .files
-            .update(cx, |files, cx| files.sidebar_items(cx))
-            .into_iter()
-            .map(SidebarContent::Files)
-            .collect(),
-    };
+    let rows: Vec<SidebarContent> = sidebar
+        .files
+        .update(cx, |files, cx| files.sidebar_items(cx))
+        .into_iter()
+        .map(SidebarContent)
+        .collect();
 
-    let panel = SidebarList::new(SharedString::from(format!("sidebar-{}", active.id())))
-        .header(sidebar.render_header(cx))
-        // 工具栏只有「文件管理器」有（「会话」那条没有:它那一栏的动作在右键菜单里）。
-        .toolbar(match active {
-            SidebarView::Sessions => None,
-            SidebarView::Files => {
-                let files = sidebar.files.read(cx);
-                let ready = files.status(cx).ready;
-                let path_input = files.render_path_input(sidebar.files.clone(), cx);
-                (ready || path_input.is_some()).then(|| {
-                    v_flex()
-                        .w_full()
-                        .flex_none()
-                        .gap_2()
-                        .children(ready.then(|| files_toolbar(sidebar.files.clone(), cx)))
-                        .children(path_input)
-                        .into_any_element()
-                })
-            }
+    let toolbar = {
+        let files = sidebar.files.read(cx);
+        let ready = files.status(cx).ready;
+        let path_input = files.render_path_input(sidebar.files.clone(), cx);
+        (ready || path_input.is_some()).then(|| {
+            v_flex()
+                .w_full()
+                .flex_none()
+                .gap_2()
+                .children(ready.then(|| files_toolbar(sidebar.files.clone(), cx)))
+                .children(path_input)
+                .into_any_element()
         })
-        .children(rows);
-
-    let panel = match active {
-        SidebarView::Sessions => div()
-            .size_full()
-            .context_menu(move |menu, _window, _cx| {
-                menu.menu_with_icon(
-                    "新建会话",
-                    IconName::Plus,
-                    Box::new(NewSession { folder: None }),
-                )
-                .menu_with_icon(
-                    "新建文件夹",
-                    IconName::FolderPlus,
-                    Box::new(NewFolder { parent: None }),
-                )
-            })
-            .child(panel)
-            .into_any_element(),
-        SidebarView::Files => files_panel(panel, sidebar.files.clone()),
     };
+
+    let panel = SidebarList::new(SharedString::from("sidebar-files"))
+        .header(sidebar.render_header(cx))
+        .toolbar(toolbar)
+        .children(rows);
 
     div()
         .size_full()
         .key_context(crate::keymap::SIDEBAR_CONTEXT)
-        .child(panel)
+        .child(files_panel(panel, sidebar.files.clone()))
         .into_any_element()
 }
 

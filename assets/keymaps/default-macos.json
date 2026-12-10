@@ -30,8 +30,6 @@
       "cmd-shift-right": "alacrterm::FocusPaneRight",
       "cmd-shift-up": "alacrterm::FocusPaneUp",
       "cmd-shift-down": "alacrterm::FocusPaneDown",
-      "cmd-b": "alacrterm::ToggleSidebar",
-      "cmd-shift-e": "alacrterm::ShowSessionsView",
       "cmd-shift-g": "alacrterm::ShowFilesView",
       "cmd-shift-m": "alacrterm::NewSessionDialog",
       "cmd-,": "alacrterm::OpenSettings",

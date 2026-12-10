@@ -30,8 +30,6 @@
       "ctrl-shift-right": "alacrterm::FocusPaneRight",
       "ctrl-shift-up": "alacrterm::FocusPaneUp",
       "ctrl-shift-down": "alacrterm::FocusPaneDown",
-      "ctrl-shift-b": "alacrterm::ToggleSidebar",
-      "ctrl-shift-e": "alacrterm::ShowSessionsView",
       "ctrl-shift-g": "alacrterm::ShowFilesView",
       "ctrl-shift-m": "alacrterm::NewSessionDialog",
       "ctrl-,": "alacrterm::OpenSettings",

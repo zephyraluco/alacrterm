@@ -57,9 +57,9 @@ use gpui_kit::component::{
     resizable::{h_resizable, resizable_panel},
     v_flex,
 };
+use sidebar_panel::Sidebar;
 use sidebar_panel::files::FilesState;
 use sidebar_panel::sessions::SessionsState;
-use sidebar_panel::{Sidebar, SidebarView};
 use tab_bar::{TerminalDockSkin, TerminalTabBar};
 use terminal_panel::TabPane;
 use transfer_manager::{TransferDone, TransferManager};
@@ -86,9 +86,7 @@ pub struct AppRoot {
     tabs: Vec<Entity<TabPane>>,
     /// 当前标签页下标。
     active: usize,
-    /// 侧边栏。
-    sidebar: Entity<Sidebar>,
-    _sidebar_sub: Subscription,
+    /// 内嵌在终端容器右侧的文件管理器面板。
     right_sidebar: Entity<Sidebar>,
     _right_sidebar_sub: Subscription,
     /// 「会话」视图状态。
@@ -205,12 +203,8 @@ impl AppRoot {
             });
         });
         let files = cx.new(|cx| FilesState::new(window, app_root, transfers.clone(), cx));
-        let sidebar =
-            cx.new(|cx| Sidebar::new(sessions.clone(), files.clone(), SidebarView::Sessions, cx));
-        let right_sidebar =
-            cx.new(|cx| Sidebar::new(sessions.clone(), files.clone(), SidebarView::Files, cx));
+        let right_sidebar = cx.new(|cx| Sidebar::new(files.clone(), cx));
         let right_sidebar_sub = cx.observe(&right_sidebar, |_, _, cx| cx.notify());
-        let sidebar_sub = cx.observe(&sidebar, |_, _, cx| cx.notify());
 
         platform::start_wayx();
         let wayx_watch = cx.spawn(async move |root, cx| {
@@ -249,8 +243,6 @@ impl AppRoot {
             _system_monitor_sub: system_monitor_sub,
             tabs: Vec::new(),
             active: 0,
-            sidebar,
-            _sidebar_sub: sidebar_sub,
             right_sidebar,
             _right_sidebar_sub: right_sidebar_sub,
             sessions,
@@ -490,9 +482,7 @@ impl AppRoot {
                 .accessibility_label("文件管理器")
                 .selected(selected)
                 .on_click(move |_, _, cx| {
-                    let _ = right_sidebar.update(cx, |sidebar, cx| {
-                        sidebar.toggle_view(SidebarView::Files, cx)
-                    });
+                    let _ = right_sidebar.update(cx, |sidebar, cx| sidebar.toggle(cx));
                 });
             bar = bar.right(
                 h_flex()
@@ -527,9 +517,6 @@ impl AppRoot {
                     .tooltip("菜单")
                     .accessibility_label("菜单")
                     .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _window, cx| {
-                        let sessions_visible = root
-                            .read_with(cx, |root, cx| root.sidebar.read(cx).panel_visible(cx))
-                            .unwrap_or(false);
                         let remote_active = root
                             .read_with(cx, |root, cx| {
                                 root.right_sidebar.read(cx).files_view_available(cx)
@@ -539,7 +526,6 @@ impl AppRoot {
                             .read_with(cx, |root, cx| root.is_files_sidebar_visible(cx))
                             .unwrap_or(false);
 
-                        let toggle_sessions_root = root.clone();
                         let toggle_files_root = root.clone();
                         let update_root = root.clone();
 
@@ -558,18 +544,6 @@ impl AppRoot {
                                 }),
                         )
                         .separator()
-                        .item(
-                            PopupMenuItem::new(if sessions_visible {
-                                "隐藏会话侧边栏"
-                            } else {
-                                "显示会话侧边栏"
-                            })
-                            .icon(crate::assets::ui_icon(assets::IconName::PanelLeft))
-                            .on_click(move |_, _, cx| {
-                                let _ = toggle_sessions_root
-                                    .update(cx, |root, cx| root.toggle_sidebar(cx));
-                            }),
-                        )
                         .item(
                             PopupMenuItem::new(if files_visible {
                                 "隐藏 SFTP 文件管理器"
@@ -606,9 +580,7 @@ impl AppRoot {
 
 impl Render for AppRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 侧边栏与内嵌文件管理器宽度每帧钉回用户拖拽值（纯布局，无副作用）。
-        self.sidebar
-            .update(cx, |sidebar, cx| sidebar.pin_width(window, cx));
+        // 内嵌文件管理器宽度每帧钉回用户拖拽值（纯布局，无副作用）。
         self.right_sidebar
             .update(cx, |sidebar, cx| sidebar.pin_width(window, cx));
 
@@ -645,7 +617,7 @@ impl Render for AppRoot {
             }
         }
 
-        // 主体：左侧会话栏 | 终端容器（终端区 + 内嵌文件管理器 + 底部状态栏）。
+        // 主体：终端容器（终端区 + 内嵌文件管理器 + 底部状态栏）。
         //
         // ⚠️ 这里**不做**业务同步（当前标签页 / 窗口标题 / 文件管理器 / 侧栏可用性都由
         // [`Self::sync_active_context`] 在事件里完成）。渲染只管按现有状态摆界面。
@@ -657,7 +629,7 @@ impl Render for AppRoot {
         } else {
             self.render_welcome(cx)
         };
-        let mid_column = v_flex()
+        let body = v_flex()
             .h_full()
             .w_full()
             .overflow_hidden()
@@ -673,36 +645,6 @@ impl Render for AppRoot {
                 column.child(self.render_terminal_status_bar(cx))
             })
             .into_any_element();
-
-        // 分栏组：最左整列 | 终端容器。
-        let visible = self.sidebar.read(cx).panel_visible(cx);
-        let width = self.sidebar.read(cx).width();
-        let resize = self.sidebar.read(cx).resize_state().clone();
-        let sidebar_state = self.sidebar.downgrade();
-        let panel = self.sidebar.clone();
-        let body = if visible {
-            h_resizable("main-split")
-                .with_state(&resize)
-                // 拖拽结束后记下整列宽度。
-                .on_resize(move |state, _window, cx| {
-                    if let Some(width) = state.read(cx).sizes().first().copied() {
-                        let _ = sidebar_state
-                            .update(cx, |sidebar, cx| sidebar.set_panel_width(width, cx));
-                    }
-                })
-                .child(
-                    resizable_panel()
-                        .size(width)
-                        // 可以拖到左沿以折叠面板。
-                        .size_range(px(0.)..Pixels::MAX)
-                        .flex_none()
-                        .child(panel),
-                )
-                .child(resizable_panel().child(mid_column))
-                .into_any_element()
-        } else {
-            mid_column
-        };
 
         v_flex()
             .id("app-root")
