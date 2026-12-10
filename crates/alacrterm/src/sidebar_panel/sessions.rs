@@ -7,6 +7,47 @@ use crate::terminal_panel::SessionRequest;
 use session::{SessionEntry, SessionTree};
 pub(crate) use session::{SessionPath, SessionRecord};
 
+/// Command palette search metadata (intentionally excludes connection credentials).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionSummary {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) folder: Option<String>,
+    pub(crate) user: String,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+}
+
+impl SessionSummary {
+    fn collect(entries: &[SessionEntry], folders: &mut Vec<String>, out: &mut Vec<Self>) {
+        for entry in entries {
+            match entry {
+                SessionEntry::Folder(folder) => {
+                    folders.push(folder.name.clone());
+                    Self::collect(&folder.children, folders, out);
+                    folders.pop();
+                }
+                SessionEntry::Session(record) => out.push(Self {
+                    id: record.id,
+                    name: record.name.clone(),
+                    folder: (!folders.is_empty()).then(|| folders.join(" / ")),
+                    user: record.user.clone(),
+                    host: record.host.clone(),
+                    port: record.port,
+                }),
+            }
+        }
+    }
+
+    pub(crate) fn endpoint(&self) -> String {
+        if self.port == 22 {
+            format!("{}@{}", self.user, self.host)
+        } else {
+            format!("{}@{}:{}", self.user, self.host, self.port)
+        }
+    }
+}
+
 /// Menu metadata intentionally excludes connection credentials.
 #[derive(Clone)]
 pub(crate) enum SessionMenuEntry {
@@ -65,6 +106,32 @@ impl SessionsState {
 
     pub(crate) fn menu_entries(&self) -> Vec<SessionMenuEntry> {
         SessionMenuEntry::from_entries(self.tree.entries())
+    }
+
+    pub(crate) fn summaries(&self) -> Vec<SessionSummary> {
+        let mut folders = Vec::new();
+        let mut out = Vec::new();
+        SessionSummary::collect(self.tree.entries(), &mut folders, &mut out);
+        out
+    }
+
+    pub(crate) fn path_by_id(&self, id: u64) -> Option<SessionPath> {
+        fn find(entries: &[SessionEntry], id: u64, path: &mut SessionPath) -> bool {
+            for (ix, entry) in entries.iter().enumerate() {
+                path.push(ix);
+                match entry {
+                    SessionEntry::Session(record) if record.id == id => return true,
+                    SessionEntry::Folder(folder) if find(&folder.children, id, path) => {
+                        return true;
+                    }
+                    _ => {}
+                }
+                path.pop();
+            }
+            false
+        }
+        let mut path = SessionPath::new();
+        find(self.tree.entries(), id, &mut path).then_some(path)
     }
 
     pub(crate) fn request_by_id(&self, id: u64) -> Option<SessionRequest> {
@@ -220,8 +287,31 @@ mod menu_tests {
             Some("Root")
         );
         assert_eq!(state.tree.entry(&[2]).unwrap().id(), 2);
+        assert_eq!(state.path_by_id(2), Some(vec![2]));
+        assert_eq!(
+            state.summaries(),
+            vec![
+                SessionSummary {
+                    id: 3,
+                    name: "Root".into(),
+                    folder: None,
+                    user: "test".into(),
+                    host: "example.invalid".into(),
+                    port: 22,
+                },
+                SessionSummary {
+                    id: 2,
+                    name: "Nested".into(),
+                    folder: None,
+                    user: "test".into(),
+                    host: "example.invalid".into(),
+                    port: 22,
+                },
+            ]
+        );
         state.tree.remove(&[2]);
         assert!(state.request_by_id(2).is_none());
+        assert!(state.path_by_id(2).is_none());
         assert!(state.request_by_id(1).is_none());
     }
 }

@@ -22,6 +22,7 @@ actions!(
     [
         // 会话 / 设置
         NewLocalTerminal,
+        OpenCommandPalette,
         OpenSettings,
         OpenUpdateDialog,
         // 会话 / 标签
@@ -181,6 +182,13 @@ impl AppRoot {
         cx.on_action(move |_: &NewSessionDialog, cx: &mut App| {
             Self::defer_after_update(session_dialog_root.clone(), cx, |this, window, cx| {
                 this.open_new_session_dialog(None, window, cx)
+            });
+        });
+
+        let palette_root = root.clone();
+        cx.on_action(move |_: &OpenCommandPalette, cx: &mut App| {
+            Self::defer_after_update(palette_root.clone(), cx, |this, window, cx| {
+                this.open_command_palette(window, cx)
             });
         });
 

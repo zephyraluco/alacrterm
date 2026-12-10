@@ -32,6 +32,7 @@
       "cmd-shift-down": "alacrterm::FocusPaneDown",
       "cmd-shift-g": "alacrterm::ShowFilesView",
       "cmd-shift-m": "alacrterm::NewSessionDialog",
+      "cmd-shift-p": "alacrterm::OpenCommandPalette",
       "cmd-,": "alacrterm::OpenSettings",
       "cmd-=": "alacrterm::IncreaseFontSize",
       "cmd-shift-=": "alacrterm::IncreaseFontSize",

@@ -13,6 +13,7 @@
 
 mod actions;
 pub mod assets;
+mod command_palette;
 pub use completion;
 mod components;
 pub mod config;
@@ -41,11 +42,12 @@ mod wayx_control;
 mod welcome;
 pub mod x11;
 
+use command_palette::CommandPalette;
 use gpui::{
     Anchor, AnyElement, App, AppContext as _, AsyncApp, Context, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels,
-    Render, Styled as _, Subscription, WeakEntity, Window, WindowHandle, div,
-    prelude::FluentBuilder as _, px,
+    Focusable as _, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement as _, Pixels, Render, Styled as _, Subscription, WeakEntity, Window,
+    WindowHandle, div, prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Placement, Root, Selectable as _, Sizable as _, TitleBar, WindowExt as _,
@@ -108,6 +110,9 @@ pub struct AppRoot {
     settings_window: Option<WindowHandle<Root>>,
     /// 文件预览窗口句柄(一个窗口装多个标签,见 [`crate::editor_window`])。
     editor_window: Option<WindowHandle<Root>>,
+    /// 顶部标题栏 Command Center 命令与会话面板。
+    command_palette: Entity<CommandPalette>,
+    _command_palette_sub: Subscription,
     /// 「背景」焦点。
     background_focus: FocusHandle,
     /// 上一次已经应用过的活动上下文（见 [`AppRoot::sync_active_context`]）。
@@ -142,6 +147,22 @@ struct ActiveContext {
 }
 
 impl AppRoot {
+    /// 打开标题栏 Command Center 搜索与命令面板。
+    pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_palette
+            .update(cx, |palette, cx| palette.open(window, cx));
+    }
+
+    /// 将焦点归还给当前活动终端（没有打开终端时回到窗口背景焦点）。
+    pub(crate) fn focus_active_terminal(&self, window: &mut Window, cx: &mut App) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            let focus = tab.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        } else {
+            window.focus(&self.background_focus, cx);
+        }
+    }
+
     /// 点击终端之外时把焦点从终端拿走。
     fn on_background_mouse_down(
         &mut self,
@@ -202,7 +223,9 @@ impl AppRoot {
                 )
             });
         });
-        let files = cx.new(|cx| FilesState::new(window, app_root, transfers.clone(), cx));
+        let files = cx.new(|cx| FilesState::new(window, app_root.clone(), transfers.clone(), cx));
+        let command_palette = cx.new(|cx| CommandPalette::new(app_root, window, cx));
+        let command_palette_sub = cx.observe(&command_palette, |_, _, cx| cx.notify());
         let right_sidebar = cx.new(|cx| Sidebar::new(files.clone(), cx));
         let right_sidebar_sub = cx.observe(&right_sidebar, |_, _, cx| cx.notify());
 
@@ -257,6 +280,8 @@ impl AppRoot {
             pending_session_group: None,
             settings_window: None,
             editor_window: None,
+            command_palette,
+            _command_palette_sub: command_palette_sub,
             background_focus: cx.focus_handle(),
             last_context: None,
             context_sync_scheduled: false,
@@ -596,6 +621,7 @@ impl Render for AppRoot {
                 let tabs = self.zoom_tab_bar.render_title_bar(&context, window, cx);
                 return v_flex()
                     .id("app-root-zoomed")
+                    .relative()
                     .size_full()
                     .bg(cx.theme().background)
                     .child(
@@ -613,6 +639,11 @@ impl Render for AppRoot {
                             .child(self.render_terminal_workspace(cx)),
                     )
                     .child(self.render_terminal_status_bar(cx))
+                    .children(
+                        self.command_palette
+                            .read(cx)
+                            .render_overlay(self.command_palette.clone(), cx),
+                    )
                     .into_any_element();
             }
         }
@@ -648,6 +679,7 @@ impl Render for AppRoot {
 
         v_flex()
             .id("app-root")
+            .relative()
             .size_full()
             .track_focus(&self.background_focus)
             .on_mouse_down(
@@ -655,44 +687,58 @@ impl Render for AppRoot {
                 cx.listener(Self::on_background_mouse_down),
             )
             .bg(cx.theme().background)
-            // 顶部：自绘标题栏。
+            // 顶部：自绘标题栏 + 相对整个窗口居中的 Command Center 触发条。
             .child(
-                TitleBar::new().child(
-                    h_flex()
-                        .w_full()
-                        .px(px(8.))
-                        .items_center()
-                        .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(
+                        TitleBar::new().child(
                             h_flex()
-                                .flex_none()
+                                .w_full()
+                                .px(px(8.))
                                 .items_center()
-                                .gap(px(8.))
-                                .child(assets::app_icon(px(18.)))
-                                .child(self.app_menu_button(cx)),
-                        )
-                        .child(div().flex_1().min_w_0())
-                        .child(updates::model(cx))
-                        .child(self.wayx_button(cx))
-                        .child(
-                            div()
-                                .id("settings-control-area")
-                                .occlude()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .child(
-                                    Button::new("settings-control")
-                                        .ghost()
-                                        .icon(crate::assets::ui_icon(assets::IconName::Settings))
-                                        .tooltip("设置")
-                                        .accessibility_label("设置")
-                                        .on_click(|_, window, cx| {
-                                            window.dispatch_action(
-                                                Box::new(actions::OpenSettings),
-                                                cx,
-                                            );
-                                        }),
+                                    h_flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(assets::app_icon(px(18.)))
+                                        .child(self.app_menu_button(cx)),
+                                )
+                                .child(div().flex_1().min_w_0())
+                                .child(updates::model(cx))
+                                .child(self.wayx_button(cx))
+                                .child(
+                                    div()
+                                        .id("settings-control-area")
+                                        .occlude()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .child(
+                                            Button::new("settings-control")
+                                                .ghost()
+                                                .icon(crate::assets::ui_icon(
+                                                    assets::IconName::Settings,
+                                                ))
+                                                .tooltip("设置")
+                                                .accessibility_label("设置")
+                                                .on_click(|_, window, cx| {
+                                                    window.dispatch_action(
+                                                        Box::new(actions::OpenSettings),
+                                                        cx,
+                                                    );
+                                                }),
+                                        ),
                                 ),
                         ),
-                ),
+                    )
+                    .child(
+                        self.command_palette
+                            .read(cx)
+                            .render_trigger(self.command_palette.clone(), cx),
+                    ),
             )
             .child(
                 div()
@@ -702,7 +748,12 @@ impl Render for AppRoot {
                     .overflow_hidden()
                     .child(body),
             )
-            // 覆盖层由 gpui-kit 的 `Root` 渲染。
+            // 覆盖层由 gpui-kit 的 `Root` 渲染；命令面板通过 `deferred` 浮于顶层。
+            .children(
+                self.command_palette
+                    .read(cx)
+                    .render_overlay(self.command_palette.clone(), cx),
+            )
             .into_any_element()
     }
 }
