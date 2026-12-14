@@ -150,8 +150,11 @@ struct ActiveContext {
 impl AppRoot {
     /// 打开标题栏 Command Center 搜索与命令面板。
     pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.command_palette
-            .update(cx, |palette, cx| palette.open(window, cx));
+        // Opening refreshes items by reading AppRoot. Release its update lease first.
+        let palette = self.command_palette.clone();
+        window.defer(cx, move |window, cx| {
+            palette.update(cx, |palette, cx| palette.open(window, cx));
+        });
     }
 
     /// 将焦点归还给当前活动终端（没有打开终端时回到窗口背景焦点）。
