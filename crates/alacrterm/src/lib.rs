@@ -693,46 +693,26 @@ impl Render for AppRoot {
                     .relative()
                     .w_full()
                     .child(
-                        TitleBar::new().child(
-                            h_flex()
-                                .w_full()
-                                .px(px(8.))
-                                .items_center()
-                                .child(
-                                    h_flex()
-                                        .flex_none()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(assets::app_icon(px(18.)))
-                                        .child(self.app_menu_button(cx)),
-                                )
-                                .child(div().flex_1().min_w_0())
-                                .child(updates::model(cx))
-                                .child(self.wayx_button(cx))
-                                .child(
-                                    div()
-                                        .id("settings-control-area")
-                                        .occlude()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .child(
-                                            Button::new("settings-control")
-                                                .ghost()
-                                                .icon(crate::assets::ui_icon(
-                                                    assets::IconName::Settings,
-                                                ))
-                                                .tooltip("设置")
-                                                .accessibility_label("设置")
-                                                .on_click(|_, window, cx| {
-                                                    window.dispatch_action(
-                                                        Box::new(actions::OpenSettings),
-                                                        cx,
-                                                    );
-                                                }),
-                                        ),
-                                ),
-                        ),
+                        TitleBar::new()
+                            .when(!cfg!(target_os = "macos"), |bar| bar.pl_0())
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .pl(px(10.))
+                                    .pr(px(8.))
+                                    .items_center()
+                                    .child(
+                                        h_flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(assets::app_icon(px(18.)))
+                                            .child(self.app_menu_button(cx)),
+                                    )
+                                    .child(div().flex_1().min_w_0())
+                                    .child(updates::model(cx))
+                                    .child(self.wayx_button(cx)),
+                            ),
                     )
                     .child(
                         self.command_palette
