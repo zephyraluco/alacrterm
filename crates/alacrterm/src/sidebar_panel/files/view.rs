@@ -71,7 +71,7 @@ impl FilesItem {
                 };
                 let foreign = state
                     .read_with(&*cx, |files, _| {
-                        files.fs.as_ref().map(SshFs::session_id)
+                        files.operation_fs().map(SshFs::session_id)
                             != Some(transfer.source.session_id())
                     })
                     .unwrap_or(true);

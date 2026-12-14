@@ -167,7 +167,7 @@ impl FilesState {
 
     fn query_candidates(&mut self, cx: &mut Context<Self>) {
         self.completion.dismiss();
-        let Some(fs) = self.fs.clone() else {
+        let Some(fs) = self.operation_fs().cloned() else {
             return;
         };
         let Some((dir, prefix)) = query_parts(
@@ -270,7 +270,7 @@ impl FilesState {
     /// 仅在已有远端路径、正在编辑或保留了失败输入时显示路径框，避免加载期间出现空白占位框。
     pub(super) fn path_input_visible(&self, cx: &App) -> bool {
         should_show_path_input(
-            self.fs.is_some(),
+            self.operation_fs().is_some(),
             self.root.is_some(),
             self.error.is_some(),
             self.path_input_pending,

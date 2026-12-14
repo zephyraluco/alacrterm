@@ -232,7 +232,15 @@ pub(crate) struct FilesState {
     _input_sub: Subscription,
 }
 
+fn active_fs<'a>(displayed: Option<&'a SshFs>, target: Option<&SshFs>) -> Option<&'a SshFs> {
+    displayed.filter(|fs| Some(*fs) == target)
+}
+
 impl FilesState {
+    fn operation_fs(&self) -> Option<&SshFs> {
+        active_fs(self.fs.as_ref(), self.target_fs.as_ref())
+    }
+
     /// 有没有「必须拿到窗口才能做」的待办（路径框刷新）。
     ///
     /// 根视图据此决定即使上下文快照没变也要跑一次同步（见
@@ -249,7 +257,7 @@ impl FilesState {
         if let Some(entries) = self.dir_cache.get_mut(&session) {
             entries.retain(|(path, _)| path != dir);
         }
-        if self.fs.as_ref().map(SshFs::session_id) == Some(session) {
+        if self.operation_fs().map(SshFs::session_id) == Some(session) {
             self.reload_dir(dir, cx);
         }
     }
@@ -393,6 +401,7 @@ impl FilesState {
                         // 首次切到未缓存的远端会话：保留当前面板内容，加载完成后一次性切换。
                         let seq = self.session_load_seq;
                         self.spawn_session_load(next_fs, directory.map(ToOwned::to_owned), seq, cx);
+                        cx.notify();
                     }
                 }
             }
@@ -444,7 +453,9 @@ impl FilesState {
 
     /// 只在确认后导航；命中目录缓存时瞬切并后台静默刷新，未命中时直接 `list_dir` 跳过前置 `stat`。
     fn navigate_to(&mut self, text: &str, cx: &mut Context<Self>) {
-        let Some(fs) = self.fs.clone() else { return };
+        let Some(fs) = self.operation_fs().cloned() else {
+            return;
+        };
         let Some(path) = path_input::resolve_path(
             text,
             self.root.as_deref().or(self.completion.base.as_deref()),
@@ -714,7 +725,7 @@ impl FilesState {
     /// Classification happens after download; external opens retain their cache
     /// until a later process cleans the stale instance directory.
     pub(super) fn open_file(&mut self, path: FilePath, cx: &mut Context<Self>) {
-        let (Some(fs), Some(node)) = (self.fs.clone(), self.node(&path)) else {
+        let (Some(fs), Some(node)) = (self.operation_fs().cloned(), self.node(&path)) else {
             return;
         };
         let (remote, name, size) = (node.path.clone(), node.name.clone(), node.size);
@@ -740,7 +751,7 @@ impl FilesState {
     ///
     /// ⚠️ 目标位置要问系统(异步),所以先拿通道、再在任务里等用户选完才真的开传。
     pub(super) fn download_as(&mut self, path: FilePath, cx: &mut Context<Self>) {
-        let (Some(fs), Some(node)) = (self.fs.clone(), self.node(&path)) else {
+        let (Some(fs), Some(node)) = (self.operation_fs().cloned(), self.node(&path)) else {
             return;
         };
         let (remote, name, is_dir) = (node.path.clone(), node.name.clone(), node.is_dir);
@@ -764,6 +775,9 @@ impl FilesState {
                     };
                     let _ = state.update(&mut cx, |this, cx| {
                         // 远端目录名会落在选中的目录下面。
+                        if this.operation_fs() != Some(&fs) {
+                            return;
+                        }
                         let transfer = fs.download(vec![remote.clone()], dir);
                         this.spawn_transfer(
                             fs.clone(),
@@ -788,6 +802,9 @@ impl FilesState {
                     return;
                 };
                 let _ = state.update(&mut cx, |this, cx| {
+                    if this.operation_fs() != Some(&fs) {
+                        return;
+                    }
                     let transfer = fs.download_one(remote.clone(), target);
                     this.spawn_transfer(
                         fs.clone(),
@@ -805,7 +822,7 @@ impl FilesState {
 
     /// 「下载到下载目录」:不问路径,直接落到系统下载目录(单个文件重名了自动改名)。
     pub(super) fn download_to_download_dir(&mut self, path: FilePath, cx: &mut Context<Self>) {
-        let (Some(fs), Some(node)) = (self.fs.clone(), self.node(&path)) else {
+        let (Some(fs), Some(node)) = (self.operation_fs().cloned(), self.node(&path)) else {
             return;
         };
         let dir = download_dir();
@@ -833,7 +850,7 @@ impl FilesState {
         if locals.is_empty() {
             return;
         }
-        let (Some(fs), Some(dir)) = (self.fs.clone(), self.upload_target_dir()) else {
+        let (Some(fs), Some(dir)) = (self.operation_fs().cloned(), self.upload_target_dir()) else {
             return;
         };
         let label: SharedString = match locals.as_slice() {
@@ -868,7 +885,7 @@ impl FilesState {
 
     /// 「刷新」:重读当前根目录(远端可能被别处改过)。
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
-        if let (Some(fs), Some(root)) = (self.fs.clone(), self.root.clone()) {
+        if let (Some(fs), Some(root)) = (self.operation_fs().cloned(), self.root.clone()) {
             self.spawn_load(fs, root, cx);
         }
     }
@@ -918,7 +935,7 @@ impl FilesState {
 
     /// 在当前根目录下新建一个文件夹（名字来自「新建文件夹」对话框）。
     pub(super) fn create_dir(&mut self, name: String, cx: &mut Context<Self>) {
-        let (Some(fs), Some(root)) = (self.fs.clone(), self.root.clone()) else {
+        let (Some(fs), Some(root)) = (self.operation_fs().cloned(), self.root.clone()) else {
             return;
         };
         // ⚠️ 名字里带 `/` 会让它落到别的目录去，直接挡掉（与新建文件夹的语义不符）。
@@ -932,7 +949,7 @@ impl FilesState {
 
     /// 在当前根目录下新建一个空文件（名字来自「新建文件」对话框）。
     pub(super) fn create_file(&mut self, name: String, cx: &mut Context<Self>) {
-        let (Some(fs), Some(root)) = (self.fs.clone(), self.root.clone()) else {
+        let (Some(fs), Some(root)) = (self.operation_fs().cloned(), self.root.clone()) else {
             return;
         };
         if name.contains('/') {
@@ -954,7 +971,7 @@ impl FilesState {
         let Some(node) = self.node(&path) else {
             return;
         };
-        let (Some(fs), Some(dir)) = (self.fs.clone(), parent_dir(&node.path)) else {
+        let (Some(fs), Some(dir)) = (self.operation_fs().cloned(), parent_dir(&node.path)) else {
             return;
         };
         if name.contains('/') {
@@ -986,7 +1003,7 @@ impl FilesState {
         let Some(node) = self.node(&path) else {
             return;
         };
-        let (Some(fs), Some(root)) = (self.fs.clone(), self.root.clone()) else {
+        let (Some(fs), Some(root)) = (self.operation_fs().cloned(), self.root.clone()) else {
             return;
         };
         let (label, remote, is_dir) = (node.name.clone(), node.path.clone(), node.is_dir);
@@ -1078,7 +1095,7 @@ impl FilesState {
 
     /// 重读当前显示的远端目录（上传 / 下载完成或预览写回后）。
     pub(crate) fn reload_dir(&mut self, dir: &str, cx: &mut Context<Self>) {
-        let Some(fs) = self.fs.clone() else {
+        let Some(fs) = self.operation_fs().cloned() else {
             return;
         };
         if self.root.as_deref() == Some(dir) {
@@ -1092,7 +1109,9 @@ impl FilesState {
         let selected = self.selected.as_deref().and_then(|path| self.node(path));
         FilesStatus {
             // 根目录与路径框尚未就绪时暂不显示工具栏，避免与加载中间态错位。
-            ready: self.fs.is_some() && self.root.is_some() && self.path_input_visible(cx),
+            ready: self.operation_fs().is_some()
+                && self.root.is_some()
+                && self.path_input_visible(cx),
             can_go_up: self.root.as_deref().and_then(parent_dir).is_some(),
             selected: selected.map(|node| node.name.clone()),
             selected_is_dir: selected.is_some_and(|node| node.is_dir),
@@ -1117,6 +1136,9 @@ impl FilesState {
             state: state.clone(),
             id: transfer.id,
         }));
+        if self.target_fs != self.fs {
+            return items;
+        }
         if self.root.is_none() {
             if self.error.is_some() {
                 items.push(FilesItem::Placeholder {
@@ -1170,6 +1192,16 @@ mod tests {
         let next_connection = terminal::SshFs::new(params);
         assert_eq!(first.session_id(), same_connection.session_id());
         assert_ne!(first.session_id(), next_connection.session_id());
+    }
+
+    #[test]
+    fn operations_require_the_active_connection() {
+        let params = terminal::SshParams::new("example.test", 22, "user");
+        let displayed = terminal::SshFs::new(params.clone());
+        let next = terminal::SshFs::new(params);
+        assert!(super::active_fs(Some(&displayed), Some(&next)).is_none());
+        assert!(super::active_fs(Some(&displayed), None).is_none());
+        assert!(super::active_fs(Some(&displayed), Some(&displayed.clone())).is_some());
     }
 
     /// 状态栏那枚「上一目录」:根目录 `/` 没有上一级(所以按不了),其余往上一层层切。
