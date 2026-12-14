@@ -59,6 +59,12 @@ struct PaletteContext {
     files_visible: bool,
 }
 
+impl PaletteItem {
+    fn restores_terminal_focus(&self) -> bool {
+        matches!(self, Self::Command(command) if command.id == CommandId::ToggleFilesSidebar)
+    }
+}
+
 /// 标题栏 Command Center 状态与浮动面板。
 pub(crate) struct CommandPalette {
     root: WeakEntity<AppRoot>,
@@ -196,7 +202,7 @@ impl CommandPalette {
     }
 
     fn execute_item(&mut self, item: PaletteItem, window: &mut Window, cx: &mut Context<Self>) {
-        self.close(false, window, cx);
+        self.close(item.restores_terminal_focus(), window, cx);
         let root = self.root.clone();
         match item {
             PaletteItem::Session(session) => {
@@ -838,6 +844,26 @@ fn scroll_child_index(items: &[PaletteItem], target: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sftp_toggle_restores_terminal_focus() {
+        for files_visible in [true, false] {
+            let items = build_items(
+                "> sftp",
+                &[],
+                PaletteContext {
+                    remote_active: true,
+                    has_tabs: true,
+                    files_visible,
+                },
+            );
+            assert_eq!(items.len(), 1);
+            assert!(items[0].restores_terminal_focus());
+        }
+        assert!(
+            !build_items("> settings", &[], PaletteContext::default())[0].restores_terminal_focus()
+        );
+    }
 
     fn sample_sessions() -> Vec<SessionSummary> {
         vec![
