@@ -1,4 +1,4 @@
-//! 侧边栏面板与全局底部状态栏的装配。
+//! 侧边栏面板内容与工具栏的装配。
 
 use std::path::PathBuf;
 
@@ -7,7 +7,7 @@ use gpui::{
     IntoElement, ParentElement as _, PathPromptOptions, SharedString, Styled as _, Window, div, px,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Placement, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Placement, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{ContextMenuExt as _, PopupMenuItem},
@@ -15,127 +15,48 @@ use gpui_kit::component::{
 };
 
 use super::files::FilesState;
-use super::{Sidebar, SidebarContent, SidebarView};
-use crate::actions::{NewFolder, NewSession};
+use super::{Sidebar, SidebarContent};
 use crate::assets::IconName;
 use crate::components::SidebarList;
 use crate::dialog::name::open_name_dialog;
-use crate::status_bar::{STATUS_BAR_ITEM_HEIGHT, new_status_bar};
 
-/// 全窗口底栏：紧凑的视图切换按钮，侧边栏折叠时仍可操作。
-pub(super) fn status_bar(
-    sidebar: &Sidebar,
-    right: &Entity<Sidebar>,
-    monitor: Entity<crate::system_monitor::SystemMonitor>,
-    cx: &mut Context<Sidebar>,
-) -> AnyElement {
-    let files_enabled = right.read(cx).files_view_available(cx);
-    SidebarView::ALL
-        .into_iter()
-        .filter(|view| view.visible_with(files_enabled))
-        .fold(new_status_bar().child(monitor), |bar, view| {
-            let (state, selected) = match view {
-                SidebarView::Sessions => (cx.weak_entity(), sidebar.panel_visible(cx)),
-                SidebarView::Files => (right.downgrade(), right.read(cx).panel_visible(cx)),
-            };
-            let button = Button::new(view.id())
-                .ghost()
-                .small()
-                .h(STATUS_BAR_ITEM_HEIGHT)
-                .w(STATUS_BAR_ITEM_HEIGHT)
-                .icon(crate::assets::ui_icon(view.icon()))
-                .tooltip(view.tooltip())
-                .tooltip_placement(Placement::Top)
-                .accessibility_label(view.tooltip())
-                .selected(selected)
-                .on_click(move |_, _, cx| {
-                    let _ = state.update(cx, |sidebar, cx| sidebar.toggle_view(view, cx));
-                });
-            match view {
-                SidebarView::Sessions => bar.left(
-                    h_flex()
-                        .items_center()
-                        .child(button)
-                        .child(separator(&cx.theme().border)),
-                ),
-                SidebarView::Files => bar.right(
-                    h_flex()
-                        .items_center()
-                        .child(separator(&cx.theme().border))
-                        .child(button),
-                ),
-            }
-        })
-        .into_any_element()
-}
-
-/// 面板内容不再为竖向图标栏预留空间。
+/// 渲染 SFTP 文件管理器面板。
 pub(super) fn panel(sidebar: &mut Sidebar, cx: &mut Context<Sidebar>) -> AnyElement {
-    let Some(active) = sidebar.visible().then(|| sidebar.active_view(cx)).flatten() else {
+    if !sidebar.panel_visible(cx) {
         return div().into_any_element();
-    };
+    }
 
-    let rows: Vec<SidebarContent> = match active {
-        SidebarView::Sessions => sidebar
-            .sessions
-            .update(cx, |sessions, cx| sessions.sidebar_items(cx))
-            .into_iter()
-            .map(SidebarContent::Sessions)
-            .collect(),
-        SidebarView::Files => sidebar
-            .files
-            .update(cx, |files, cx| files.sidebar_items(cx))
-            .into_iter()
-            .map(SidebarContent::Files)
-            .collect(),
-    };
+    let rows: Vec<SidebarContent> = sidebar
+        .files
+        .update(cx, |files, cx| files.sidebar_items(cx))
+        .into_iter()
+        .map(SidebarContent)
+        .collect();
 
-    let panel = SidebarList::new(SharedString::from(format!("sidebar-{}", active.id())))
-        .header(sidebar.render_header(cx))
-        // 工具栏只有「文件管理器」有（「会话」那条没有:它那一栏的动作在右键菜单里）。
-        .toolbar(match active {
-            SidebarView::Sessions => None,
-            SidebarView::Files => {
-                let files = sidebar.files.read(cx);
-                let ready = files.status().ready;
-                let path_input = files.render_path_input(sidebar.files.clone(), cx);
-                Some(
-                    v_flex()
-                        .w_full()
-                        .flex_none()
-                        .gap_2()
-                        .children(ready.then(|| files_toolbar(sidebar.files.clone(), cx)))
-                        .children(path_input)
-                        .into_any_element(),
-                )
-            }
+    let toolbar = {
+        let files = sidebar.files.read(cx);
+        let ready = files.status(cx).ready;
+        let path_input = files.render_path_input(sidebar.files.clone(), cx);
+        (ready || path_input.is_some()).then(|| {
+            v_flex()
+                .w_full()
+                .flex_none()
+                .gap_2()
+                .children(ready.then(|| files_toolbar(sidebar.files.clone(), cx)))
+                .children(path_input)
+                .into_any_element()
         })
-        .children(rows);
-
-    let panel = match active {
-        SidebarView::Sessions => div()
-            .size_full()
-            .context_menu(move |menu, _window, _cx| {
-                menu.menu_with_icon(
-                    "新建会话",
-                    IconName::Plus,
-                    Box::new(NewSession { folder: None }),
-                )
-                .menu_with_icon(
-                    "新建文件夹",
-                    IconName::FolderPlus,
-                    Box::new(NewFolder { parent: None }),
-                )
-            })
-            .child(panel)
-            .into_any_element(),
-        SidebarView::Files => files_panel(panel, sidebar.files.clone()),
     };
+
+    let panel = SidebarList::new(SharedString::from("sidebar-files"))
+        .header(sidebar.render_header(cx))
+        .toolbar(toolbar)
+        .children(rows);
 
     div()
         .size_full()
         .key_context(crate::keymap::SIDEBAR_CONTEXT)
-        .child(panel)
+        .child(files_panel(panel, sidebar.files.clone()))
         .into_any_element()
 }
 
@@ -161,7 +82,7 @@ pub(super) fn panel(sidebar: &mut Sidebar, cx: &mut Context<Sidebar>) -> AnyElem
 /// **行右键菜单**里（上传文件夹 / 下载到下载目录 / 复制远端路径，见 `files::row_menu`）
 /// 与**面板右键菜单**里（上传 / 刷新）。
 fn files_toolbar(files: Entity<FilesState>, cx: &mut Context<Sidebar>) -> AnyElement {
-    let status = files.read(cx).status();
+    let status = files.read(cx).status(cx);
     let has_selection = status.selected.is_some();
     let dir = status.selected_is_dir;
     let ready = status.ready;

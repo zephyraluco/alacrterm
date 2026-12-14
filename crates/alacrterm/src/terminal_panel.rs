@@ -14,10 +14,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, Axis, Context, Div, DragMoveEvent, Empty, Entity,
-    EntityId, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity, Window, div,
-    relative,
+    AnyElement, App, AppContext as _, Axis, Context, Div, DragMoveEvent, Empty, Entity, EntityId,
+    EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, Styled as _, Subscription, WeakEntity, Window, div, relative,
 };
 use gpui_kit::component::{
     Sizable as _,
@@ -27,7 +26,6 @@ use gpui_kit::component::{
         panel_handle,
     },
     h_flex,
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     resizable::resize_handle,
     v_flex,
 };
@@ -39,7 +37,6 @@ use crate::assets::IconName;
 use crate::config;
 use crate::dialog::host_key;
 use crate::pane_layout::{Dir, Layout, ratio_at};
-use crate::sidebar_panel::sessions::SessionMenuEntry;
 
 pub(crate) use session::SessionRequest;
 use session::SessionTarget;
@@ -840,115 +837,24 @@ impl BasePanel for TabPane {
 }
 
 impl TabPane {
-    pub(crate) fn new_terminal_menu(
-        &self,
-        on_open_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
-    ) -> AnyElement {
+    pub(crate) fn new_terminal_button(&self) -> AnyElement {
         let root = self.root.clone();
         let group = self.group.clone();
         Button::new("new-terminal")
             .icon(crate::assets::ui_icon(IconName::Plus))
-            .tooltip("新建终端")
+            .tooltip("新建本地终端")
             .xsmall()
             .ghost()
             .tab_stop(false)
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
-                let local_root = root.clone();
-                let local_group = group.clone();
-                let menu = menu
-                    .item(
-                        PopupMenuItem::new("本地终端")
-                            .icon(crate::assets::ui_icon(IconName::SquareTerminal))
-                            .on_click(move |_, _, cx| {
-                                let group = local_group.clone();
-                                AppRoot::defer_after_update(
-                                    local_root.clone(),
-                                    cx,
-                                    move |root, window, cx| {
-                                        root.set_pending_session_group(group);
-                                        root.spawn_terminal(window, cx);
-                                    },
-                                );
-                            }),
-                    )
-                    .separator();
-                let entries = root
-                    .read_with(cx, |root, cx| root.sessions.read(cx).menu_entries())
-                    .unwrap_or_default();
-                if entries.is_empty() {
-                    return menu.label("暂无已保存会话");
-                }
-                saved_session_menu(
-                    menu.label("已保存的会话"),
-                    &entries,
-                    root.clone(),
-                    group.clone(),
-                    window,
-                    cx,
-                )
+            .on_click(move |_, _, cx| {
+                let group = group.clone();
+                AppRoot::defer_after_update(root.clone(), cx, move |root, window, cx| {
+                    root.set_pending_session_group(group);
+                    root.spawn_terminal(window, cx);
+                });
             })
-            .on_open_change(on_open_change)
             .into_any_element()
     }
-}
-
-fn saved_session_menu(
-    mut menu: PopupMenu,
-    entries: &[SessionMenuEntry],
-    root: WeakEntity<AppRoot>,
-    group: Option<WeakEntity<TabGroup>>,
-    window: &mut Window,
-    cx: &mut Context<PopupMenu>,
-) -> PopupMenu {
-    for entry in entries {
-        menu = match entry {
-            SessionMenuEntry::Folder { name, children } if !children.is_empty() => {
-                let children = children.clone();
-                let root = root.clone();
-                let group = group.clone();
-                menu.submenu_with_icon(
-                    Some(crate::assets::ui_icon(IconName::Folder)),
-                    name.clone(),
-                    window,
-                    cx,
-                    move |menu, window, cx| {
-                        saved_session_menu(menu, &children, root.clone(), group.clone(), window, cx)
-                    },
-                )
-            }
-            SessionMenuEntry::Folder { name, .. } => menu.item(
-                PopupMenuItem::new(name.clone())
-                    .icon(crate::assets::ui_icon(IconName::Folder))
-                    .disabled(true),
-            ),
-            SessionMenuEntry::Session { id, name } => {
-                let id = *id;
-                let root = root.clone();
-                let group = group.clone();
-                menu.item(
-                    PopupMenuItem::new(name.clone())
-                        .icon(crate::assets::ui_icon(IconName::SquareTerminal))
-                        .on_click(move |_, _, cx| {
-                            let group = group.clone();
-                            AppRoot::defer_after_update(
-                                root.clone(),
-                                cx,
-                                move |root, window, cx| {
-                                    // IDs survive tree edits while the menu is open; resolve fresh parameters at selection time.
-                                    let Some(request) = root.sessions.read(cx).request_by_id(id)
-                                    else {
-                                        return;
-                                    };
-                                    root.set_pending_session_group(group);
-                                    root.spawn_session(request, window, cx);
-                                },
-                            );
-                        }),
-                )
-            }
-        };
-    }
-    menu
 }
 
 impl Panel for TabPane {

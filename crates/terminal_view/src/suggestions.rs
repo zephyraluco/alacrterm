@@ -69,9 +69,9 @@ impl Suggestions {
     }
     pub fn import_history(&mut self, event: terminal::HistoryEvent) -> bool {
         let visible = self.has_current_candidates();
-        let selected = self
-            .candidates
-            .get(self.selected)
+        let selected = (visible && self.selected > 0)
+            .then(|| self.candidates.get(self.selected))
+            .flatten()
             .map(|item| item.insert_text.clone());
         if !self
             .history
@@ -87,13 +87,13 @@ impl Suggestions {
             .retain(|item| item.source != crate::completion::Source::History);
         if visible {
             self.refresh_in_place(true, false);
-            if let Some(index) = self
-                .candidates
-                .iter()
-                .position(|item| Some(&item.insert_text) == selected.as_ref())
-            {
-                self.selected = index;
-            }
+            self.selected = selected
+                .and_then(|text| {
+                    self.candidates
+                        .iter()
+                        .position(|item| item.insert_text == text)
+                })
+                .unwrap_or(0);
         }
         true
     }
@@ -106,6 +106,7 @@ impl Suggestions {
     pub fn clear_cache(&mut self) {
         self.cached.clear();
         self.candidates.clear();
+        self.selected = 0;
     }
     pub fn context(&mut self, key: &str, value: &str) {
         let changed = match key {
@@ -188,9 +189,10 @@ impl Suggestions {
     }
 
     fn replace_candidates(&mut self, mut items: Vec<Candidate>) {
-        let selected = self
-            .candidates
-            .get(self.selected)
+        // Keep manual non-default selection only while refining the same input revision.
+        let selected = (self.candidate_revision == self.revision && self.selected > 0)
+            .then(|| self.candidates.get(self.selected))
+            .flatten()
             .map(|item| item.insert_text.clone());
         rank(&mut items);
         self.selected = selected
@@ -212,6 +214,7 @@ impl Suggestions {
     pub fn refresh_in_place(&mut self, manual: bool, pending: bool) {
         if !self.can_query() || (!manual && (!self.settings.automatic || self.text.is_empty())) {
             self.candidates.clear();
+            self.selected = 0;
             return;
         }
         let immediate = self
@@ -247,9 +250,9 @@ impl Suggestions {
     }
 
     pub fn replace_deferred(&mut self, candidates: Vec<Candidate>) {
-        let selected = self
-            .candidates
-            .get(self.selected)
+        let selected = (self.candidate_revision == self.revision && self.selected > 0)
+            .then(|| self.candidates.get(self.selected))
+            .flatten()
             .map(|item| item.insert_text.clone());
         self.candidates.retain(|item| {
             !matches!(
@@ -258,33 +261,34 @@ impl Suggestions {
             )
         });
         self.merge_candidates(candidates);
-        if let Some(index) = selected.and_then(|text| {
-            self.candidates
-                .iter()
-                .position(|item| item.insert_text == text)
-        }) {
-            self.selected = index;
-        }
+        self.selected = selected
+            .and_then(|text| {
+                self.candidates
+                    .iter()
+                    .position(|item| item.insert_text == text)
+            })
+            .unwrap_or(0);
     }
     pub fn merge_candidates(&mut self, candidates: Vec<Candidate>) {
         self.remember(&candidates);
         if self.candidate_revision != self.revision {
             self.candidates.clear();
+            self.selected = 0;
         }
         self.candidate_revision = self.revision;
-        let selected = self
-            .candidates
-            .get(self.selected)
+        let selected = (self.selected > 0)
+            .then(|| self.candidates.get(self.selected))
+            .flatten()
             .map(|item| (item.insert_text.clone(), item.replacement.clone()));
         self.candidates.extend(candidates);
         rank(&mut self.candidates);
-        if let Some((text, range)) = selected {
-            self.selected = self
-                .candidates
-                .iter()
-                .position(|item| item.insert_text == text && item.replacement == range)
-                .unwrap_or(0);
-        }
+        self.selected = selected
+            .and_then(|(text, range)| {
+                self.candidates
+                    .iter()
+                    .position(|item| item.insert_text == text && item.replacement == range)
+            })
+            .unwrap_or(0);
     }
     pub fn add_command(&mut self, name: &str) {
         if name.is_empty() {
@@ -317,11 +321,13 @@ impl Suggestions {
         self.text.clear();
         self.cursor = 0;
         self.candidates.clear();
+        self.selected = 0;
     }
     pub fn invalidate(&mut self) {
         self.cached.clear();
         self.state = InputState::Inactive;
         self.candidates.clear();
+        self.selected = 0;
     }
     pub fn suspend_for_recovery(&mut self) {
         self.state = InputState::Inactive;
@@ -339,6 +345,7 @@ impl Suggestions {
             menu: MenuState::Ready,
         };
         self.candidates.clear();
+        self.selected = 0;
     }
     pub fn input(&mut self, text: &str) {
         if !self.is_editing() {
@@ -356,6 +363,7 @@ impl Suggestions {
     pub fn submit(&mut self) {
         self.state = InputState::Submitted;
         self.candidates.clear();
+        self.selected = 0;
     }
     pub fn edit_key(&mut self, key: &str, control: bool) {
         self.revision = self.revision.wrapping_add(1);
@@ -394,14 +402,16 @@ impl Suggestions {
                 self.text.drain(start..self.cursor);
                 self.cursor = start;
             }
-            ("backspace", false) if self.cursor > 0 => {
-                let start = self.text[..self.cursor]
-                    .char_indices()
-                    .next_back()
-                    .map(|(at, _)| at)
-                    .unwrap_or(0);
-                self.text.drain(start..self.cursor);
-                self.cursor = start;
+            ("backspace", false) => {
+                if self.cursor > 0 {
+                    let start = self.text[..self.cursor]
+                        .char_indices()
+                        .next_back()
+                        .map(|(at, _)| at)
+                        .unwrap_or(0);
+                    self.text.drain(start..self.cursor);
+                    self.cursor = start;
+                }
             }
             ("delete", false) => {
                 if let Some(ch) = self.text[self.cursor..].chars().next() {
@@ -453,6 +463,7 @@ impl Suggestions {
     }
     pub fn dismiss(&mut self) {
         self.candidates.clear();
+        self.selected = 0;
         if let InputState::Editing { menu } = &mut self.state {
             *menu = MenuState::Dismissed;
         }

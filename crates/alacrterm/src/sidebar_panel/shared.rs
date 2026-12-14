@@ -1,10 +1,10 @@
-//! 「会话」与「文件管理器」两棵树共用的行渲染、摊平缓存与拖拽预览。
+//! 文件管理器面板的行渲染与摊平缓存。
 
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Context, IntoElement, ParentElement as _, Pixels, Render, SharedString,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, IntoElement, ParentElement as _, Pixels, SharedString, Styled as _, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, list::ListItem};
 
@@ -103,24 +103,5 @@ impl<T> RowCache<T> {
         T: Clone,
     {
         self.cached()?.get(ix).cloned()
-    }
-}
-
-/// 拖动时跟着鼠标的小卡片。
-pub(super) struct DragPreview {
-    pub(super) label: SharedString,
-}
-
-impl Render for DragPreview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_2()
-            .h(super::PANEL_HEADER_HEIGHT)
-            .flex()
-            .items_center()
-            .rounded(cx.theme().radius)
-            .bg(cx.theme().tokens.accent)
-            .text_color(cx.theme().accent_foreground)
-            .child(self.label.clone())
     }
 }

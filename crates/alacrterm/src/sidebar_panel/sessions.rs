@@ -1,167 +1,156 @@
-//! 「会话」视图:文件夹形式的会话记录树,入口 [`SessionsState`]。
-//! 行骨架与摊平走 [`super::shared`],记录持久化到 `config/sessions.json`。
+//! 已保存会话记录的状态管理，入口 [`SessionsState`]，记录持久化到 `config/sessions.json`。
 
-use std::rc::Rc;
+use gpui::{Context, SharedString, Window};
 
-use gpui::{
-    AnyElement, App, AppContext as _, Context, CursorStyle, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity,
-    Window, div, px,
-};
-use gpui_kit::component::{ActiveTheme as _, menu::ContextMenuExt as _};
-
-use super::empty_state;
-use super::shared::{DragPreview, RowCache, row_content, row_shell};
-use crate::actions::{EditSession, MoveEntry, NewFolder, NewSession, OpenSession, RemoveEntry};
-use crate::assets::IconName;
 use crate::terminal_panel::SessionRequest;
 
 use session::{SessionEntry, SessionTree};
 pub(crate) use session::{SessionPath, SessionRecord};
 
-#[derive(Clone)]
-struct SessionRow {
-    path: SessionPath,
-    label: SharedString,
-    depth: usize,
-    is_folder: bool,
-    has_children: bool,
-    expanded: bool,
+/// Command palette search metadata (intentionally excludes connection credentials).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionSummary {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) folder: Option<String>,
+    pub(crate) user: String,
+    pub(crate) host: String,
+    pub(crate) port: u16,
 }
 
-/// Menu metadata intentionally excludes connection credentials.
-#[derive(Clone)]
-pub(crate) enum SessionMenuEntry {
-    Folder {
-        name: String,
-        children: Vec<SessionMenuEntry>,
-    },
-    Session {
-        id: u64,
-        name: String,
-    },
-}
-
-impl SessionMenuEntry {
-    fn from_entries(entries: &[SessionEntry]) -> Vec<Self> {
-        entries
-            .iter()
-            .map(|entry| match entry {
-                SessionEntry::Folder(folder) => Self::Folder {
-                    name: folder.name.clone(),
-                    children: Self::from_entries(&folder.children),
-                },
-                SessionEntry::Session(record) => Self::Session {
+impl SessionSummary {
+    fn collect(entries: &[SessionEntry], folders: &mut Vec<String>, out: &mut Vec<Self>) {
+        for entry in entries {
+            match entry {
+                SessionEntry::Folder(folder) => {
+                    folders.push(folder.name.clone());
+                    Self::collect(&folder.children, folders, out);
+                    folders.pop();
+                }
+                SessionEntry::Session(record) => out.push(Self {
                     id: record.id,
                     name: record.name.clone(),
-                },
-            })
-            .collect()
+                    folder: (!folders.is_empty()).then(|| folders.join(" / ")),
+                    user: record.user.clone(),
+                    host: record.host.clone(),
+                    port: record.port,
+                }),
+            }
+        }
+    }
+
+    pub(crate) fn endpoint(&self) -> String {
+        if self.port == 22 {
+            format!("{}@{}", self.user, self.host)
+        } else {
+            format!("{}@{}:{}", self.user, self.host, self.port)
+        }
     }
 }
 
-/// 「会话」视图的状态。
+const RECENT_SESSION_LIMIT: usize = 10;
+
+/// 已保存会话记录的状态。
 pub(crate) struct SessionsState {
     tree: SessionTree,
     expanded: Vec<u64>,
-    selected: Option<SessionPath>,
-    rows: RowCache<SessionRow>,
+    recent: Vec<u64>,
 }
 
 impl SessionsState {
     pub(crate) fn new() -> Self {
-        let (entries, expanded) = SessionTree::load();
-        Self {
-            tree: SessionTree::new(entries),
-            expanded,
-            selected: None,
-            rows: RowCache::default(),
+        let loaded = SessionTree::load();
+        let tree = SessionTree::new(loaded.entries);
+        let mut recent = Vec::new();
+        for id in loaded.recent {
+            if !recent.contains(&id) && Self::has_session(tree.entries(), id) {
+                recent.push(id);
+            }
         }
+        recent.truncate(RECENT_SESSION_LIMIT);
+        Self {
+            tree,
+            expanded: loaded.expanded,
+            recent,
+        }
+    }
+
+    fn has_session(entries: &[SessionEntry], id: u64) -> bool {
+        entries.iter().any(|entry| match entry {
+            SessionEntry::Session(record) => record.id == id,
+            SessionEntry::Folder(folder) => Self::has_session(&folder.children, id),
+        })
     }
 
     fn persist(&self) {
-        if let Err(error) = SessionTree::persist(self.tree.entries(), &self.expanded) {
+        if let Err(error) = SessionTree::persist(self.tree.entries(), &self.expanded, &self.recent)
+        {
             eprintln!("[sessions] 保存会话记录失败：{error}");
         }
-    }
-
-    fn rows(&mut self) -> Rc<Vec<SessionRow>> {
-        if let Some(rows) = self.rows.cached() {
-            return rows;
-        }
-        let mut out = Vec::new();
-        let mut path = SessionPath::new();
-        Self::flatten(self.tree.entries(), &self.expanded, &mut path, &mut out);
-        self.rows.store(out)
-    }
-
-    fn flatten(
-        entries: &[SessionEntry],
-        expanded: &[u64],
-        path: &mut SessionPath,
-        out: &mut Vec<SessionRow>,
-    ) {
-        for (ix, entry) in entries.iter().enumerate() {
-            path.push(ix);
-            let is_folder = entry.is_folder();
-            let is_open = is_folder && expanded.contains(&entry.id());
-            out.push(SessionRow {
-                path: path.clone(),
-                label: entry.label().to_owned().into(),
-                depth: path.len() - 1,
-                is_folder,
-                has_children: matches!(entry, SessionEntry::Folder(folder) if !folder.children.is_empty()),
-                expanded: is_open,
-            });
-            if is_open && let SessionEntry::Folder(folder) = entry {
-                Self::flatten(&folder.children, expanded, path, out);
-            }
-            path.pop();
-        }
-    }
-
-    fn row(&self, ix: usize) -> Option<SessionRow> {
-        self.rows.row(ix)
-    }
-
-    /// 侧边栏虚拟列表的全部内容项。
-    pub(super) fn sidebar_items(&mut self, cx: &mut Context<Self>) -> Vec<SessionsItem> {
-        let rows = self.rows();
-        if rows.is_empty() {
-            return vec![SessionsItem::Empty];
-        }
-        let state = cx.entity().downgrade();
-        let mut items: Vec<SessionsItem> = (0..rows.len())
-            .map(|ix| SessionsItem::Row {
-                state: state.clone(),
-                ix,
-            })
-            .collect();
-        items.push(SessionsItem::TopLevelDrop);
-        items
-    }
-
-    /// 点一行:文件夹切换展开,会话行记选中。
-    fn activate_row(&mut self, path: SessionPath, is_folder: bool, cx: &mut Context<Self>) {
-        self.selected = Some(path.clone());
-        if is_folder && let Some(id) = self.entry(&path).map(SessionEntry::id) {
-            let was_open = self.expanded.contains(&id);
-            self.expanded.retain(|open| *open != id);
-            if !was_open {
-                self.expanded.push(id);
-            }
-            self.rows.bump();
-            self.persist();
-        }
-        cx.notify();
     }
 
     fn entry(&self, path: &[usize]) -> Option<&SessionEntry> {
         self.tree.entry(path)
     }
 
-    pub(crate) fn menu_entries(&self) -> Vec<SessionMenuEntry> {
-        SessionMenuEntry::from_entries(self.tree.entries())
+    pub(crate) fn summaries(&self) -> Vec<SessionSummary> {
+        let mut folders = Vec::new();
+        let mut out = Vec::new();
+        SessionSummary::collect(self.tree.entries(), &mut folders, &mut out);
+        out
+    }
+
+    /// 返回最近打开过的已保存远程连接摘要（按最近打开先后排序，最多 `limit` 条）。
+    pub(crate) fn recent_summaries(&self, limit: usize) -> Vec<SessionSummary> {
+        if limit == 0 || self.recent.is_empty() {
+            return Vec::new();
+        }
+        let all = self.summaries();
+        self.recent
+            .iter()
+            .filter_map(|id| all.iter().find(|summary| summary.id == *id).cloned())
+            .take(limit)
+            .collect()
+    }
+
+    /// 记录最近打开的会话 ID，并持久化到 `config/sessions.json`。
+    pub(crate) fn record_opened(&mut self, id: u64, cx: &mut Context<Self>) {
+        if !Self::has_session(self.tree.entries(), id) {
+            return;
+        }
+        self.push_recent(id);
+        self.persist();
+        cx.notify();
+    }
+
+    fn push_recent(&mut self, id: u64) {
+        self.recent.retain(|existing| *existing != id);
+        self.recent.insert(0, id);
+        self.recent.truncate(RECENT_SESSION_LIMIT);
+    }
+
+    fn prune_recent(&mut self) {
+        let entries = self.tree.entries();
+        self.recent.retain(|id| Self::has_session(entries, *id));
+    }
+
+    pub(crate) fn path_by_id(&self, id: u64) -> Option<SessionPath> {
+        fn find(entries: &[SessionEntry], id: u64, path: &mut SessionPath) -> bool {
+            for (ix, entry) in entries.iter().enumerate() {
+                path.push(ix);
+                match entry {
+                    SessionEntry::Session(record) if record.id == id => return true,
+                    SessionEntry::Folder(folder) if find(&folder.children, id, path) => {
+                        return true;
+                    }
+                    _ => {}
+                }
+                path.pop();
+            }
+            false
+        }
+        let mut path = SessionPath::new();
+        find(self.tree.entries(), id, &mut path).then_some(path)
     }
 
     pub(crate) fn request_by_id(&self, id: u64) -> Option<SessionRequest> {
@@ -192,7 +181,6 @@ impl SessionsState {
             return false;
         }
         self.persist();
-        self.rows.bump();
         cx.notify();
         true
     }
@@ -209,7 +197,6 @@ impl SessionsState {
             self.expand_folder(&target);
             self.persist();
         }
-        self.rows.bump();
         cx.notify();
     }
 
@@ -224,16 +211,15 @@ impl SessionsState {
             self.expand_folder(&target);
             self.persist();
         }
-        self.rows.bump();
         cx.notify();
     }
 
     /// 删除一个条目(文件夹连带内容)。
     pub(crate) fn remove_entry(&mut self, path: &[usize], cx: &mut Context<Self>) {
         if self.tree.remove(path) {
+            self.prune_recent();
             self.persist();
         }
-        self.rows.bump();
         cx.notify();
     }
 
@@ -243,7 +229,6 @@ impl SessionsState {
             return;
         };
         self.expand_folder(&removed);
-        self.rows.bump();
         self.persist();
         cx.notify();
     }
@@ -256,16 +241,31 @@ impl SessionsState {
         }
     }
 
-    /// 按记录生成开终端参数;非会话返回 `None`。
-    pub(crate) fn record_request(&self, path: &[usize]) -> Option<SessionRequest> {
+    /// 按路径取会话 ID；非会话返回 `None`。
+    pub(crate) fn session_id_at(&self, path: &[usize]) -> Option<u64> {
         match self.entry(path) {
-            Some(SessionEntry::Session(record)) => Some(record.request()),
+            Some(SessionEntry::Session(record)) => Some(record.id),
             _ => None,
         }
     }
 }
 
 impl crate::AppRoot {
+    /// 按稳定 ID 打开已保存的 SSH 会话，并记录到最近打开列表。
+    pub(crate) fn open_session_by_id(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(request) = self.sessions.read(cx).request_by_id(id) else {
+            return;
+        };
+        self.sessions
+            .update(cx, |sessions, cx| sessions.record_opened(id, cx));
+        self.spawn_session(request, window, cx);
+    }
+
     /// 按记录开一个终端。
     pub(crate) fn open_session_record(
         &mut self,
@@ -273,179 +273,11 @@ impl crate::AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(request) = self.sessions.read(cx).record_request(path) else {
+        let Some(id) = self.sessions.read(cx).session_id_at(path) else {
             return;
         };
-        self.spawn_session(request, window, cx);
+        self.open_session_by_id(id, window, cx);
     }
-}
-
-#[derive(Clone)]
-pub(super) enum SessionsItem {
-    Row {
-        state: WeakEntity<SessionsState>,
-        ix: usize,
-    },
-    TopLevelDrop,
-    Empty,
-}
-
-impl SessionsItem {
-    /// 画这一项。
-    pub(super) fn render(self, cx: &mut App) -> AnyElement {
-        match self {
-            Self::Row { state, ix } => {
-                let Ok(Some(row)) = state.read_with(&*cx, |sessions, _| sessions.row(ix)) else {
-                    return div().w_full().into_any_element();
-                };
-                let selected = state
-                    .read_with(&*cx, |sessions, _| {
-                        sessions.selected.as_deref() == Some(row.path.as_slice())
-                    })
-                    .unwrap_or(false);
-                div()
-                    .w_full()
-                    .child(session_row_element(ix, &row, selected, &state, cx))
-                    .into_any_element()
-            }
-            Self::TopLevelDrop => div()
-                .id("session-tree-top-level-drop")
-                .w_full()
-                .h(px(16.))
-                .drag_over::<DragSessionEntry>(|style, _, _, cx| style.bg(cx.theme().tokens.accent))
-                .on_drop(move |drag: &DragSessionEntry, window, cx| {
-                    drop_into(drag.path.clone(), None, window, cx)
-                })
-                .into_any_element(),
-            Self::Empty => empty_state(
-                IconName::Inbox,
-                "还没有会话",
-                Some("在空白处右键可新建会话 / 新建文件夹；双击会话条目打开终端"),
-            )
-            .into_any_element(),
-        }
-    }
-}
-
-/// 拖动中的条目(拖放载荷)。
-#[derive(Clone)]
-struct DragSessionEntry {
-    path: SessionPath,
-    label: SharedString,
-}
-
-/// 把条目挪进 `into` 文件夹。
-fn drop_into(from: SessionPath, into: Option<SessionPath>, window: &mut Window, cx: &mut App) {
-    window.dispatch_action(Box::new(MoveEntry { from, into }), cx);
-}
-
-/// 会话树的一行(文件夹行 / 会话行)。
-fn session_row_element(
-    ix: usize,
-    row: &SessionRow,
-    selected: bool,
-    state: &WeakEntity<SessionsState>,
-    cx: &mut App,
-) -> AnyElement {
-    let label = row.label.clone();
-    let payload = DragSessionEntry {
-        path: row.path.clone(),
-        label: label.clone(),
-    };
-    let drop_path = if row.is_folder {
-        row.path.clone()
-    } else {
-        row.path[..row.path.len() - 1].to_vec()
-    };
-    let click_path = row.path.clone();
-    let menu_path = row.path.clone();
-    let is_folder = row.is_folder;
-    let icon = if row.is_folder {
-        crate::file_icons::file_icon(&row.label, true, row.expanded, cx).into_any_element()
-    } else {
-        crate::assets::ui_icon(IconName::Globe).into_any_element()
-    };
-    let caret = (row.is_folder && row.has_children).then_some({
-        if row.expanded {
-            IconName::ChevronDown
-        } else {
-            IconName::ChevronRight
-        }
-    });
-
-    row_shell(ix, row.depth, selected, cx)
-        .cursor(CursorStyle::PointingHand)
-        .on_drag(payload, |drag: &DragSessionEntry, _, _, cx| {
-            cx.new(|_| DragPreview {
-                label: drag.label.clone(),
-            })
-        })
-        .drag_over::<DragSessionEntry>(|style, _, _, cx| style.bg(cx.theme().tokens.accent))
-        .on_drop(move |drag: &DragSessionEntry, window, cx| {
-            drop_into(drag.path.clone(), Some(drop_path.clone()), window, cx)
-        })
-        .child(row_content(caret, icon, label))
-        .on_click({
-            let state = state.clone();
-            move |event, window, cx| {
-                if event.click_count() >= 2 && !is_folder {
-                    window.dispatch_action(
-                        Box::new(OpenSession {
-                            path: click_path.clone(),
-                        }),
-                        cx,
-                    );
-                    return;
-                }
-                let _ = state.update(cx, |sessions, cx| {
-                    sessions.activate_row(click_path.clone(), is_folder, cx)
-                });
-            }
-        })
-        .context_menu(move |menu, _window, _cx| {
-            if is_folder {
-                menu.menu(
-                    "在这里新建会话",
-                    Box::new(NewSession {
-                        folder: Some(menu_path.clone()),
-                    }),
-                )
-                .menu(
-                    "新建子文件夹",
-                    Box::new(NewFolder {
-                        parent: Some(menu_path.clone()),
-                    }),
-                )
-                .separator()
-                .menu(
-                    "删除文件夹",
-                    Box::new(RemoveEntry {
-                        path: menu_path.clone(),
-                    }),
-                )
-            } else {
-                menu.menu(
-                    "打开会话",
-                    Box::new(OpenSession {
-                        path: menu_path.clone(),
-                    }),
-                )
-                .menu(
-                    "编辑会话",
-                    Box::new(EditSession {
-                        path: menu_path.clone(),
-                    }),
-                )
-                .separator()
-                .menu(
-                    "删除会话",
-                    Box::new(RemoveEntry {
-                        path: menu_path.clone(),
-                    }),
-                )
-            }
-        })
-        .into_any_element()
 }
 
 #[cfg(test)]
@@ -465,22 +297,45 @@ mod menu_tests {
     }
 
     #[test]
-    fn menu_includes_collapsed_folders_and_resolves_ids_after_tree_changes() {
+    fn summaries_include_collapsed_folders_and_resolve_ids_after_tree_changes() {
         let mut folder = SessionFolder::new(1, "Servers".into());
         folder.children.push(record(2, "Nested"));
         let mut state = SessionsState {
             tree: SessionTree::new(vec![SessionEntry::Folder(folder), record(3, "Root")]),
             expanded: vec![],
-            selected: None,
-            rows: RowCache::default(),
+            recent: vec![],
         };
-        let entries = state.menu_entries();
-        let SessionMenuEntry::Folder { name, children } = &entries[0] else {
-            panic!("missing folder");
-        };
-        assert_eq!(name, "Servers");
-        assert!(
-            matches!(&children[0], SessionMenuEntry::Session { id: 2, name } if name == "Nested")
+        assert_eq!(
+            state.summaries(),
+            vec![
+                SessionSummary {
+                    id: 2,
+                    name: "Nested".into(),
+                    folder: Some("Servers".into()),
+                    user: "test".into(),
+                    host: "example.invalid".into(),
+                    port: 22,
+                },
+                SessionSummary {
+                    id: 3,
+                    name: "Root".into(),
+                    folder: None,
+                    user: "test".into(),
+                    host: "example.invalid".into(),
+                    port: 22,
+                },
+            ]
+        );
+        state.push_recent(3);
+        state.push_recent(2);
+        state.push_recent(3);
+        assert_eq!(
+            state
+                .recent_summaries(5)
+                .into_iter()
+                .map(|summary| summary.id)
+                .collect::<Vec<_>>(),
+            vec![3, 2]
         );
         assert!(state.tree.move_entry(&[0, 0], &[]).is_some());
         assert_eq!(
@@ -492,8 +347,40 @@ mod menu_tests {
             Some("Root")
         );
         assert_eq!(state.tree.entry(&[2]).unwrap().id(), 2);
+        assert_eq!(state.path_by_id(2), Some(vec![2]));
+        assert_eq!(
+            state.summaries(),
+            vec![
+                SessionSummary {
+                    id: 3,
+                    name: "Root".into(),
+                    folder: None,
+                    user: "test".into(),
+                    host: "example.invalid".into(),
+                    port: 22,
+                },
+                SessionSummary {
+                    id: 2,
+                    name: "Nested".into(),
+                    folder: None,
+                    user: "test".into(),
+                    host: "example.invalid".into(),
+                    port: 22,
+                },
+            ]
+        );
         state.tree.remove(&[2]);
+        state.prune_recent();
+        assert_eq!(
+            state
+                .recent_summaries(5)
+                .into_iter()
+                .map(|summary| summary.id)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
         assert!(state.request_by_id(2).is_none());
+        assert!(state.path_by_id(2).is_none());
         assert!(state.request_by_id(1).is_none());
     }
 }

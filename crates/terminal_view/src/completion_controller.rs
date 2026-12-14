@@ -40,6 +40,12 @@ pub(super) enum PopupKey {
     Accept,
     Dismiss,
 }
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum EditResult {
+    None,
+    Query,
+    Recover,
+}
 pub(super) struct CompletionController {
     pub model: Suggestions,
     pub task: Task<()>,
@@ -50,7 +56,6 @@ pub(super) struct CompletionController {
     query_after_recovery: bool,
     last_insert: bool,
     last_delete: bool,
-    refilter_after_recovery: bool,
 }
 impl CompletionController {
     pub fn new(settings: SuggestionSettings) -> Self {
@@ -64,7 +69,6 @@ impl CompletionController {
             query_after_recovery: false,
             last_insert: false,
             last_delete: false,
-            refilter_after_recovery: false,
         }
     }
     fn cancel_query(&mut self) {
@@ -125,8 +129,10 @@ impl CompletionController {
             self.pending = self.query_after_recovery && !self.model.candidates.is_empty();
             return false;
         }
-        if !manual && !self.model.settings.automatic {
+        if !manual && (!self.model.settings.automatic || self.model.text.is_empty()) {
             self.popup_visible = false;
+            self.model.candidates.clear();
+            self.model.selected = 0;
             return false;
         }
         self.pending = true;
@@ -136,7 +142,6 @@ impl CompletionController {
     pub fn configure(&mut self, settings: SuggestionSettings) {
         self.last_insert = false;
         self.last_delete = false;
-        self.refilter_after_recovery = false;
         self.query_after_recovery = false;
         self.cancel();
         self.model.settings = settings;
@@ -149,7 +154,6 @@ impl CompletionController {
     pub fn reset_session(&mut self) {
         self.last_insert = false;
         self.last_delete = false;
-        self.refilter_after_recovery = false;
         self.query_after_recovery = false;
         self.cancel();
         self.model.invalidate();
@@ -174,7 +178,6 @@ impl CompletionController {
         if event != terminal::PromptEvent::Input {
             self.last_insert = false;
             self.last_delete = false;
-            self.refilter_after_recovery = false;
             self.query_after_recovery = false;
             self.cancel();
             self.tracking.reset();
@@ -189,43 +192,65 @@ impl CompletionController {
             false
         }
     }
+    pub fn is_delete_key(key: &str, control: bool, modified: bool) -> bool {
+        matches!(key, "backspace" | "delete")
+            || (control && !modified && matches!(key, "w" | "u" | "k"))
+    }
     /// Right arrow can accept a shell-native autosuggestion, including at EOL.
     /// Re-read the echoed line rather than assuming it only moves the cursor.
-    pub fn edit_key(&mut self, key: &str, control: bool) -> bool {
+    pub fn edit_key(&mut self, key: &str, control: bool, modified: bool) -> EditResult {
+        let is_delete = Self::is_delete_key(key, control, modified);
         self.last_insert = false;
-        self.last_delete = (!control && matches!(key, "backspace" | "delete"))
-            || (control && matches!(key, "w" | "u" | "k"));
-        let visible = self.popup_visible;
+        self.last_delete = is_delete;
         self.query_after_recovery = false;
         self.cancel_query();
-        self.model.edit_key(key, control);
-        if visible
-            && ((!control && matches!(key, "backspace" | "delete"))
-                || (control && matches!(key, "w" | "u" | "k")))
-        {
-            if self.model.is_editing() {
-                self.model.refilter_cached();
+        if modified {
+            if is_delete {
+                self.model.suspend_for_recovery();
             } else {
-                self.pending = true;
-                self.refilter_after_recovery = true;
+                self.popup_visible = false;
+                self.model.invalidate();
+            }
+            return EditResult::Recover;
+        }
+        self.model.edit_key(key, control);
+        if is_delete {
+            if self.model.is_editing() {
+                if self.model.text.is_empty() || !self.model.settings.automatic {
+                    self.popup_visible = false;
+                    self.model.candidates.clear();
+                    self.model.selected = 0;
+                    EditResult::None
+                } else {
+                    EditResult::Query
+                }
+            } else {
+                EditResult::Recover
             }
         } else {
             self.popup_visible = false;
             self.model.dismiss();
+            if key == "right" || !self.model.is_editing() {
+                EditResult::Recover
+            } else {
+                EditResult::None
+            }
         }
-        key == "right" || !self.model.is_editing()
     }
     pub fn request_recovery(&mut self, generation: u64) -> bool {
         if !self.tracking.request(generation, std::time::Instant::now()) {
             return false;
         }
-        let keep_display = self.popup_visible && (self.last_insert || self.last_delete);
+        let retrigger = (self.last_insert || self.last_delete) && self.model.settings.automatic;
+        let keep_display = self.popup_visible && retrigger;
         self.cancel_query();
-        self.query_after_recovery = self.last_insert;
-        self.refilter_after_recovery = keep_display && self.last_delete;
+        self.query_after_recovery = retrigger;
         if keep_display {
             self.model.suspend_for_recovery();
             self.pending = true;
+        } else if retrigger {
+            self.popup_visible = false;
+            self.model.suspend_for_recovery();
         } else {
             self.popup_visible = false;
             self.model.invalidate();
@@ -244,9 +269,7 @@ impl CompletionController {
         };
         self.model.synchronize(text, cursor);
         self.pending = false;
-        if std::mem::take(&mut self.refilter_after_recovery) {
-            self.model.refilter_cached();
-        } else if !self.query_after_recovery {
+        if !self.query_after_recovery {
             self.model.dismiss();
         }
         true
@@ -254,7 +277,6 @@ impl CompletionController {
     pub fn submit(&mut self) {
         self.last_insert = false;
         self.last_delete = false;
-        self.refilter_after_recovery = false;
         self.query_after_recovery = false;
         self.cancel();
         self.model.submit();
@@ -263,7 +285,6 @@ impl CompletionController {
     pub fn invalidate_input(&mut self) {
         self.last_insert = false;
         self.last_delete = false;
-        self.refilter_after_recovery = false;
         self.query_after_recovery = false;
         self.cancel();
         self.model.invalidate();
@@ -272,7 +293,6 @@ impl CompletionController {
     pub fn dismiss(&mut self) {
         self.last_insert = false;
         self.last_delete = false;
-        self.refilter_after_recovery = false;
         self.query_after_recovery = false;
         self.cancel();
         self.model.dismiss();
@@ -646,7 +666,10 @@ mod tests {
                 .iter()
                 .any(|item| item.label == "camera-settings.exe")
         );
-        assert!(controller.edit_key("right", false));
+        assert_eq!(
+            controller.edit_key("right", false, false),
+            EditResult::Recover
+        );
         assert!(controller.request_recovery(10));
         assert!(controller.model.candidates.is_empty());
         // The shell accepts its own suggestion, not an Alacrterm candidate.
@@ -664,10 +687,13 @@ mod tests {
     fn right_arrow_inside_input_also_refreshes_without_accepting_a_candidate() {
         let mut controller = controller();
         controller.model.synchronize("cargo run".into(), 5);
-        assert!(controller.edit_key("right", false));
+        assert_eq!(
+            controller.edit_key("right", false, false),
+            EditResult::Recover
+        );
         assert_eq!(controller.model.text, "cargo run");
         assert_eq!(controller.model.cursor, 6);
-        assert!(!controller.edit_key("left", false));
+        assert_eq!(controller.edit_key("left", false, false), EditResult::None);
     }
     #[test]
     fn submitting_or_finishing_a_prompt_discards_pending_native_recovery() {
@@ -723,8 +749,12 @@ mod tests {
         assert!(controller.model.has_current_candidates());
         assert_eq!(controller.model.candidates[0].replacement, 4..7);
         assert!(!controller.apply(result(old)));
-        controller.edit_key("backspace", false);
-        assert!(controller.popup_visible && !controller.pending);
+        assert_eq!(
+            controller.edit_key("backspace", false, false),
+            EditResult::Query
+        );
+        assert!(controller.begin(false));
+        assert!(controller.popup_visible && controller.pending);
         assert_eq!(controller.model.text, "cat sa");
         assert_eq!(controller.model.candidates[0].replacement, 4..6);
     }
@@ -740,44 +770,59 @@ mod tests {
             controller.popup_key("enter", true, true),
             PopupKey::Terminal
         );
-        controller.edit_key("backspace", false);
+        assert_eq!(
+            controller.edit_key("backspace", false, false),
+            EditResult::Query
+        );
+        assert!(controller.begin(false));
         assert!(controller.model.has_current_candidates());
         assert_eq!(controller.model.candidates[0].label, "sample.txt");
     }
 
     #[test]
-    fn deletion_never_queries_providers_and_never_opens_a_closed_menu() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-        struct Counting(Arc<AtomicUsize>);
-        impl crate::completion_service::CompletionService for Counting {
-            fn immediate(&self, _: &crate::completion_service::Context<'_>) -> Vec<Candidate> {
-                self.0.fetch_add(1, Ordering::Relaxed);
-                Vec::new()
-            }
-            fn deferred(
-                &self,
-                _: &crate::completion_service::Context<'_>,
-                _: Backend,
-                _: bool,
-            ) -> Option<Box<dyn CompletionJob>> {
-                self.0.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-        }
+    fn deletion_retriggers_suggestions_even_after_popup_closed_and_keeps_empty_backspace_editable()
+    {
         let mut controller = visible_controller();
-        let count = Arc::new(AtomicUsize::new(0));
-        controller.model.service = Some(Arc::new(Counting(count.clone())));
-        controller.edit_key("backspace", false);
-        assert_eq!(controller.model.text, "cat s");
-        assert!(controller.model.has_current_candidates());
-        assert_eq!(count.load(Ordering::Relaxed), 0);
+        // Simulate typing a typo whose empty query closed the popup, then backspacing.
+        controller.input("z");
+        controller.begin(false);
+        controller.finish(controller.generation());
         controller.popup_visible = false;
-        controller.edit_key("backspace", false);
         assert!(controller.model.candidates.is_empty());
-        assert_eq!(count.load(Ordering::Relaxed), 0);
+
+        assert_eq!(
+            controller.edit_key("backspace", false, false),
+            EditResult::Query
+        );
+        assert_eq!(controller.model.text, "cat sa");
+        assert!(controller.begin(false));
+        assert!(controller.model.has_current_candidates());
+
+        // Deleting down to an empty prompt clears suggestions and extra backspaces keep editing alive.
+        controller.model.synchronize("a".into(), 1);
+        assert_eq!(
+            controller.edit_key("backspace", false, false),
+            EditResult::None
+        );
+        assert!(controller.model.text.is_empty());
+        assert!(controller.model.is_editing());
+        assert_eq!(
+            controller.edit_key("backspace", false, false),
+            EditResult::None
+        );
+        assert!(controller.model.is_editing());
+        controller.input("c");
+        assert_eq!(controller.model.text, "c");
+        assert!(controller.begin(false));
+
+        // Automatic suggestions disabled still prevents deletion from triggering queries.
+        controller.model.settings.automatic = false;
+        controller.input("a");
+        assert_eq!(
+            controller.edit_key("backspace", false, false),
+            EditResult::None
+        );
+        assert!(controller.model.candidates.is_empty());
     }
 
     #[test]
@@ -798,7 +843,7 @@ mod tests {
         controller.popup_visible = true;
         assert_eq!(controller.popup_key("up", true, true), PopupKey::Terminal);
         assert_eq!(controller.popup_key("down", true, true), PopupKey::Terminal);
-        controller.edit_key("up", false);
+        assert_eq!(controller.edit_key("up", false, false), EditResult::Recover);
         assert!(!controller.pending && !controller.popup_visible);
         controller.model.synchronize("echo history".into(), 12);
         assert!(!controller.take_recovery_trigger());
@@ -856,9 +901,20 @@ mod tests {
         controller.model.synchronize("cat sam".into(), 7);
         controller.model.refilter_cached();
         controller.popup_visible = true;
-        controller.edit_key("backspace", false);
+        assert_eq!(
+            controller.edit_key("backspace", false, false),
+            EditResult::Query
+        );
         controller.request_recovery(3);
-        assert!(!controller.query_after_recovery);
-        assert!(controller.refilter_after_recovery);
+        assert!(controller.query_after_recovery);
+
+        // Modified word deletion (e.g. Ctrl+Backspace / Alt+Backspace) recovers and re-queries.
+        controller.popup_visible = false;
+        assert_eq!(
+            controller.edit_key("backspace", true, false),
+            EditResult::Recover
+        );
+        assert!(controller.request_recovery(4));
+        assert!(controller.query_after_recovery);
     }
 }

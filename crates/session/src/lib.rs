@@ -112,6 +112,16 @@ enum PersistedEntry {
 struct PersistedSessions {
     entries: Vec<PersistedEntry>,
     expanded: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recent: Vec<u64>,
+}
+
+/// Persisted session tree state loaded from `config/sessions.json`.
+#[derive(Default)]
+pub struct LoadedSessions {
+    pub entries: Vec<SessionEntry>,
+    pub expanded: Vec<u64>,
+    pub recent: Vec<u64>,
 }
 
 impl From<&SessionEntry> for PersistedEntry {
@@ -223,27 +233,28 @@ impl SessionTree {
         Some(destination)
     }
 
-    pub fn load() -> (Vec<SessionEntry>, Vec<u64>) {
+    pub fn load() -> LoadedSessions {
         let path = settings::sessions_config_path();
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return (Vec::new(), Vec::new());
+                return LoadedSessions::default();
             }
             Err(error) => {
                 eprintln!("[sessions] 读取会话记录 {} 失败：{error}", path.display());
-                return (Vec::new(), Vec::new());
+                return LoadedSessions::default();
             }
         };
 
         match serde_json::from_str::<PersistedSessions>(&text) {
-            Ok(stored) => (
-                stored.entries.into_iter().map(Into::into).collect(),
-                stored.expanded,
-            ),
+            Ok(stored) => LoadedSessions {
+                entries: stored.entries.into_iter().map(Into::into).collect(),
+                expanded: stored.expanded,
+                recent: stored.recent,
+            },
             Err(error) => {
                 eprintln!("[sessions] 解析会话记录 {} 失败：{error}", path.display());
-                (Vec::new(), Vec::new())
+                LoadedSessions::default()
             }
         }
     }
@@ -259,7 +270,11 @@ impl SessionTree {
             .unwrap_or_default()
     }
 
-    pub fn persist(entries: &[SessionEntry], expanded: &[u64]) -> std::io::Result<()> {
+    pub fn persist(
+        entries: &[SessionEntry],
+        expanded: &[u64],
+        recent: &[u64],
+    ) -> std::io::Result<()> {
         let path = settings::sessions_config_path();
         match std::fs::read_to_string(&path) {
             Ok(text) => {
@@ -271,6 +286,7 @@ impl SessionTree {
         let stored = PersistedSessions {
             entries: entries.iter().map(PersistedEntry::from).collect(),
             expanded: expanded.to_vec(),
+            recent: recent.to_vec(),
         };
 
         serde_json::to_string_pretty(&stored)
@@ -448,5 +464,21 @@ mod tests {
         assert_eq!(record.port, 2222);
 
         assert_eq!(record.password.as_deref(), Some("saved password"));
+    }
+
+    #[test]
+    fn persisted_sessions_default_and_round_trip_recent_ids() {
+        let legacy: super::PersistedSessions =
+            serde_json::from_str(r#"{"entries":[],"expanded":[1]}"#).unwrap();
+        assert!(legacy.recent.is_empty());
+
+        let stored = super::PersistedSessions {
+            entries: Vec::new(),
+            expanded: vec![1],
+            recent: vec![5, 2],
+        };
+        let json = serde_json::to_string(&stored).unwrap();
+        let restored: super::PersistedSessions = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.recent, vec![5, 2]);
     }
 }

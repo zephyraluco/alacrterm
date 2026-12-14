@@ -264,9 +264,9 @@ impl TerminalView {
         self.completion.model.service = Some(service);
     }
 
-    /// Retry only a disconnected SSH pane; keep the same view and scrollback.
+    /// Reconnect an SSH pane while keeping the same view and scrollback.
     pub fn reconnect(&mut self, cx: &mut gpui::Context<Self>) {
-        if !self.remote || !self.has_exited(cx) {
+        if !self.remote {
             return;
         }
         if let Some(terminal) = &self.terminal
@@ -728,9 +728,11 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
-        let control_passthrough =
-            control || e.keystroke.modifiers.alt || e.keystroke.modifiers.platform;
-        if control_passthrough && !(control && matches!(key, "w" | "u" | "k")) {
+        let modified = e.keystroke.modifiers.alt || e.keystroke.modifiers.platform;
+        let control_passthrough = control || modified;
+        if control_passthrough
+            && !completion_controller::CompletionController::is_delete_key(key, control, modified)
+        {
             self.completion.dismiss();
             cx.notify();
         }
@@ -779,20 +781,23 @@ impl TerminalView {
         } else if key == "enter" && plain {
             self.completion.submit();
         } else if !printable && !matches!(key, "shift" | "control" | "alt" | "cmd" | "super") {
-            let refresh_native = self.completion.edit_key(key, control)
-                || e.keystroke.modifiers.alt
-                || e.keystroke.modifiers.platform;
+            match self.completion.edit_key(key, control, modified) {
+                completion_controller::EditResult::Query if allowed => {
+                    self.schedule_suggestions(false, cx);
+                }
+                completion_controller::EditResult::Recover
+                    if self.completion.has_input_anchor()
+                        && allowed
+                        && !(control && matches!(key, "c" | "d")) =>
+                {
+                    self.request_input_recovery(cx);
+                }
+                _ => {}
+            }
             self.suggestion_scroll.scroll_to_item(
                 self.completion.model.selected,
                 gpui::ScrollStrategy::Nearest,
             );
-            if refresh_native
-                && self.completion.has_input_anchor()
-                && allowed
-                && !(control && matches!(key, "c" | "d"))
-            {
-                self.request_input_recovery(cx);
-            }
             cx.notify();
         }
         if let Some(terminal) = &self.terminal {

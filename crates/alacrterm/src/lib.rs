@@ -13,6 +13,7 @@
 
 mod actions;
 pub mod assets;
+mod command_palette;
 pub use completion;
 mod components;
 pub mod config;
@@ -41,23 +42,26 @@ mod wayx_control;
 mod welcome;
 pub mod x11;
 
+use command_palette::CommandPalette;
 use gpui::{
-    App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Render, Styled as _,
-    Subscription, WeakEntity, Window, WindowHandle, div, prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, App, AppContext as _, AsyncApp, Context, Entity, FocusHandle,
+    Focusable as _, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement as _, Pixels, Render, Styled as _, Subscription, WeakEntity, Window,
+    WindowHandle, div, prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Root, TitleBar, WindowExt as _,
+    ActiveTheme as _, Placement, Root, Selectable as _, Sizable as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dock::{DockArea, DockEvent, TabGroup},
     h_flex,
+    menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
     resizable::{h_resizable, resizable_panel},
     v_flex,
 };
+use sidebar_panel::Sidebar;
 use sidebar_panel::files::FilesState;
 use sidebar_panel::sessions::SessionsState;
-use sidebar_panel::{Sidebar, SidebarView};
 use tab_bar::{TerminalDockSkin, TerminalTabBar};
 use terminal_panel::TabPane;
 use transfer_manager::{TransferDone, TransferManager};
@@ -84,13 +88,12 @@ pub struct AppRoot {
     tabs: Vec<Entity<TabPane>>,
     /// 当前标签页下标。
     active: usize,
-    /// 侧边栏。
-    sidebar: Entity<Sidebar>,
-    _sidebar_sub: Subscription,
+    /// 内嵌在终端容器右侧的文件管理器面板。
     right_sidebar: Entity<Sidebar>,
     _right_sidebar_sub: Subscription,
     /// 「会话」视图状态。
     sessions: Entity<SessionsState>,
+    _sessions_sub: Subscription,
     /// 「文件管理器」视图状态。
     files: Entity<FilesState>,
     _transfers: Entity<TransferManager>,
@@ -108,6 +111,9 @@ pub struct AppRoot {
     settings_window: Option<WindowHandle<Root>>,
     /// 文件预览窗口句柄(一个窗口装多个标签,见 [`crate::editor_window`])。
     editor_window: Option<WindowHandle<Root>>,
+    /// 顶部标题栏 Command Center 命令与会话面板。
+    command_palette: Entity<CommandPalette>,
+    _command_palette_sub: Subscription,
     /// 「背景」焦点。
     background_focus: FocusHandle,
     /// 上一次已经应用过的活动上下文（见 [`AppRoot::sync_active_context`]）。
@@ -142,6 +148,25 @@ struct ActiveContext {
 }
 
 impl AppRoot {
+    /// 打开标题栏 Command Center 搜索与命令面板。
+    pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Opening refreshes items by reading AppRoot. Release its update lease first.
+        let palette = self.command_palette.clone();
+        window.defer(cx, move |window, cx| {
+            palette.update(cx, |palette, cx| palette.open(window, cx));
+        });
+    }
+
+    /// 将焦点归还给当前活动终端（没有打开终端时回到窗口背景焦点）。
+    pub(crate) fn focus_active_terminal(&self, window: &mut Window, cx: &mut App) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            let focus = tab.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        } else {
+            window.focus(&self.background_focus, cx);
+        }
+    }
+
     /// 点击终端之外时把焦点从终端拿走。
     fn on_background_mouse_down(
         &mut self,
@@ -173,6 +198,7 @@ impl AppRoot {
         })
         .detach();
         let sessions = cx.new(|_| SessionsState::new());
+        let sessions_sub = cx.observe(&sessions, |_, _, cx| cx.notify());
         let app_root = cx.weak_entity();
         let transfers = cx.new(|_| TransferManager::default());
         let transfer_completion_sub = cx.subscribe(&transfers, |root: &mut Self, _, event, cx| {
@@ -202,13 +228,11 @@ impl AppRoot {
                 )
             });
         });
-        let files = cx.new(|cx| FilesState::new(window, app_root, transfers.clone(), cx));
-        let sidebar =
-            cx.new(|cx| Sidebar::new(sessions.clone(), files.clone(), SidebarView::Sessions, cx));
-        let right_sidebar =
-            cx.new(|cx| Sidebar::new(sessions.clone(), files.clone(), SidebarView::Files, cx));
+        let files = cx.new(|cx| FilesState::new(window, app_root.clone(), transfers.clone(), cx));
+        let command_palette = cx.new(|cx| CommandPalette::new(app_root, window, cx));
+        let command_palette_sub = cx.observe(&command_palette, |_, _, cx| cx.notify());
+        let right_sidebar = cx.new(|cx| Sidebar::new(files.clone(), cx));
         let right_sidebar_sub = cx.observe(&right_sidebar, |_, _, cx| cx.notify());
-        let sidebar_sub = cx.observe(&sidebar, |_, _, cx| cx.notify());
 
         platform::start_wayx();
         let wayx_watch = cx.spawn(async move |root, cx| {
@@ -247,11 +271,10 @@ impl AppRoot {
             _system_monitor_sub: system_monitor_sub,
             tabs: Vec::new(),
             active: 0,
-            sidebar,
-            _sidebar_sub: sidebar_sub,
             right_sidebar,
             _right_sidebar_sub: right_sidebar_sub,
             sessions,
+            _sessions_sub: sessions_sub,
             files,
             _transfers: transfers,
             _transfer_completion_sub: transfer_completion_sub,
@@ -263,6 +286,8 @@ impl AppRoot {
             pending_session_group: None,
             settings_window: None,
             editor_window: None,
+            command_palette,
+            _command_palette_sub: command_palette_sub,
             background_focus: cx.focus_handle(),
             last_context: None,
             context_sync_scheduled: false,
@@ -432,7 +457,7 @@ impl AppRoot {
             .filter(|_| snapshot.connected)
             .and_then(|tab| tab.read(cx).remote_fs(cx));
         self.files.update(cx, |files, cx| {
-            files.sync(fs, window, cx);
+            files.sync(fs, snapshot.directory.as_deref(), window, cx);
             // 远端终端在哪儿，文件管理器就在哪儿（用户手动跳走、shell 没动时不动）。
             files.follow_terminal(snapshot.directory.as_deref(), cx);
         });
@@ -440,10 +465,156 @@ impl AppRoot {
             sidebar.set_files_enabled(snapshot.remote, cx)
         });
     }
+
+    /// 终端工作区内容：终端 dock，右侧按需内嵌可调宽的文件管理器。
+    fn render_terminal_workspace(&self, cx: &Context<Self>) -> AnyElement {
+        let right = self.right_sidebar.read(cx);
+        let right_visible = right.panel_visible(cx);
+        let right_width = right.width();
+        let right_resize = right.resize_state().clone();
+        let right_state = self.right_sidebar.downgrade();
+        if right_visible {
+            h_resizable("right-sidebar-split")
+                .with_state(&right_resize)
+                .on_resize(move |state, _, cx| {
+                    if let Some(width) = state.read(cx).sizes().get(1).copied() {
+                        let _ = right_state
+                            .update(cx, |sidebar, cx| sidebar.set_panel_width(width, cx));
+                    }
+                })
+                .child(resizable_panel().child(self.dock.clone()))
+                .child(
+                    resizable_panel()
+                        .size(right_width)
+                        .size_range(px(0.)..Pixels::MAX)
+                        .flex_none()
+                        .child(self.right_sidebar.clone()),
+                )
+                .into_any_element()
+        } else {
+            self.dock.clone().into_any_element()
+        }
+    }
+
+    /// 终端容器底部的状态栏：左侧为系统监控，右侧为文件管理器切换按钮。
+    fn render_terminal_status_bar(&self, cx: &Context<Self>) -> AnyElement {
+        let mut bar = status_bar::new_status_bar().child(self.system_monitor.clone());
+        if self.right_sidebar.read(cx).files_view_available(cx) {
+            let right_sidebar = self.right_sidebar.downgrade();
+            let selected = self.is_files_sidebar_visible(cx);
+            let button = Button::new("files")
+                .ghost()
+                .small()
+                .h(status_bar::STATUS_BAR_ITEM_HEIGHT)
+                .w(status_bar::STATUS_BAR_ITEM_HEIGHT)
+                .icon(crate::assets::ui_icon(assets::IconName::Folder))
+                .tooltip("当前终端目录下的内容")
+                .tooltip_placement(Placement::Top)
+                .accessibility_label("文件管理器")
+                .selected(selected)
+                .on_click(move |_, _, cx| {
+                    let _ = right_sidebar.update(cx, |sidebar, cx| sidebar.toggle(cx));
+                });
+            bar = bar.right(
+                h_flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(1.))
+                            .h(px(14.))
+                            .mx_1()
+                            .bg(cx.theme().border),
+                    )
+                    .child(button),
+            );
+        }
+        bar.into_any_element()
+    }
+
+    /// 标题栏左上角的汉堡菜单按钮。
+    fn app_menu_button(&self, cx: &Context<Self>) -> AnyElement {
+        let root = cx.weak_entity();
+        div()
+            .id("app-menu-control-area")
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Button::new("app-menu-control")
+                    .ghost()
+                    .small()
+                    .tab_stop(false)
+                    .icon(crate::assets::ui_icon(assets::IconName::Menu))
+                    .tooltip("菜单")
+                    .accessibility_label("菜单")
+                    .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _window, cx| {
+                        let remote_active = root
+                            .read_with(cx, |root, cx| {
+                                root.right_sidebar.read(cx).files_view_available(cx)
+                            })
+                            .unwrap_or(false);
+                        let files_visible = root
+                            .read_with(cx, |root, cx| root.is_files_sidebar_visible(cx))
+                            .unwrap_or(false);
+
+                        let toggle_files_root = root.clone();
+                        let update_root = root.clone();
+
+                        menu.item(
+                            PopupMenuItem::new("新建本地终端")
+                                .icon(crate::assets::ui_icon(assets::IconName::SquareTerminal))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(actions::NewLocalTerminal), cx);
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("新建 SSH 会话")
+                                .icon(crate::assets::ui_icon(assets::IconName::Plus))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(actions::NewSessionDialog), cx);
+                                }),
+                        )
+                        .separator()
+                        .item(
+                            PopupMenuItem::new(if files_visible {
+                                "隐藏 SFTP 文件管理器"
+                            } else {
+                                "显示 SFTP 文件管理器"
+                            })
+                            .icon(crate::assets::ui_icon(assets::IconName::Folder))
+                            .disabled(!remote_active)
+                            .on_click(move |_, _, cx| {
+                                let _ = toggle_files_root
+                                    .update(cx, |root, cx| root.toggle_files_sidebar(cx));
+                            }),
+                        )
+                        .separator()
+                        .item(
+                            PopupMenuItem::new("设置")
+                                .icon(crate::assets::ui_icon(assets::IconName::Settings))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(actions::OpenSettings), cx);
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("检查更新")
+                                .icon(crate::assets::ui_icon(assets::IconName::CircleArrowUp))
+                                .on_click(move |_, window, cx| {
+                                    dialog::update::check(update_root.clone(), window, cx);
+                                }),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for AppRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 内嵌文件管理器宽度每帧钉回用户拖拽值（纯布局，无副作用）。
+        self.right_sidebar
+            .update(cx, |sidebar, cx| sidebar.pin_width(window, cx));
+
         if let Some(node) = self.dock.read(cx).zoomed_group() {
             let group = self
                 .tabs
@@ -456,6 +627,7 @@ impl Render for AppRoot {
                 let tabs = self.zoom_tab_bar.render_title_bar(&context, window, cx);
                 return v_flex()
                     .id("app-root-zoomed")
+                    .relative()
                     .size_full()
                     .bg(cx.theme().background)
                     .child(
@@ -470,32 +642,31 @@ impl Render for AppRoot {
                             .min_h_0()
                             .w_full()
                             .overflow_hidden()
-                            .child(self.dock.clone()),
+                            .child(self.render_terminal_workspace(cx)),
+                    )
+                    .child(self.render_terminal_status_bar(cx))
+                    .children(
+                        self.command_palette
+                            .read(cx)
+                            .render_overlay(self.command_palette.clone(), cx),
                     )
                     .into_any_element();
             }
         }
 
-        // 主体：侧边栏 | 中间列。
+        // 主体：终端容器（终端区 + 内嵌文件管理器 + 底部状态栏）。
         //
         // ⚠️ 这里**不做**业务同步（当前标签页 / 窗口标题 / 文件管理器 / 侧栏可用性都由
         // [`Self::sync_active_context`] 在事件里完成）。渲染只管按现有状态摆界面。
-        // 唯一保留的「每帧动作」是侧栏宽度钉回拖拽值 —— 那是纯布局，没有副作用。
 
-        // 侧边栏宽度每帧钉回用户拖拽值。
-        self.sidebar
-            .update(cx, |sidebar, cx| sidebar.pin_width(window, cx));
-        self.right_sidebar
-            .update(cx, |sidebar, cx| sidebar.pin_width(window, cx));
-
-        // 中间列：终端区或欢迎页。
+        // 终端容器：有标签页时显示终端工作区（含内嵌文件管理器）与底栏，否则显示欢迎页。
         let has_tabs = !self.tabs.is_empty();
         let terminal_area = if has_tabs {
-            self.dock.clone().into_any_element()
+            self.render_terminal_workspace(cx)
         } else {
             self.render_welcome(cx)
         };
-        let mid_column = v_flex()
+        let body = v_flex()
             .h_full()
             .w_full()
             .overflow_hidden()
@@ -507,71 +678,14 @@ impl Render for AppRoot {
                     .overflow_hidden()
                     .child(terminal_area),
             )
+            .when(has_tabs, |column| {
+                column.child(self.render_terminal_status_bar(cx))
+            })
             .into_any_element();
-
-        // 分栏组：最左整列 | 中间列。
-        let visible = self.sidebar.read(cx).panel_visible(cx);
-        let width = self.sidebar.read(cx).width();
-        let resize = self.sidebar.read(cx).resize_state().clone();
-        let sidebar_state = self.sidebar.downgrade();
-        let panel = self.sidebar.clone();
-        let body = if visible {
-            h_resizable("main-split")
-                .with_state(&resize)
-                // 拖拽结束后记下整列宽度。
-                .on_resize(move |state, _window, cx| {
-                    if let Some(width) = state.read(cx).sizes().first().copied() {
-                        let _ = sidebar_state
-                            .update(cx, |sidebar, cx| sidebar.set_panel_width(width, cx));
-                    }
-                })
-                .child(
-                    resizable_panel()
-                        .size(width)
-                        // 可以拖到左沿以折叠面板。
-                        .size_range(px(0.)..Pixels::MAX)
-                        .flex_none()
-                        .child(panel),
-                )
-                .child(resizable_panel().child(mid_column))
-                .into_any_element()
-        } else {
-            mid_column
-        };
-
-        let right = self.right_sidebar.read(cx);
-        let right_visible = right.panel_visible(cx);
-        let right_width = right.width();
-        let right_resize = right.resize_state().clone();
-        let right_state = self.right_sidebar.downgrade();
-        let body = if right_visible {
-            h_resizable("right-sidebar-split")
-                .with_state(&right_resize)
-                .on_resize(move |state, _, cx| {
-                    if let Some(width) = state.read(cx).sizes().get(1).copied() {
-                        let _ = right_state
-                            .update(cx, |sidebar, cx| sidebar.set_panel_width(width, cx));
-                    }
-                })
-                .child(resizable_panel().child(body))
-                .child(
-                    resizable_panel()
-                        .size(right_width)
-                        .size_range(px(0.)..Pixels::MAX)
-                        .flex_none()
-                        .child(self.right_sidebar.clone()),
-                )
-                .into_any_element()
-        } else {
-            body
-        };
-
-        let status_bar = self.sidebar.update(cx, |sidebar, cx| {
-            sidebar.render_status_bar(&self.right_sidebar, self.system_monitor.clone(), cx)
-        });
 
         v_flex()
             .id("app-root")
+            .relative()
             .size_full()
             .track_focus(&self.background_focus)
             .on_mouse_down(
@@ -579,43 +693,38 @@ impl Render for AppRoot {
                 cx.listener(Self::on_background_mouse_down),
             )
             .bg(cx.theme().background)
-            // 顶部：自绘标题栏。
+            // 顶部：自绘标题栏 + 相对整个窗口居中的 Command Center 触发条。
             .child(
-                TitleBar::new().child(
-                    h_flex()
-                        .w_full()
-                        .px(px(8.))
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .text_size(px(13.))
-                                .text_color(cx.theme().secondary_foreground)
-                                .child("Alacrterm"),
-                        )
-                        .child(updates::model(cx))
-                        .child(self.wayx_button(cx))
-                        .child(
-                            div()
-                                .id("settings-control-area")
-                                .occlude()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(
-                                    Button::new("settings-control")
-                                        .ghost()
-                                        .icon(crate::assets::ui_icon(assets::IconName::Settings))
-                                        .tooltip("设置")
-                                        .accessibility_label("设置")
-                                        .on_click(|_, window, cx| {
-                                            window.dispatch_action(
-                                                Box::new(actions::OpenSettings),
-                                                cx,
-                                            );
-                                        }),
-                                ),
-                        ),
-                ),
+                div()
+                    .relative()
+                    .w_full()
+                    .child(
+                        TitleBar::new()
+                            .when(!cfg!(target_os = "macos"), |bar| bar.pl_0())
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .pl(px(10.))
+                                    .pr(px(8.))
+                                    .items_center()
+                                    .child(
+                                        h_flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(assets::app_icon(px(18.)))
+                                            .child(self.app_menu_button(cx)),
+                                    )
+                                    .child(div().flex_1().min_w_0())
+                                    .child(updates::model(cx))
+                                    .child(self.wayx_button(cx)),
+                            ),
+                    )
+                    .child(
+                        self.command_palette
+                            .read(cx)
+                            .render_trigger(self.command_palette.clone(), cx),
+                    ),
             )
             .child(
                 div()
@@ -625,8 +734,12 @@ impl Render for AppRoot {
                     .overflow_hidden()
                     .child(body),
             )
-            .child(status_bar)
-            // 覆盖层由 gpui-kit 的 `Root` 渲染。
+            // 覆盖层由 gpui-kit 的 `Root` 渲染；命令面板通过 `deferred` 浮于顶层。
+            .children(
+                self.command_palette
+                    .read(cx)
+                    .render_overlay(self.command_palette.clone(), cx),
+            )
             .into_any_element()
     }
 }

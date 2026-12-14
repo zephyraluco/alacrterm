@@ -41,10 +41,19 @@ pub(crate) fn colored_icon(path: &'static str) -> Img {
         .flex_shrink_0()
 }
 
+/// 标题栏左上角使用的应用图标（保留原 SVG 渐变色彩）。
+pub(crate) fn app_icon(size: gpui::Pixels) -> Img {
+    img(SharedString::from("app-icon.svg"))
+        .w(size)
+        .h(size)
+        .flex_shrink_0()
+}
+
 /// gpui 资产源：嵌入操作图标与 Material Icon Theme 的文件图标。
 #[derive(RustEmbed)]
 #[folder = "../../assets"]
 #[include = "icons/**/*"]
+#[include = "app-icon.svg"]
 pub struct Assets;
 
 /// 默认按键绑定资产（见 [`crate::keymap`]）。

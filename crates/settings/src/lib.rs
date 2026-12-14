@@ -290,13 +290,21 @@ impl TerminalFile {
 mod tests {
     use super::*;
 
-    pub(super) fn migration_fixture() -> (util::file_cache::FileCache, util::file_cache::CacheLease)
-    {
-        let cache = util::file_cache::FileCache::new(
-            &std::env::temp_dir().join(format!("alacrterm-migrate-{}", std::process::id())),
+    pub(super) fn migration_fixture() -> (tempfile::TempDir, util::file_cache::CacheLease) {
+        // FileCache scans its root for stale instances. Concurrent tests must not share it.
+        let root = tempfile::tempdir().unwrap();
+        let cache = util::file_cache::FileCache::new(root.path());
+        (root, cache.allocate("settings.json"))
+    }
+
+    #[test]
+    fn migration_fixtures_have_independent_cleanup_roots() {
+        let (_a, first) = migration_fixture();
+        let (_b, second) = migration_fixture();
+        assert_ne!(
+            first.path().ancestors().nth(2),
+            second.path().ancestors().nth(2)
         );
-        let lease = cache.allocate("settings.json");
-        (cache, lease)
     }
 
     #[test]

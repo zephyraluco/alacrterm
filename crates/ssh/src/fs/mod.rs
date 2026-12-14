@@ -41,14 +41,15 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+use futures::StreamExt as _;
 use futures::channel::mpsc as futures_mpsc;
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
+use futures::stream::FuturesOrdered;
 use russh::client;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{RawSftpSession, SftpSession};
-use russh_sftp::protocol::{OpenFlags, StatusCode};
-use tokio::io::AsyncReadExt as _;
+use russh_sftp::protocol::{File, FileAttributes, Name, OpenFlags, SftpHandle, StatusCode};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender as TokioSender, unbounded_channel};
 
@@ -528,7 +529,7 @@ fn spawn_thread<T: Send + 'static>(
 
 /// 线程主循环:按需建 SFTP 连接,然后一条条伺候请求。
 async fn serve(params: SshParams, mut requests: UnboundedReceiver<Request>) {
-    let mut sftp: Option<FsConnection> = None;
+    let mut sftp: Option<Arc<RawSftpSession>> = None;
 
     while let Some(request) = requests.recv().await {
         if request.reply.is_canceled() {
@@ -539,11 +540,11 @@ async fn serve(params: SshParams, mut requests: UnboundedReceiver<Request>) {
                 request.kind,
                 RequestKind::CompletionList(_) | RequestKind::CompletionRead(_)
             ) {
-                tokio::time::timeout(std::time::Duration::from_secs(5), connect(&params, false))
+                tokio::time::timeout(std::time::Duration::from_secs(5), connect_browse(&params))
                     .await
                     .unwrap_or_else(|_| Err(SshError::Sftp("补全连接超时".into())))
             } else {
-                connect(&params, false).await
+                connect_browse(&params).await
             };
             match connection {
                 Ok(session) => sftp = Some(session),
@@ -556,7 +557,15 @@ async fn serve(params: SshParams, mut requests: UnboundedReceiver<Request>) {
         let session = sftp.as_ref().expect("上面刚确认过");
 
         let outcome = match &request.kind {
-            RequestKind::Home => session.canonicalize(".").await.map(Reply::Home),
+            RequestKind::Home => session.realpath(".").await.and_then(|name| {
+                name.files
+                    .into_iter()
+                    .next()
+                    .map(|file| Reply::Home(file.filename))
+                    .ok_or(SftpError::UnexpectedBehavior(
+                        "missing realpath entry".into(),
+                    ))
+            }),
             RequestKind::List(path) => list_dir(session, path).await.map(Reply::Entries),
             RequestKind::CompletionList(path) => {
                 match tokio::time::timeout(
@@ -570,52 +579,42 @@ async fn serve(params: SshParams, mut requests: UnboundedReceiver<Request>) {
                 }
             }
             RequestKind::CompletionRead(path) => {
-                match tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    let file = session.open(path).await?;
-                    let mut data = Vec::new();
-                    file.take(256 * 1024 + 1).read_to_end(&mut data).await?;
-                    if data.len() > 256 * 1024 {
-                        return Err(SftpError::Limited(
-                            "project metadata exceeds 256 KiB".into(),
-                        ));
-                    }
-                    Ok(Reply::Bytes(data))
-                })
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    read_bounded_file(session, path, 256 * 1024),
+                )
                 .await
                 {
-                    Ok(result) => result,
+                    Ok(result) => result.map(Reply::Bytes),
                     Err(_) => Err(SftpError::Timeout),
                 }
             }
             RequestKind::IsDir(path) => session
-                .metadata(path)
+                .stat(path)
                 .await
-                .map(|attributes| Reply::IsDir(attributes.is_dir())),
-            RequestKind::Stat(path) => session.metadata(path).await.map(|attributes| {
+                .map(|attrs| Reply::IsDir(attrs.attrs.is_dir())),
+            RequestKind::Stat(path) => session.stat(path).await.map(|attrs| {
                 Reply::Meta(RemoteMeta {
-                    is_dir: attributes.is_dir(),
-                    size: attributes.len(),
+                    is_dir: attrs.attrs.is_dir(),
+                    size: attrs.attrs.len(),
                 })
             }),
-            RequestKind::Mkdir(path) => session.create_dir(path).await.map(|()| Reply::Done),
-            // ⚠️ **不能**用 `session.create(..)`:它带 `TRUNCATE`,同名文件会被::静默清空成一个
+            RequestKind::Mkdir(path) => session
+                .mkdir(path, FileAttributes::empty())
+                .await
+                .map(|_| Reply::Done),
+            // ⚠️ **不能**用 `session.create(..)`:它带 `TRUNCATE`,同名文件会被静默清空成一个
             // 空文件。建文件要的是「已存在就失败」,那正是 `EXCLUDE` 的语义
             // (SFTPv3 规定它得与 `CREATE` 一起用)。
             RequestKind::CreateFile(path) => {
                 let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
-                match session.open_with_flags(path, flags).await {
+                match session.open(path, flags, FileAttributes::empty()).await {
                     // 建完立刻关:不关的话 handle 会一直占着(远端有上限)。
-                    Ok(file) => file
-                        .close()
-                        .await
-                        .map_err(SftpError::from)
-                        .map(|()| Reply::Done),
+                    Ok(opened) => session.close(opened.handle).await.map(|_| Reply::Done),
                     Err(error) => Err(error),
                 }
             }
-            RequestKind::Rename { from, to } => {
-                session.rename(from, to).await.map(|()| Reply::Done)
-            }
+            RequestKind::Rename { from, to } => session.rename(from, to).await.map(|_| Reply::Done),
         };
 
         match outcome {
@@ -634,7 +633,7 @@ async fn serve(params: SshParams, mut requests: UnboundedReceiver<Request>) {
     }
 
     if let Some(session) = sftp {
-        let _ = session.close().await;
+        let _ = session.close_session();
     }
 }
 
@@ -651,7 +650,7 @@ impl std::ops::Deref for FsConnection {
     }
 }
 
-async fn connect(params: &SshParams, transfer: bool) -> Result<FsConnection, SshError> {
+async fn connect_ssh_handle(params: &SshParams) -> Result<client::Handle<ClientHandler>, SshError> {
     let socket = TcpStream::connect((params.host.as_str(), params.port))
         .await
         .map_err(|source| SshError::Connect {
@@ -682,7 +681,28 @@ async fn connect(params: &SshParams, transfer: bool) -> Result<FsConnection, Ssh
     let (events, _) = futures::channel::mpsc::unbounded();
     let sink = EventSink::new(events);
     auth::authenticate(&mut handle, params, &sink).await?;
+    Ok(handle)
+}
 
+async fn connect_browse(params: &SshParams) -> Result<Arc<RawSftpSession>, SshError> {
+    let handle = connect_ssh_handle(params).await?;
+    let channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|error| SshError::ChannelOpen(error.to_string()))?;
+    channel
+        .request_subsystem(true, "sftp")
+        .await
+        .map_err(|error| SshError::Sftp(format!("服务端没有提供 sftp 子系统:{error}")))?;
+    let raw = RawSftpSession::new(channel.into_stream());
+    raw.init()
+        .await
+        .map_err(|error| SshError::Sftp(error.to_string()))?;
+    Ok(Arc::new(raw))
+}
+
+async fn connect(params: &SshParams, transfer: bool) -> Result<FsConnection, SshError> {
+    let handle = connect_ssh_handle(params).await?;
     let channel = handle
         .channel_open_session()
         .await
@@ -726,48 +746,152 @@ async fn connect(params: &SshParams, transfer: bool) -> Result<FsConnection, Ssh
     })
 }
 
+async fn readdir_batch(raw: Arc<RawSftpSession>, handle: SftpHandle) -> Result<Name, SftpError> {
+    raw.readdir(handle).await
+}
+
+/// 管线化读取目录条目并在后台异步关闭句柄，将常规目录的 SFTP 往返压缩至 2 个 RTT。
+async fn read_dir_raw(
+    raw: &Arc<RawSftpSession>,
+    path: &str,
+    max_entries: Option<usize>,
+) -> Result<Vec<File>, SftpError> {
+    let handle = raw.opendir(path).await?.handle;
+    let mut files = Vec::new();
+    let mut inflight = FuturesOrdered::new();
+    for _ in 0..2 {
+        inflight.push_back(readdir_batch(raw.clone(), handle.clone()));
+    }
+    let mut batches = 0usize;
+    let mut eof = false;
+    let mut error = None;
+
+    while let Some(result) = inflight.next().await {
+        match result {
+            Ok(name) => {
+                batches += 1;
+                files.extend(name.files);
+                if max_entries.is_some_and(|limit| files.len() >= limit) {
+                    break;
+                }
+                // 普通目录（≤100 项）第二条在途请求就是 EOF；只有确认跨批后才扩容管线到 4。
+                if batches >= 2 {
+                    while !eof && inflight.len() < 4 {
+                        inflight.push_back(readdir_batch(raw.clone(), handle.clone()));
+                    }
+                }
+            }
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                eof = true;
+            }
+            Err(err) => {
+                error = Some(err);
+                break;
+            }
+        }
+    }
+    drop(inflight);
+    let close_raw = raw.clone();
+    tokio::spawn(async move {
+        let _ = close_raw.close(handle).await;
+    });
+    if let Some(err) = error {
+        return Err(err);
+    }
+    Ok(files)
+}
+
+async fn read_bounded_file(
+    raw: &Arc<RawSftpSession>,
+    path: &str,
+    limit: usize,
+) -> Result<Vec<u8>, SftpError> {
+    let handle = raw
+        .open(path, OpenFlags::READ, FileAttributes::empty())
+        .await?
+        .handle;
+    let mut data = Vec::new();
+    let mut offset = 0u64;
+    let mut error = None;
+    loop {
+        match raw.read(handle.clone(), offset, 32 * 1024).await {
+            Ok(chunk) if chunk.data.is_empty() => break,
+            Ok(chunk) => {
+                offset += chunk.data.len() as u64;
+                data.extend_from_slice(&chunk.data);
+                if data.len() > limit {
+                    error = Some(SftpError::Limited(
+                        "project metadata exceeds 256 KiB".into(),
+                    ));
+                    break;
+                }
+            }
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => break,
+            Err(err) => {
+                error = Some(err);
+                break;
+            }
+        }
+    }
+    let close_raw = raw.clone();
+    tokio::spawn(async move {
+        let _ = close_raw.close(handle).await;
+    });
+    if let Some(err) = error {
+        return Err(err);
+    }
+    Ok(data)
+}
+
 /// 列一层目录,顺序与本地一致:目录在前、名字不区分大小写。
-async fn completion_dir(session: &SftpSession, path: &str) -> Result<Vec<RemoteEntry>, SftpError> {
-    let entries = session.read_dir(path).await?;
+async fn completion_dir(
+    session: &Arc<RawSftpSession>,
+    path: &str,
+) -> Result<Vec<RemoteEntry>, SftpError> {
+    let entries = read_dir_raw(session, path, Some(4096)).await?;
     let mut result = Vec::new();
-    for entry in entries.take(4096) {
-        let name = entry.file_name();
+    for entry in entries.into_iter().take(4096) {
+        let name = entry.filename;
         if matches!(name.as_str(), "." | "..") {
             continue;
         }
-        let is_dir = if entry.file_type().is_symlink() {
+        let is_dir = if entry.attrs.file_type().is_symlink() {
             session
-                .metadata(format!("{}/{name}", path.trim_end_matches('/')))
+                .stat(format!("{}/{name}", path.trim_end_matches('/')))
                 .await
-                .map(|meta| meta.is_dir())
+                .map(|meta| meta.attrs.is_dir())
                 .unwrap_or(false)
         } else {
-            entry.file_type().is_dir()
+            entry.attrs.is_dir()
         };
         result.push(RemoteEntry {
             name,
             is_dir,
-            size: entry.metadata().len(),
+            size: entry.attrs.len(),
         });
     }
     Ok(result)
 }
 
-async fn list_dir(session: &SftpSession, path: &str) -> Result<Vec<RemoteEntry>, SftpError> {
-    let entries = session.read_dir(path).await?;
+async fn list_dir(
+    session: &Arc<RawSftpSession>,
+    path: &str,
+) -> Result<Vec<RemoteEntry>, SftpError> {
+    let entries = read_dir_raw(session, path, None).await?;
     let mut items: Vec<RemoteEntry> = entries
+        .into_iter()
         .filter_map(|entry| {
-            let name = entry.file_name();
+            let name = entry.filename;
             // 有些服务端会把 `.` 与 `..` 也列出来,树里不需要它们。
             if name == "." || name == ".." {
                 return None;
             }
-            let is_dir = entry.file_type().is_dir();
+            let is_dir = entry.attrs.is_dir();
             Some(RemoteEntry {
                 name,
                 is_dir,
                 // 目录那点大小(4096 之类)没有意义,直接归零,免得界面把它当文件大小显示。
-                size: if is_dir { 0 } else { entry.metadata().len() },
+                size: if is_dir { 0 } else { entry.attrs.len() },
             })
         })
         .collect();
