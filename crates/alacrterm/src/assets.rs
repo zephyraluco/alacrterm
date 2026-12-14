@@ -42,6 +42,7 @@ pub(crate) fn colored_icon(path: &'static str) -> Img {
 }
 
 /// 标题栏左上角使用的应用图标（保留原 SVG 渐变色彩）。
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn app_icon(size: gpui::Pixels) -> Img {
     img(SharedString::from("app-icon.svg"))
         .w(size)

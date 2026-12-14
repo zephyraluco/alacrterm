@@ -25,6 +25,8 @@ use util::format;
 mod editor_window;
 pub mod exit_coordinator;
 pub mod keymap;
+#[cfg(any(target_os = "macos", test))]
+mod macos_menu;
 mod pane_layout;
 pub mod preview_cache;
 mod resource_registry;
@@ -43,18 +45,21 @@ mod welcome;
 pub mod x11;
 
 use command_palette::CommandPalette;
+#[cfg(not(target_os = "macos"))]
+use gpui::Anchor;
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, AsyncApp, Context, Entity, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement as _, Pixels, Render, Styled as _, Subscription, WeakEntity, Window,
-    WindowHandle, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels,
+    Render, Styled as _, Subscription, WeakEntity, Window, WindowHandle, div,
+    prelude::FluentBuilder as _, px,
 };
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme as _, Placement, Root, Selectable as _, Sizable as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dock::{DockArea, DockEvent, TabGroup},
     h_flex,
-    menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
     resizable::{h_resizable, resizable_panel},
     v_flex,
@@ -123,6 +128,8 @@ pub struct AppRoot {
     wayx_status: platform::WayxStatus,
     _wayx_watch: gpui::Task<()>,
     _palette_watch: Subscription,
+    #[cfg(target_os = "macos")]
+    macos_menu_state: Option<macos_menu::MenuState>,
 }
 
 /// 当前活动会话的「快照」。
@@ -232,7 +239,10 @@ impl AppRoot {
         let command_palette = cx.new(|cx| CommandPalette::new(app_root, window, cx));
         let command_palette_sub = cx.observe(&command_palette, |_, _, cx| cx.notify());
         let right_sidebar = cx.new(|cx| Sidebar::new(files.clone(), cx));
-        let right_sidebar_sub = cx.observe(&right_sidebar, |_, _, cx| cx.notify());
+        let right_sidebar_sub = cx.observe(&right_sidebar, |root, _, cx| {
+            root.on_right_sidebar_changed(cx);
+            cx.notify();
+        });
 
         platform::start_wayx();
         let wayx_watch = cx.spawn(async move |root, cx| {
@@ -294,6 +304,8 @@ impl AppRoot {
             wayx_status: platform::wayx_status(),
             _wayx_watch: wayx_watch,
             _palette_watch: palette_watch,
+            #[cfg(target_os = "macos")]
+            macos_menu_state: None,
         };
         this.dock_layout_sub =
             Some(
@@ -532,7 +544,35 @@ impl AppRoot {
         bar.into_any_element()
     }
 
+    fn on_right_sidebar_changed(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        self.sync_macos_menus(cx);
+        #[cfg(not(target_os = "macos"))]
+        let _ = cx;
+    }
+
+    /// 标题栏左侧区域：Windows/Linux 显示应用图标与汉堡菜单；macOS 留空（菜单在系统顶部栏）。
+    #[cfg(target_os = "macos")]
+    fn render_title_bar_leading(&self, _cx: &Context<Self>) -> Option<AnyElement> {
+        None
+    }
+
+    /// 标题栏左侧区域：Windows/Linux 显示应用图标与汉堡菜单；macOS 留空（菜单在系统顶部栏）。
+    #[cfg(not(target_os = "macos"))]
+    fn render_title_bar_leading(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        Some(
+            h_flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .child(assets::app_icon(px(18.)))
+                .child(self.app_menu_button(cx))
+                .into_any_element(),
+        )
+    }
+
     /// 标题栏左上角的汉堡菜单按钮。
+    #[cfg(not(target_os = "macos"))]
     fn app_menu_button(&self, cx: &Context<Self>) -> AnyElement {
         let root = cx.weak_entity();
         div()
@@ -707,14 +747,9 @@ impl Render for AppRoot {
                                     .pl(px(10.))
                                     .pr(px(8.))
                                     .items_center()
-                                    .child(
-                                        h_flex()
-                                            .flex_none()
-                                            .items_center()
-                                            .gap(px(4.))
-                                            .child(assets::app_icon(px(18.)))
-                                            .child(self.app_menu_button(cx)),
-                                    )
+                                    .when_some(self.render_title_bar_leading(cx), |row, leading| {
+                                        row.child(leading)
+                                    })
                                     .child(div().flex_1().min_w_0())
                                     .child(updates::model(cx))
                                     .child(self.wayx_button(cx)),

@@ -80,6 +80,8 @@ fn main() {
                     // 键位全部来自 keymap JSON；必须在 gpui_kit::init 之后注册
                     // （它自己的 Root / Dialog 绑定不能被清掉），见 [`keymap`]。
                     keymap::install(cx);
+                    #[cfg(target_os = "macos")]
+                    root.update(cx, |root, cx| root.install_macos_menus(cx));
                     cx.new(|cx| Root::new(root, window, cx))
                 },
             );

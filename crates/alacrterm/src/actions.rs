@@ -9,6 +9,7 @@
 //!   （加了 `build` 恒失败），keymap 里写成 `["名字", 参数]`。
 
 use gpui::{Action, App, Axis, WeakEntity, actions, px};
+use gpui_kit::component::WindowExt as _;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use terminal_view::RenderSettings;
@@ -25,6 +26,7 @@ actions!(
         OpenCommandPalette,
         OpenSettings,
         OpenUpdateDialog,
+        CheckForUpdates,
         // 会话 / 标签
         CloseActiveSession,
         NextSession,
@@ -39,6 +41,7 @@ actions!(
         FocusPaneDown,
         // 面板
         ShowFilesView,
+        ToggleFilesSidebar,
         // 终端操作
         CopyText,
         PasteText,
@@ -174,6 +177,10 @@ impl AppRoot {
         let local_root = root.clone();
         cx.on_action(move |_: &NewLocalTerminal, cx: &mut App| {
             Self::defer_after_update(local_root.clone(), cx, |this, window, cx| {
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                window.activate_window();
                 this.spawn_terminal(window, cx)
             });
         });
@@ -181,6 +188,10 @@ impl AppRoot {
         let session_dialog_root = root.clone();
         cx.on_action(move |_: &NewSessionDialog, cx: &mut App| {
             Self::defer_after_update(session_dialog_root.clone(), cx, |this, window, cx| {
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                window.activate_window();
                 this.open_new_session_dialog(None, window, cx)
             });
         });
@@ -188,6 +199,10 @@ impl AppRoot {
         let palette_root = root.clone();
         cx.on_action(move |_: &OpenCommandPalette, cx: &mut App| {
             Self::defer_after_update(palette_root.clone(), cx, |this, window, cx| {
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                window.activate_window();
                 this.open_command_palette(window, cx)
             });
         });
@@ -203,6 +218,14 @@ impl AppRoot {
         cx.on_action(move |_: &OpenUpdateDialog, cx: &mut App| {
             Self::defer_after_update(update_dialog_root.clone(), cx, |_this, window, cx| {
                 crate::dialog::update::open(cx.weak_entity(), window, cx)
+            });
+        });
+
+        let check_updates_root = root.clone();
+        cx.on_action(move |_: &CheckForUpdates, cx: &mut App| {
+            Self::defer_after_update(check_updates_root.clone(), cx, |_this, window, cx| {
+                window.activate_window();
+                crate::dialog::update::check(cx.weak_entity(), window, cx)
             });
         });
 
@@ -282,6 +305,15 @@ impl AppRoot {
         let sidebar_files = root.clone();
         cx.on_action(move |_: &ShowFilesView, cx: &mut App| {
             let _ = sidebar_files.update(cx, |this, cx| this.open_files_sidebar(cx));
+        });
+
+        let toggle_files = root.clone();
+        cx.on_action(move |_: &ToggleFilesSidebar, cx: &mut App| {
+            let _ = toggle_files.update(cx, |this, cx| {
+                if this.right_sidebar.read(cx).files_view_available(cx) {
+                    this.toggle_files_sidebar(cx);
+                }
+            });
         });
 
         // 终端操作：作用于「当前会话」，不需要窗口。
