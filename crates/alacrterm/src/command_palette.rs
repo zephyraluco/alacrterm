@@ -29,7 +29,6 @@ const ROW_HEIGHT: f32 = 34.;
 enum CommandId {
     NewLocalTerminal,
     NewSshSession,
-    NewSessionFolder,
     ToggleFilesSidebar,
     SplitRight,
     SplitDown,
@@ -217,9 +216,6 @@ impl CommandPalette {
                 }
                 CommandId::NewSshSession => {
                     window.dispatch_action(Box::new(actions::NewSessionDialog), cx);
-                }
-                CommandId::NewSessionFolder => {
-                    window.dispatch_action(Box::new(actions::NewFolder { parent: None }), cx);
                 }
                 CommandId::ToggleFilesSidebar => {
                     let _ = root.update(cx, |root, cx| root.toggle_files_sidebar(cx));
@@ -666,13 +662,6 @@ fn available_commands(context: PaletteContext) -> Vec<CommandEntry> {
             shortcut: Some(if mac { "⌘⇧M" } else { "Ctrl+Shift+M" }),
             icon: IconName::Plus,
         },
-        CommandEntry {
-            id: CommandId::NewSessionFolder,
-            title: "新建会话文件夹",
-            keywords: "new folder group session 新建 文件夹 分组",
-            shortcut: None,
-            icon: IconName::FolderPlus,
-        },
     ];
     if context.remote_active {
         commands.push(CommandEntry {
@@ -863,6 +852,11 @@ mod tests {
         assert!(
             !build_items("> settings", &[], PaletteContext::default())[0].restores_terminal_focus()
         );
+    }
+
+    #[test]
+    fn no_unmanageable_folder_creation() {
+        assert!(build_items("> new folder", &[], PaletteContext::default()).is_empty());
     }
 
     fn sample_sessions() -> Vec<SessionSummary> {
