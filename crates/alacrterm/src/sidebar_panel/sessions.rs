@@ -48,23 +48,43 @@ impl SessionSummary {
     }
 }
 
+const RECENT_SESSION_LIMIT: usize = 10;
+
 /// 已保存会话记录的状态。
 pub(crate) struct SessionsState {
     tree: SessionTree,
     expanded: Vec<u64>,
+    recent: Vec<u64>,
 }
 
 impl SessionsState {
     pub(crate) fn new() -> Self {
-        let (entries, expanded) = SessionTree::load();
+        let loaded = SessionTree::load();
+        let tree = SessionTree::new(loaded.entries);
+        let mut recent = Vec::new();
+        for id in loaded.recent {
+            if !recent.contains(&id) && Self::has_session(tree.entries(), id) {
+                recent.push(id);
+            }
+        }
+        recent.truncate(RECENT_SESSION_LIMIT);
         Self {
-            tree: SessionTree::new(entries),
-            expanded,
+            tree,
+            expanded: loaded.expanded,
+            recent,
         }
     }
 
+    fn has_session(entries: &[SessionEntry], id: u64) -> bool {
+        entries.iter().any(|entry| match entry {
+            SessionEntry::Session(record) => record.id == id,
+            SessionEntry::Folder(folder) => Self::has_session(&folder.children, id),
+        })
+    }
+
     fn persist(&self) {
-        if let Err(error) = SessionTree::persist(self.tree.entries(), &self.expanded) {
+        if let Err(error) = SessionTree::persist(self.tree.entries(), &self.expanded, &self.recent)
+        {
             eprintln!("[sessions] 保存会话记录失败：{error}");
         }
     }
@@ -78,6 +98,40 @@ impl SessionsState {
         let mut out = Vec::new();
         SessionSummary::collect(self.tree.entries(), &mut folders, &mut out);
         out
+    }
+
+    /// 返回最近打开过的已保存远程连接摘要（按最近打开先后排序，最多 `limit` 条）。
+    pub(crate) fn recent_summaries(&self, limit: usize) -> Vec<SessionSummary> {
+        if limit == 0 || self.recent.is_empty() {
+            return Vec::new();
+        }
+        let all = self.summaries();
+        self.recent
+            .iter()
+            .filter_map(|id| all.iter().find(|summary| summary.id == *id).cloned())
+            .take(limit)
+            .collect()
+    }
+
+    /// 记录最近打开的会话 ID，并持久化到 `config/sessions.json`。
+    pub(crate) fn record_opened(&mut self, id: u64, cx: &mut Context<Self>) {
+        if !Self::has_session(self.tree.entries(), id) {
+            return;
+        }
+        self.push_recent(id);
+        self.persist();
+        cx.notify();
+    }
+
+    fn push_recent(&mut self, id: u64) {
+        self.recent.retain(|existing| *existing != id);
+        self.recent.insert(0, id);
+        self.recent.truncate(RECENT_SESSION_LIMIT);
+    }
+
+    fn prune_recent(&mut self) {
+        let entries = self.tree.entries();
+        self.recent.retain(|id| Self::has_session(entries, *id));
     }
 
     pub(crate) fn path_by_id(&self, id: u64) -> Option<SessionPath> {
@@ -163,6 +217,7 @@ impl SessionsState {
     /// 删除一个条目(文件夹连带内容)。
     pub(crate) fn remove_entry(&mut self, path: &[usize], cx: &mut Context<Self>) {
         if self.tree.remove(path) {
+            self.prune_recent();
             self.persist();
         }
         cx.notify();
@@ -186,16 +241,31 @@ impl SessionsState {
         }
     }
 
-    /// 按记录生成开终端参数;非会话返回 `None`。
-    pub(crate) fn record_request(&self, path: &[usize]) -> Option<SessionRequest> {
+    /// 按路径取会话 ID；非会话返回 `None`。
+    pub(crate) fn session_id_at(&self, path: &[usize]) -> Option<u64> {
         match self.entry(path) {
-            Some(SessionEntry::Session(record)) => Some(record.request()),
+            Some(SessionEntry::Session(record)) => Some(record.id),
             _ => None,
         }
     }
 }
 
 impl crate::AppRoot {
+    /// 按稳定 ID 打开已保存的 SSH 会话，并记录到最近打开列表。
+    pub(crate) fn open_session_by_id(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(request) = self.sessions.read(cx).request_by_id(id) else {
+            return;
+        };
+        self.sessions
+            .update(cx, |sessions, cx| sessions.record_opened(id, cx));
+        self.spawn_session(request, window, cx);
+    }
+
     /// 按记录开一个终端。
     pub(crate) fn open_session_record(
         &mut self,
@@ -203,10 +273,10 @@ impl crate::AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(request) = self.sessions.read(cx).record_request(path) else {
+        let Some(id) = self.sessions.read(cx).session_id_at(path) else {
             return;
         };
-        self.spawn_session(request, window, cx);
+        self.open_session_by_id(id, window, cx);
     }
 }
 
@@ -233,6 +303,7 @@ mod menu_tests {
         let mut state = SessionsState {
             tree: SessionTree::new(vec![SessionEntry::Folder(folder), record(3, "Root")]),
             expanded: vec![],
+            recent: vec![],
         };
         assert_eq!(
             state.summaries(),
@@ -254,6 +325,17 @@ mod menu_tests {
                     port: 22,
                 },
             ]
+        );
+        state.push_recent(3);
+        state.push_recent(2);
+        state.push_recent(3);
+        assert_eq!(
+            state
+                .recent_summaries(5)
+                .into_iter()
+                .map(|summary| summary.id)
+                .collect::<Vec<_>>(),
+            vec![3, 2]
         );
         assert!(state.tree.move_entry(&[0, 0], &[]).is_some());
         assert_eq!(
@@ -288,6 +370,15 @@ mod menu_tests {
             ]
         );
         state.tree.remove(&[2]);
+        state.prune_recent();
+        assert_eq!(
+            state
+                .recent_summaries(5)
+                .into_iter()
+                .map(|summary| summary.id)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
         assert!(state.request_by_id(2).is_none());
         assert!(state.path_by_id(2).is_none());
         assert!(state.request_by_id(1).is_none());

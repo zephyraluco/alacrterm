@@ -2,7 +2,8 @@
 
 use gpui::{
     AnyElement, Context, CursorStyle, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, StatefulInteractiveElement as _, Styled as _, Window, div, px, svg,
+    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px, svg,
 };
 use gpui_kit::base::h_flex;
 use gpui_kit::component::{ActiveTheme as _, IconNamed as _, v_flex};
@@ -10,12 +11,14 @@ use gpui_kit::component::{ActiveTheme as _, IconNamed as _, v_flex};
 use crate::AppRoot;
 use crate::actions::NewLocalTerminal;
 use crate::assets::IconName;
+use crate::sidebar_panel::sessions::SessionSummary;
 
 const WELCOME_CONTENT_WIDTH: Pixels = px(420.);
 const LOGO_BOX_SIZE: Pixels = px(52.);
 const LOGO_ICON_SIZE: Pixels = px(16.);
 const ACTION_ROW_HEIGHT: Pixels = px(26.);
 const ACTION_ICON_SIZE: Pixels = px(16.);
+const WELCOME_RECENT_LIMIT: usize = 5;
 /// 「新建终端」的快捷键提示（与 `assets/keymaps/default-*.json` 里的绑定一致）。
 const NEW_TERMINAL_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "⌘ ⇧ N"
@@ -30,6 +33,10 @@ impl AppRoot {
         let muted = cx.theme().muted;
         let muted_foreground = cx.theme().muted_foreground;
         let border = cx.theme().border;
+        let recent = self
+            .sessions
+            .read(cx)
+            .recent_summaries(WELCOME_RECENT_LIMIT);
 
         v_flex()
             .size_full()
@@ -110,7 +117,105 @@ impl AppRoot {
                                         |this, window, cx| this.open_settings_window(window, cx),
                                     )),
                             ),
-                    ),
+                    )
+                    .child(self.render_welcome_recent(&recent, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn render_welcome_recent(
+        &self,
+        recent: &[SessionSummary],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted_foreground = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+
+        let list = if recent.is_empty() {
+            v_flex().child(
+                h_flex()
+                    .h(ACTION_ROW_HEIGHT)
+                    .px(px(6.))
+                    .items_center()
+                    .text_xs()
+                    .text_color(muted_foreground)
+                    .child("暂无最近打开的远程连接"),
+            )
+        } else {
+            v_flex().gap(px(2.)).children(
+                recent
+                    .iter()
+                    .map(|session| self.welcome_recent_row(session, cx)),
+            )
+        };
+
+        v_flex()
+            .gap(px(8.))
+            .child(div().text_xs().text_color(muted_foreground).child("RECENT"))
+            .child(div().h(px(1.)).w_full().bg(border))
+            .child(list)
+            .into_any_element()
+    }
+
+    fn welcome_recent_row(&self, session: &SessionSummary, cx: &mut Context<Self>) -> AnyElement {
+        let foreground = cx.theme().foreground;
+        let muted = cx.theme().muted;
+        let muted_foreground = cx.theme().muted_foreground;
+        let id = session.id;
+        let endpoint = session.endpoint();
+        let folder = session.folder.clone();
+
+        h_flex()
+            .id(SharedString::from(format!("welcome-recent-{id}")))
+            .h(ACTION_ROW_HEIGHT)
+            .px(px(6.))
+            .gap(px(10.))
+            .rounded_sm()
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |style| style.bg(muted))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_session_by_id(id, window, cx);
+            }))
+            .child(
+                svg()
+                    .path(IconName::Globe.path())
+                    .flex_none()
+                    .w(ACTION_ICON_SIZE)
+                    .h(ACTION_ICON_SIZE)
+                    .text_color(muted_foreground),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_sm()
+                            .text_color(foreground)
+                            .child(session.name.clone()),
+                    )
+                    .when_some(folder, |row, folder| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(muted_foreground)
+                                .child(folder),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(muted_foreground)
+                    .child(endpoint),
             )
             .into_any_element()
     }

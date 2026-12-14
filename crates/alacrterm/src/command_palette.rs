@@ -202,10 +202,7 @@ impl CommandPalette {
             PaletteItem::Session(session) => {
                 let id = session.id;
                 let _ = root.update(cx, |root, cx| {
-                    let Some(request) = root.sessions.read(cx).request_by_id(id) else {
-                        return;
-                    };
-                    root.spawn_session(request, window, cx);
+                    root.open_session_by_id(id, window, cx);
                 });
             }
             PaletteItem::Command(command) => match command.id {

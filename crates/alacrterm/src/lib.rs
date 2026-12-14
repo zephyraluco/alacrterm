@@ -93,6 +93,7 @@ pub struct AppRoot {
     _right_sidebar_sub: Subscription,
     /// 「会话」视图状态。
     sessions: Entity<SessionsState>,
+    _sessions_sub: Subscription,
     /// 「文件管理器」视图状态。
     files: Entity<FilesState>,
     _transfers: Entity<TransferManager>,
@@ -194,6 +195,7 @@ impl AppRoot {
         })
         .detach();
         let sessions = cx.new(|_| SessionsState::new());
+        let sessions_sub = cx.observe(&sessions, |_, _, cx| cx.notify());
         let app_root = cx.weak_entity();
         let transfers = cx.new(|_| TransferManager::default());
         let transfer_completion_sub = cx.subscribe(&transfers, |root: &mut Self, _, event, cx| {
@@ -269,6 +271,7 @@ impl AppRoot {
             right_sidebar,
             _right_sidebar_sub: right_sidebar_sub,
             sessions,
+            _sessions_sub: sessions_sub,
             files,
             _transfers: transfers,
             _transfer_completion_sub: transfer_completion_sub,
