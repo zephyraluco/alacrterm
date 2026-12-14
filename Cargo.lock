@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "alacrterm"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "cc",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "alacrterm-update-helper"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "updater",
  "util",
@@ -1260,7 +1260,7 @@ dependencies = [
 
 [[package]]
 name = "completion"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "futures",
  "gpui-pre",
@@ -6118,7 +6118,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "futures",
@@ -7513,7 +7513,7 @@ dependencies = [
 
 [[package]]
 name = "session"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -7523,7 +7523,7 @@ dependencies = [
 
 [[package]]
 name = "settings"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -7585,7 +7585,7 @@ dependencies = [
 
 [[package]]
 name = "shell_integration"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "futures",
@@ -7821,7 +7821,7 @@ dependencies = [
 
 [[package]]
 name = "ssh"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
@@ -8189,7 +8189,7 @@ dependencies = [
 
 [[package]]
 name = "terminal"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -8212,7 +8212,7 @@ dependencies = [
 
 [[package]]
 name = "terminal_view"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "futures",
  "gpui-kit",
@@ -8655,7 +8655,7 @@ dependencies = [
 
 [[package]]
 name = "transfer"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ssh",
 ]
@@ -8916,7 +8916,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "updater"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "cc",
@@ -8997,7 +8997,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "util"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "async-channel",
