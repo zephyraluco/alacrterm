@@ -252,6 +252,17 @@ fn active_fs<'a>(displayed: Option<&'a SshFs>, target: Option<&SshFs>) -> Option
     displayed.filter(|fs| Some(*fs) == target)
 }
 
+fn request_path_sync<T: 'static>(
+    root: WeakEntity<T>,
+    cx: &mut App,
+    sync: fn(&mut T, &mut Context<T>),
+) {
+    // A cached navigation can arrive synchronously from AppRoot::sync_active_context.
+    cx.defer(move |cx| {
+        let _ = root.update(cx, sync);
+    });
+}
+
 impl FilesState {
     fn operation_fs(&self) -> Option<&SshFs> {
         active_fs(self.fs.as_ref(), self.target_fs.as_ref())
@@ -572,9 +583,7 @@ impl FilesState {
     }
 
     fn schedule_path_sync(&self, cx: &mut Context<Self>) {
-        let _ = self
-            .app_root
-            .update(cx, |root, cx| root.schedule_context_sync(cx));
+        request_path_sync(self.app_root.clone(), cx, AppRoot::schedule_context_sync);
     }
 
     fn sync_path_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1199,6 +1208,17 @@ impl FilesState {
 #[cfg(test)]
 mod tests {
     use super::{join_dir, parent_dir};
+
+    #[gpui::test]
+    fn cached_path_sync_waits_for_root_update(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let root = cx.new(|_| false);
+        root.update(cx, |synced, cx| {
+            super::request_path_sync(cx.weak_entity(), cx, |flag, _| *flag = true);
+            assert!(!*synced);
+        });
+        assert!(root.read_with(cx, |synced, _| *synced));
+    }
 
     #[test]
     fn refresh_tracks_selected_path_across_insertions_and_removal() {

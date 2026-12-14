@@ -56,6 +56,7 @@ updater.workspace = true
 semver.workspace = true
 
 [dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
 russh.workspace = true
 russh-sftp.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }
