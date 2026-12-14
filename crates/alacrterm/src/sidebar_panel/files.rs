@@ -144,6 +144,22 @@ struct CachedSession {
     entries: Vec<FileNode>,
 }
 
+fn replace_listing(
+    entries: &mut Option<Vec<FileNode>>,
+    selected: &mut Option<FilePath>,
+    next: Vec<FileNode>,
+) {
+    // Row indices are only valid for the listing that produced them.
+    *selected = selected.as_deref().and_then(|indices| {
+        let [index] = indices else { return None };
+        let old = entries.as_ref()?.get(*index)?;
+        next.iter()
+            .position(|node| node.path == old.path && node.is_dir == old.is_dir)
+            .map(|index| vec![index])
+    });
+    *entries = Some(next);
+}
+
 /// 把 SFTP 列出的一层目录转成节点。
 fn nodes_from(parent: &str, entries: Vec<RemoteEntry>) -> Vec<FileNode> {
     entries
@@ -521,7 +537,7 @@ impl FilesState {
                         this.completion.cache.clear();
                         this.completion.base = Some(path.clone());
                         this.root = Some(path.clone());
-                        this.entries = Some(nodes);
+                        replace_listing(&mut this.entries, &mut this.selected, nodes);
                         this.error = None;
                         if !had_cache {
                             this.selected = None;
@@ -679,7 +695,7 @@ impl FilesState {
                             Vec::new()
                         }
                     };
-                    this.entries = Some(entries);
+                    replace_listing(&mut this.entries, &mut this.selected, entries);
                     this.save_current_session();
                     cx.notify();
                 });
@@ -1183,6 +1199,26 @@ impl FilesState {
 #[cfg(test)]
 mod tests {
     use super::{join_dir, parent_dir};
+
+    #[test]
+    fn refresh_tracks_selected_path_across_insertions_and_removal() {
+        let file = |name: &'static str| super::FileNode {
+            name: name.into(),
+            path: format!("/dir/{name}"),
+            is_dir: false,
+            size: 0,
+        };
+        let mut entries = Some(vec![file("b"), file("c")]);
+        let mut selected = Some(vec![0]);
+        super::replace_listing(
+            &mut entries,
+            &mut selected,
+            vec![file("a"), file("b"), file("c")],
+        );
+        assert_eq!(selected, Some(vec![1]));
+        super::replace_listing(&mut entries, &mut selected, vec![file("a"), file("c")]);
+        assert_eq!(selected, None);
+    }
 
     #[test]
     fn remote_filesystem_identity_follows_connection_instance() {
