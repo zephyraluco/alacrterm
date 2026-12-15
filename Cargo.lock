@@ -1227,6 +1227,7 @@ version = "0.1.6"
 dependencies = [
  "anyhow",
  "async-channel",
+ "dirs 7.0.0",
  "notify",
  "serde",
  "serde_json",
@@ -6654,6 +6655,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 name = "remote_editor"
 version = "0.1.6"
 dependencies = [
+ "anyhow",
  "assets",
  "dirs 7.0.0",
  "futures",

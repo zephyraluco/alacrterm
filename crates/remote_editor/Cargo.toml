@@ -37,6 +37,7 @@ tempfile.workspace = true
 util.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
+anyhow.workspace = true
 russh.workspace = true
 russh-sftp.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
