@@ -139,7 +139,8 @@ mod tests {
 
     #[test]
     fn signed_manifest_rejects_tampering_unknown_keys_and_channel_mismatch() {
-        let pair = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let pair = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+            .unwrap();
         let manifest = serde_json::to_string(&fixture()).unwrap();
         let signature = minisign::sign(
             Some(&pair.pk),
@@ -157,7 +158,9 @@ mod tests {
         .unwrap();
         assert!(open(&bytes, &[pair.pk.to_base64()]).is_ok());
         assert!(open(&bytes, &[]).is_err());
-        let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let other =
+            minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+                .unwrap();
         assert!(open(&bytes, &[other.pk.to_base64()]).is_err());
         let tampered = String::from_utf8(bytes.clone())
             .unwrap()

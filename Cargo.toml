@@ -50,9 +50,9 @@ system_monitor = { path = "crates/system_monitor" }
 remote_editor = { path = "crates/remote_editor" }
 file_manager = { path = "crates/file_manager" }
 
-# alacrterm 使用 zed git 上的 gpui；这里换成 gpui-kit 同款的 gpui-pre（lib 名即 gpui，代码零改动）
-gpui = { version = "0.3", package = "gpui-pre" }
-gpui-kit = { version = "0.13", default-features = false, features = ["gpui-pre", "component", "x11"] }
+# gpui-kit 1.0 起默认后端已切换至官方 crates.io 的 gpui 0.3
+gpui = "0.3"
+gpui-kit = { version = "1.0", default-features = false, features = ["gpui-pre", "component", "x11"] }
 
 alacritty_terminal = "0.26"
 anyhow = "1.0"
@@ -69,7 +69,7 @@ semver = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
-similar = "2.7"
+similar = "3"
 tempfile = "3"
 thiserror = "2.0"
 tokio = "1"
@@ -79,7 +79,7 @@ url = "2.2"
 parking_lot = "0.13"
 percent-encoding = "2.3"
 futures = "0.3.32"
-itertools = "0.15"
+itertools = "0.16"
 regex = "1.5"
 dirs = "7.0"
 shlex = "2.0"
