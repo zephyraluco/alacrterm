@@ -293,10 +293,9 @@ async fn installed_remote_history_travels_over_ssh_and_honors_disabled_activatio
             .filter_map(|part| {
                 let (_, payload) = part.rsplit_once("\x1b]")?;
                 match decode(payload.as_bytes())? {
-                    terminal::ShellMetadata::History(terminal::HistoryEvent::Entry {
-                        command,
-                        ..
-                    }) => Some(command),
+                    shell_integration::ShellMetadata::History(
+                        shell_integration::HistoryEvent::Entry { command, .. },
+                    ) => Some(command),
                     _ => None,
                 }
             })
