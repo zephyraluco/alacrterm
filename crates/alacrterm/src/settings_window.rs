@@ -20,8 +20,8 @@ use gpui_kit::component::{
 use terminal_view::RenderSettings;
 
 use crate::AppRoot;
-use crate::assets::IconName;
-use crate::config;
+use crate::app_config;
+use assets::IconName;
 
 /// 初始尺寸（宽, 高）。
 const WINDOW_SIZE: (f32, f32) = (760., 520.);
@@ -66,7 +66,7 @@ impl SettingsWindow {
                 if let SelectEvent::Confirm(Some(family)) = event {
                     let family = family.clone();
                     update_render(&root, cx, |render| render.font_family = family);
-                    let saved = config::settings(cx).render.font_family.clone();
+                    let saved = app_config::settings(cx).render.font_family.clone();
                     if picker.read(cx).selected_value() != Some(&saved) {
                         picker.update(cx, |picker, cx| {
                             picker.set_selected_value(&saved, window, cx)
@@ -85,7 +85,7 @@ impl SettingsWindow {
                     Ok(families) => {
                         this.fonts_ready = !families.is_empty();
                         this.font_status = families.is_empty().then(|| "未发现系统等宽字体".into());
-                        let current = config::settings(cx).render.font_family.clone();
+                        let current = app_config::settings(cx).render.font_family.clone();
                         this.font_picker.update(cx, |picker, cx| {
                             picker.set_items(
                                 SearchableVec::new(
@@ -116,8 +116,8 @@ impl SettingsWindow {
             _font_scan: font_scan,
             app_root,
             _updates: cx.observe(&crate::updates::model(cx), |_, _, cx| cx.notify()),
-            _settings: cx.observe_global_in::<config::Settings>(window, |this, window, cx| {
-                let current = config::settings(cx).render.font_family.clone();
+            _settings: cx.observe_global_in::<app_config::Settings>(window, |this, window, cx| {
+                let current = app_config::settings(cx).render.font_family.clone();
                 if this.font_picker.read(cx).selected_value() != Some(&current) {
                     this.font_picker.update(cx, |picker, cx| {
                         picker.set_selected_value(&current, window, cx)
@@ -146,7 +146,7 @@ impl SettingsWindow {
                         .w_full()
                         .menu_max_h(px(280.))
                         .search_placeholder("搜索字体…")
-                        .placeholder(config::settings(cx).render.font_family.clone())
+                        .placeholder(app_config::settings(cx).render.font_family.clone())
                         .accessibility_label("终端字体")
                         .disabled(options.is_disabled() || !ready)
                         .with_size(options.size()),
@@ -164,7 +164,7 @@ impl SettingsWindow {
     /// 「主题」页。
     fn theme_page(&self, cx: &App) -> SettingPage {
         SettingPage::new("主题")
-            .icon(crate::assets::ui_icon(IconName::Moon))
+            .icon(assets::ui_icon(IconName::Moon))
             .group(
             SettingGroup::new()
                 .item(
@@ -187,7 +187,7 @@ impl SettingsWindow {
     /// 「终端」页。
     fn terminal_page(&self, cx: &App) -> SettingPage {
         SettingPage::new("终端")
-            .icon(crate::assets::ui_icon(IconName::SquareTerminal))
+            .icon(assets::ui_icon(IconName::SquareTerminal))
             .default_open(true)
             .group(
                 SettingGroup::new()
@@ -208,13 +208,13 @@ impl SettingsWindow {
                             let root = self.app_root.clone();
                             SettingField::number_input(
                                 NumberFieldOptions {
-                                    min: settings::document::FONT_SIZE.0,
-                                    max: settings::document::FONT_SIZE.1,
+                                    min: config::document::FONT_SIZE.0,
+                                    max: config::document::FONT_SIZE.1,
                                     step: 1.0,
                                 },
                                 |cx: &App| {
-                                    config::as_number(
-                                        config::settings(cx).render.font_size.as_f32(),
+                                    app_config::as_number(
+                                        app_config::settings(cx).render.font_size.as_f32(),
                                     )
                                 },
                                 move |value: f64, cx: &mut App| {
@@ -232,12 +232,12 @@ impl SettingsWindow {
                             let root = self.app_root.clone();
                             SettingField::number_input(
                                 NumberFieldOptions {
-                                    min: settings::document::FONT_WEIGHT.0,
-                                    max: settings::document::FONT_WEIGHT.1,
+                                    min: config::document::FONT_WEIGHT.0,
+                                    max: config::document::FONT_WEIGHT.1,
                                     step: 100.0,
                                 },
                                 |cx: &App| {
-                                    config::as_number(config::settings(cx).render.font_weight.0)
+                                    app_config::as_number(app_config::settings(cx).render.font_weight.0)
                                 },
                                 move |value: f64, cx: &mut App| {
                                     update_render(&root, cx, |render| {
@@ -254,13 +254,13 @@ impl SettingsWindow {
                             let root = self.app_root.clone();
                             SettingField::number_input(
                                 NumberFieldOptions {
-                                    min: settings::document::LINE_HEIGHT.0,
-                                    max: settings::document::LINE_HEIGHT.1,
+                                    min: config::document::LINE_HEIGHT.0,
+                                    max: config::document::LINE_HEIGHT.1,
                                     step: 0.05,
                                 },
                                 |cx: &App| {
-                                    config::as_number(
-                                        config::settings(cx).render.line_height_multiplier,
+                                    app_config::as_number(
+                                        app_config::settings(cx).render.line_height_multiplier,
                                     )
                                 },
                                 move |value: f64, cx: &mut App| {
@@ -278,12 +278,12 @@ impl SettingsWindow {
                             let root = self.app_root.clone();
                             SettingField::number_input(
                                 NumberFieldOptions {
-                                    min: settings::document::CONTRAST.0,
-                                    max: settings::document::CONTRAST.1,
+                                    min: config::document::CONTRAST.0,
+                                    max: config::document::CONTRAST.1,
                                     step: 5.0,
                                 },
                                 |cx: &App| {
-                                    config::as_number(config::settings(cx).render.minimum_contrast)
+                                    app_config::as_number(app_config::settings(cx).render.minimum_contrast)
                                 },
                                 move |value: f64, cx: &mut App| {
                                     update_render(&root, cx, |render| {
@@ -301,13 +301,13 @@ impl SettingsWindow {
                             SettingField::dropdown(
                                 cursor_shape_options(),
                                 |cx: &App| {
-                                    config::cursor_shape_name(
-                                        config::settings(cx).render.cursor_shape,
+                                    app_config::cursor_shape_name(
+                                        app_config::settings(cx).render.cursor_shape,
                                     )
                                     .into()
                                 },
                                 move |value: SharedString, cx: &mut App| {
-                                    let Some(shape) = config::parse_cursor_shape(&value) else {
+                                    let Some(shape) = app_config::parse_cursor_shape(&value) else {
                                         return;
                                     };
                                     update_render(&root, cx, |render| render.cursor_shape = shape);
@@ -321,7 +321,7 @@ impl SettingsWindow {
                         {
                             let root = self.app_root.clone();
                             SettingField::switch(
-                                |cx: &App| config::settings(cx).render.cursor_blinks,
+                                |cx: &App| app_config::settings(cx).render.cursor_blinks,
                                 move |value: bool, cx: &mut App| {
                                     update_render(&root, cx, |render| render.cursor_blinks = value);
                                 },
@@ -405,7 +405,7 @@ fn suggestion_group(root: WeakEntity<AppRoot>) -> SettingGroup {
             title,
             description,
             SettingField::switch(
-                move |cx: &App| read(&config::settings(cx).render.suggestions),
+                move |cx: &App| read(&app_config::settings(cx).render.suggestions),
                 move |value, cx: &mut App| {
                     update_render(&root, cx, |render| write(&mut render.suggestions, value))
                 },
@@ -429,7 +429,7 @@ fn theme_mode_switch() -> SettingField<SharedString> {
                 } else {
                     ThemeMode::Light
                 };
-                config::set_theme_mode(mode, cx);
+                app_config::set_theme_mode(mode, cx);
                 cx.refresh_windows();
             })
             .into_any_element()
@@ -439,9 +439,9 @@ fn theme_mode_switch() -> SettingField<SharedString> {
 /// 主题下拉框：空串 = 跟随内置主题。
 fn theme_dropdown(cx: &App, mode: ThemeMode) -> SettingField<SharedString> {
     SettingField::scrollable_dropdown(
-        config::theme_options(cx, mode),
+        app_config::theme_options(cx, mode),
         move |cx: &App| {
-            let settings = config::settings(cx);
+            let settings = app_config::settings(cx);
             let name = if mode.is_dark() {
                 &settings.dark_theme
             } else {
@@ -451,14 +451,14 @@ fn theme_dropdown(cx: &App, mode: ThemeMode) -> SettingField<SharedString> {
         },
         move |value: SharedString, cx: &mut App| {
             let name = (!value.is_empty()).then_some(value);
-            config::set_theme(name, mode, cx);
+            app_config::set_theme(name, mode, cx);
         },
     )
 }
 
 fn terminal_color_dropdown(_root: WeakEntity<AppRoot>, cx: &App) -> SettingField<SharedString> {
     let mut options = vec![(SharedString::default(), "默认／自定义".into())];
-    let mut entries: Vec<_> = config::ColorSchemeRegistry::global(cx)
+    let mut entries: Vec<_> = app_config::ColorSchemeRegistry::global(cx)
         .entries()
         .iter()
         .map(|(id, scheme)| {
@@ -477,15 +477,15 @@ fn terminal_color_dropdown(_root: WeakEntity<AppRoot>, cx: &App) -> SettingField
     SettingField::scrollable_dropdown(
         options,
         |cx: &App| {
-            config::settings(cx)
+            app_config::settings(cx)
                 .color_scheme
                 .clone()
                 .unwrap_or_default()
         },
         move |value: SharedString, cx: &mut App| {
             let id = (!value.is_empty()).then_some(value);
-            config::update(
-                settings::SettingsPatch::Terminal(serde_json::Map::from_iter([(
+            app_config::update(
+                config::SettingsPatch::Terminal(serde_json::Map::from_iter([(
                     "color_scheme".into(),
                     serde_json::json!(id),
                 )])),
@@ -526,11 +526,13 @@ pub(crate) fn update_render(
     cx: &mut App,
     change: impl FnOnce(&mut RenderSettings),
 ) {
-    let mut settings = config::settings(cx).render.clone();
+    let mut settings = app_config::settings(cx).render.clone();
     change(&mut settings);
-    let patch =
-        config::render_settings_patch(&settings, config::settings(cx).color_scheme.as_deref());
-    config::update(patch, cx);
+    let patch = app_config::render_settings_patch(
+        &settings,
+        app_config::settings(cx).color_scheme.as_deref(),
+    );
+    app_config::update(patch, cx);
     let _ = root; // Active roots subscribe to the shared runtime snapshot.
 }
 

@@ -14,7 +14,7 @@ use gpui_kit::component::{
 };
 
 use crate::AppRoot;
-use crate::sidebar_panel::sessions::{SessionPath, SessionRecord};
+use crate::sessions::{SessionPath, SessionRecord};
 
 const DEFAULT_SSH_PORT: u16 = 22;
 

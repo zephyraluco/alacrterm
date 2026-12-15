@@ -20,48 +20,22 @@
 //! ⚠️ `use_key_equivalents`（macOS 菜单用的键位等价）固定传 `false`，暂时不支持；
 //! 键位解析走 [`gpui::KeyBinding::load`]，即按宿主 OS 解析 `secondary-` 等别名。
 
-use settings::keymap::{BindingAction, parse_sections};
+use config::keymap::{BindingAction, default_keymap, parse_sections};
 use std::rc::Rc;
 #[cfg(test)]
 use util::strip_json_comments as strip_jsonc;
 
 use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, NoAction};
 
-use crate::assets::KeymapAssets;
-use crate::config;
-
 /// 用户 keymap 文件的相对路径。
 const USER_KEYMAP_RELATIVE_PATH: &str = "config/keymap.json";
 /// 「标签栏 / 面板」的 key context（打在 [`crate::tab_bar`] 的标签栏上）。
 pub(crate) const DOCK_CONTEXT: &str = "Dock";
 
-/// 「侧边栏」的 key context（打在 侧边栏面板根节点上）。
-pub(crate) const SIDEBAR_CONTEXT: &str = "Sidebar";
-
-/// 「预览窗口」的 key context（打在 `editor_window` 的窗口根节点上）。
-pub(crate) const PREVIEW_CONTEXT: &str = "Preview";
-
-/// 当前平台的默认 keymap 资产路径。
-fn default_keymap_asset() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "keymaps/default-macos.json"
-    } else if cfg!(target_os = "windows") {
-        "keymaps/default-windows.json"
-    } else {
-        "keymaps/default-linux.json"
-    }
-}
-
 /// 读两层 keymap 并注册。在 `gpui_kit::init` 之后调用一次。
 pub fn install(cx: &mut App) {
-    let asset = default_keymap_asset();
-    let mut sections = match KeymapAssets::get(asset) {
-        Some(file) => parse_sections(&String::from_utf8_lossy(&file.data), asset),
-        None => {
-            eprintln!("[keymap] 未找到内嵌默认 keymap：{asset}");
-            Vec::new()
-        }
-    };
+    let (asset, text) = default_keymap();
+    let mut sections = parse_sections(text, asset);
     if let Some((path, text)) = config::read_config_file(USER_KEYMAP_RELATIVE_PATH) {
         let shown = config::shown_path(&path);
         eprintln!("[keymap] 用户绑定已加载：{shown}");
@@ -128,17 +102,10 @@ mod tests {
     /// 只能靠这条测试兜底：键位 / context 必须合法，动作名必须带命名空间）。
     #[test]
     fn embedded_default_keymaps_are_valid() {
-        let assets = [
-            "keymaps/default-windows.json",
-            "keymaps/default-macos.json",
-            "keymaps/default-linux.json",
-        ];
         let mut action_names: Vec<(String, Vec<String>)> = Vec::new();
 
-        for asset in assets {
-            let file = KeymapAssets::get(asset).unwrap_or_else(|| panic!("缺少内嵌资产 {asset}"));
-            let text = String::from_utf8_lossy(&file.data);
-            let sections = parse_sections(&text, asset);
+        for &(asset, text) in config::keymap::EMBEDDED_DEFAULT_KEYMAPS {
+            let sections = parse_sections(text, asset);
             assert!(!sections.is_empty(), "{asset} 一节都没解析出来");
 
             // 资产是分平台的，`secondary-` 这类别名要按对应平台解析。

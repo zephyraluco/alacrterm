@@ -6,16 +6,15 @@ mod process;
 
 mod alacritty;
 mod backend;
-mod launch;
 pub use ansi_text::{AnsiSpans, ParsedAnsiText, parse_ansi_text, strip_ansi_text};
 pub use builder::{MAX_SCROLL_HISTORY_LINES, TerminalBuilder, insert_zed_terminal_env};
 pub use colors::{
     TerminalColors, get_color_at_index, is_app_chosen_exact_color, is_default_background_color,
     rgba_color,
 };
-pub use launch::{
-    HistoryEvent, LaunchOptions, LocalSessionSetup, OscDecoder, PreparedShell, SessionResources,
-    ShellMetadata,
+pub use shell_integration::{
+    HistoryEvent, LaunchOptions, LocalSessionSetup, OscDecoder, PreparedShell, PromptEvent,
+    SessionResources, ShellMetadata,
 };
 mod lifecycle;
 mod observed_pty;
@@ -23,7 +22,6 @@ mod prompt;
 pub use lifecycle::ConnectionState;
 use lifecycle::Lifecycle;
 use process::foreground_process_command_from_argv;
-pub use prompt::PromptEvent;
 mod directory;
 mod parser_events;
 mod pty_info;

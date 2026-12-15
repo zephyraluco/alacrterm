@@ -1,17 +1,24 @@
-//! Completion providers, ranking policy, filesystem work and per-pane caches.
+//! Completion providers, ranking policy, session state machines and per-pane caches.
+pub mod candidate;
+pub use candidate as completion;
 mod command_specs;
 mod completion_provider;
 mod completion_resources;
+pub mod controller;
+pub mod history;
 pub mod path_suggestions;
 mod project_completions;
+pub mod prompt_input;
 mod scoring;
-use completion::{Candidate, rank};
+pub mod service;
+pub mod suggestions;
+
+use candidate::{Candidate, rank};
 use completion_provider::{Provider, Work};
 use completion_resources::CacheEntry;
-use settings::SuggestionSettings;
+pub use config::SuggestionSettings;
+use service::{Backend, CompletionJob, CompletionService, Context};
 use std::sync::{Arc, Mutex};
-use terminal_view::completion;
-use terminal_view::completion_service::{Backend, CompletionJob, CompletionService, Context};
 
 #[derive(Default)]
 pub struct CompletionEngine {
@@ -99,8 +106,7 @@ impl CompletionService for CompletionEngine {
         candidate: &Candidate,
     ) -> Option<Candidate> {
         use completion::{Kind, Source};
-        let mut item =
-            terminal_view::completion_service::rebase_candidate(previous, current, candidate)?;
+        let mut item = service::rebase_candidate(previous, current, candidate)?;
         if item.source == Source::History {
             if current.cursor != current.text.len() {
                 return None;
@@ -177,7 +183,7 @@ struct Job {
 impl CompletionJob for Job {
     fn resolve(
         self: Box<Self>,
-        executor: gpui::BackgroundExecutor,
+        executor: Arc<dyn service::CompletionExecutor>,
     ) -> futures::future::BoxFuture<'static, Vec<Candidate>> {
         Box::pin(async move {
             let Some(response) = self.request.resolve(executor).await else {

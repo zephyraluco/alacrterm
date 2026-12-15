@@ -7,6 +7,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[bin]]
+name = "alacrterm-update-helper"
+path = "src/bin/alacrterm-update-helper.rs"
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
@@ -17,7 +21,7 @@ minisign-verify = "0.3"
 reqwest = "0.13"
 tokio = { workspace = true, features = ["rt", "time", "macros"] }
 dirs.workspace = true
-util.workspace = true
+util = { workspace = true, features = ["logging"] }
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]

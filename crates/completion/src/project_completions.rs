@@ -164,7 +164,7 @@ pub(super) fn local(provider: Provider, cwd: &Path) -> Vec<String> {
     }
     values.into_iter().take(4096).collect()
 }
-pub(super) async fn remote(provider: Provider, cwd: &str, fs: &terminal::SshFs) -> Vec<String> {
+pub(super) async fn remote(provider: Provider, cwd: &str, fs: &ssh::SshFs) -> Vec<String> {
     if !cwd.starts_with('/') {
         return Vec::new();
     }

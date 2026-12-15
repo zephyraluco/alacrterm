@@ -17,8 +17,8 @@ use gpui_kit::component::{
 
 use crate::AppRoot;
 use crate::actions;
-use crate::assets::IconName;
-use crate::sidebar_panel::sessions::SessionSummary;
+use crate::sessions::SessionSummary;
+use assets::IconName;
 
 const PALETTE_WIDTH: f32 = 560.;
 const TRIGGER_MAX_WIDTH: f32 = 420.;
@@ -517,7 +517,7 @@ impl CommandPalette {
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .child(crate::assets::ui_icon(IconName::Globe))
+                    .child(assets::ui_icon(IconName::Globe))
                     .child(
                         h_flex()
                             .flex_1()
@@ -559,7 +559,7 @@ impl CommandPalette {
                                 Button::new(SharedString::from(format!("palette-edit-{id}")))
                                     .ghost()
                                     .xsmall()
-                                    .icon(crate::assets::ui_icon(IconName::Settings2))
+                                    .icon(assets::ui_icon(IconName::Settings2))
                                     .tooltip("编辑会话")
                                     .tooltip_placement(Placement::Top)
                                     .on_click(move |_, window, cx| {
@@ -573,7 +573,7 @@ impl CommandPalette {
                                 Button::new(SharedString::from(format!("palette-delete-{id}")))
                                     .ghost()
                                     .xsmall()
-                                    .icon(crate::assets::ui_icon(IconName::Delete))
+                                    .icon(assets::ui_icon(IconName::Delete))
                                     .tooltip("删除会话")
                                     .tooltip_placement(Placement::Top)
                                     .on_click(move |_, _, cx| {
@@ -591,7 +591,7 @@ impl CommandPalette {
                 .min_w_0()
                 .items_center()
                 .gap_2()
-                .child(crate::assets::ui_icon(command.icon.clone()))
+                .child(assets::ui_icon(command.icon.clone()))
                 .child(
                     div()
                         .flex_1()

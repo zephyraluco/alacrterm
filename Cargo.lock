@@ -280,43 +280,32 @@ name = "alacrterm"
 version = "0.1.6"
 dependencies = [
  "anyhow",
+ "assets",
  "cc",
  "completion",
- "dirs 7.0.0",
+ "config",
  "embed-resource",
+ "file_manager",
  "font-kit",
  "futures",
  "gpui-kit",
  "gpui-pre",
  "log",
- "open",
  "platform",
+ "remote_editor",
  "russh",
  "russh-sftp",
- "rust-embed",
  "schemars",
  "semver",
  "serde",
  "serde_json",
- "session",
- "settings",
- "sha2 0.11.3",
  "shell_integration",
- "similar",
  "ssh",
+ "system_monitor",
  "tempfile",
  "terminal",
  "terminal_view",
  "tokio",
- "transfer",
- "updater",
- "util",
-]
-
-[[package]]
-name = "alacrterm-update-helper"
-version = "0.1.6"
-dependencies = [
  "updater",
  "util",
 ]
@@ -476,6 +465,17 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "zbus 5.19.0",
+]
+
+[[package]]
+name = "assets"
+version = "0.1.6"
+dependencies = [
+ "gpui-kit",
+ "gpui-pre",
+ "rust-embed",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1262,14 +1262,12 @@ dependencies = [
 name = "completion"
 version = "0.1.6"
 dependencies = [
+ "config",
  "futures",
- "gpui-pre",
  "log",
  "serde_json",
- "settings",
+ "shell_integration",
  "ssh",
- "terminal",
- "terminal_view",
 ]
 
 [[package]]
@@ -1279,6 +1277,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
 dependencies = [
  "crossbeam-utils",
+]
+
+[[package]]
+name = "config"
+version = "0.1.6"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "notify",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "util",
 ]
 
 [[package]]
@@ -2179,6 +2190,21 @@ name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
+
+[[package]]
+name = "file_manager"
+version = "0.1.6"
+dependencies = [
+ "assets",
+ "dirs 7.0.0",
+ "futures",
+ "gpui-kit",
+ "gpui-pre",
+ "log",
+ "ssh",
+ "tempfile",
+ "util",
+]
 
 [[package]]
 name = "filedescriptor"
@@ -6784,6 +6810,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "remote_editor"
+version = "0.1.6"
+dependencies = [
+ "assets",
+ "dirs 7.0.0",
+ "futures",
+ "gpui-kit",
+ "gpui-pre",
+ "log",
+ "open",
+ "russh",
+ "russh-sftp",
+ "sha2 0.11.3",
+ "similar",
+ "ssh",
+ "tempfile",
+ "tokio",
+ "util",
+]
+
+[[package]]
 name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7512,30 +7559,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "session"
-version = "0.1.6"
-dependencies = [
- "serde",
- "serde_json",
- "settings",
- "util",
-]
-
-[[package]]
-name = "settings"
-version = "0.1.6"
-dependencies = [
- "anyhow",
- "async-channel",
- "dirs 7.0.0",
- "notify",
- "serde",
- "serde_json",
- "tempfile",
- "util",
-]
-
-[[package]]
 name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7588,14 +7611,13 @@ name = "shell_integration"
 version = "0.1.6"
 dependencies = [
  "anyhow",
+ "config",
  "futures",
  "log",
  "russh",
  "russh-sftp",
- "settings",
  "ssh",
  "tempfile",
- "terminal",
  "tokio",
 ]
 
@@ -8114,6 +8136,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "system_monitor"
+version = "0.1.6"
+dependencies = [
+ "anyhow",
+ "assets",
+ "futures",
+ "gpui-kit",
+ "gpui-pre",
+ "ssh",
+ "tempfile",
+]
+
+[[package]]
 name = "taffy"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8202,6 +8237,7 @@ dependencies = [
  "polling",
  "regex",
  "serde",
+ "shell_integration",
  "ssh",
  "sysinfo 0.40.5",
  "thiserror 2.0.21",
@@ -8214,12 +8250,12 @@ dependencies = [
 name = "terminal_view"
 version = "0.1.6"
 dependencies = [
+ "completion",
  "futures",
  "gpui-kit",
  "gpui-pre",
  "itertools 0.15.0",
  "log",
- "settings",
  "terminal",
 ]
 
@@ -8651,13 +8687,6 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
-]
-
-[[package]]
-name = "transfer"
-version = "0.1.6"
-dependencies = [
- "ssh",
 ]
 
 [[package]]

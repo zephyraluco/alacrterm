@@ -1,5 +1,6 @@
 //! Application-level WayX control: icon-only status and explicit confirmation.
-use crate::{AppRoot, assets::IconName};
+use crate::AppRoot;
+use assets::IconName;
 use gpui::{
     App, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     Styled as _, Window, div, px,
@@ -23,20 +24,17 @@ impl AppRoot {
         };
         let (icon, label) = match self.wayx_status {
             WayxStatus::Stopped => (
-                crate::assets::ui_icon(IconName::X11).text_color(stopped),
+                assets::ui_icon(IconName::X11).text_color(stopped),
                 "启动 WayX",
             ),
-            WayxStatus::Starting => (
-                crate::assets::ui_icon(IconName::LoaderCircle),
-                "WayX 正在启动",
-            ),
+            WayxStatus::Starting => (assets::ui_icon(IconName::LoaderCircle), "WayX 正在启动"),
             WayxStatus::Running => (
-                crate::assets::ui_icon(IconName::X11).text_color(running),
+                assets::ui_icon(IconName::X11).text_color(running),
                 "停止 WayX",
             ),
-            WayxStatus::Stopping => (crate::assets::ui_icon(IconName::Loader), "WayX 正在停止"),
+            WayxStatus::Stopping => (assets::ui_icon(IconName::Loader), "WayX 正在停止"),
             WayxStatus::Failed => (
-                crate::assets::ui_icon(IconName::TriangleAlert).text_color(danger),
+                assets::ui_icon(IconName::TriangleAlert).text_color(danger),
                 "重试启动 WayX",
             ),
         };
@@ -49,7 +47,7 @@ impl AppRoot {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 Button::new("wayx-control")
-                    .icon(crate::assets::ui_icon(icon))
+                    .icon(assets::ui_icon(icon))
                     .ghost()
                     .accessibility_label(label)
                     .disabled(matches!(

@@ -1,0 +1,42 @@
+[package]
+name = "remote_editor"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+assets.workspace = true
+dirs.workspace = true
+futures.workspace = true
+gpui.workspace = true
+# 预览窗口的文本编辑器要语法高亮（见 src/text_editor.rs 的 `Language`）：gpui-kit 把每个
+# 语法做成一个 feature，这里只开常用语言。增删语言要同时改 `Language::of` 与这张清单。
+gpui-kit = { workspace = true, features = [
+    "tree-sitter",
+    "tree-sitter-bash",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-javascript",
+    "tree-sitter-markdown",
+    "tree-sitter-python",
+    "tree-sitter-rust",
+    "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
+] }
+log.workspace = true
+open = "5.4.5"
+sha2.workspace = true
+similar.workspace = true
+ssh.workspace = true
+tempfile.workspace = true
+util.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+russh.workspace = true
+russh-sftp.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }

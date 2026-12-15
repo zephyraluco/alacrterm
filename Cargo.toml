@@ -1,19 +1,25 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/terminal",
-    "crates/alacrterm",
-    "crates/terminal_view",
-    "crates/completion",
-    "crates/shell_integration",
+    # Layer 0: 基础设施（零业务依赖）
     "crates/util",
+    # Layer 1: 无 UI 核心领域（纯 Rust，零 GPUI）
+    "crates/config",
     "crates/ssh",
-    "crates/settings",
     "crates/platform",
-    "crates/session",
-    "crates/transfer",
     "crates/updater",
-    "crates/update_helper",
+    "crates/shell_integration",
+    "crates/completion",
+    # Layer 1.5: 终端实体核心
+    "crates/terminal",
+    # Layer 2: 共享资产与平行 UI 功能模块
+    "crates/assets",
+    "crates/terminal_view",
+    "crates/system_monitor",
+    "crates/remote_editor",
+    "crates/file_manager",
+    # Layer 3: 应用外壳
+    "crates/alacrterm",
 ]
 
 [workspace.package]
@@ -26,17 +32,23 @@ redundant_clone = "warn"
 manual_while_let_some = "warn"
 
 [workspace.dependencies]
-terminal = { path = "crates/terminal" }
-terminal_view = { path = "crates/terminal_view" }
-completion = { path = "crates/completion" }
-shell_integration = { path = "crates/shell_integration" }
+# Layer 0
 util = { path = "crates/util" }
+# Layer 1
+config = { path = "crates/config" }
 ssh = { path = "crates/ssh" }
-settings = { path = "crates/settings" }
 platform = { path = "crates/platform" }
-session = { path = "crates/session" }
-transfer = { path = "crates/transfer" }
 updater = { path = "crates/updater" }
+shell_integration = { path = "crates/shell_integration" }
+completion = { path = "crates/completion" }
+# Layer 1.5
+terminal = { path = "crates/terminal" }
+# Layer 2
+assets = { path = "crates/assets" }
+terminal_view = { path = "crates/terminal_view" }
+system_monitor = { path = "crates/system_monitor" }
+remote_editor = { path = "crates/remote_editor" }
+file_manager = { path = "crates/file_manager" }
 
 # alacrterm 使用 zed git 上的 gpui；这里换成 gpui-kit 同款的 gpui-pre（lib 名即 gpui，代码零改动）
 gpui = { version = "0.3", package = "gpui-pre" }

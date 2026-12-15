@@ -11,10 +11,9 @@ workspace = true
 anyhow.workspace = true
 futures.workspace = true
 log.workspace = true
-settings.workspace = true
+config.workspace = true
 ssh.workspace = true
 tempfile.workspace = true
-terminal.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]

@@ -13,7 +13,7 @@ use gpui_kit::component::{
 };
 
 use crate::AppRoot;
-use crate::sidebar_panel::sessions::SessionPath;
+use crate::sessions::SessionPath;
 
 /// 文件夹表单。
 #[derive(Clone)]

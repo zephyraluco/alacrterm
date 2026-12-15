@@ -1,0 +1,107 @@
+//! 文件管理器面板的行渲染与摊平缓存。
+
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, App, IntoElement, ParentElement as _, Pixels, SharedString, Styled as _, div,
+    prelude::FluentBuilder as _, px,
+};
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, list::ListItem};
+
+use assets::IconName;
+
+/// 树行高度。
+pub(super) const TREE_ROW_HEIGHT: Pixels = px(28.);
+
+/// 行内容的缩进。
+pub(super) fn indent(depth: usize) -> Pixels {
+    px(8. + depth as f32 * 16.)
+}
+
+/// 行标题：单行省略号。
+pub(super) fn ellipsis_label(label: SharedString) -> AnyElement {
+    div()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .child(label)
+        .into_any_element()
+}
+
+/// 行的骨架：高度 / 缩进 / 圆角 / 选中高亮。
+pub(super) fn row_shell(ix: usize, depth: usize, selected: bool, cx: &mut App) -> ListItem {
+    let (radius, accent_fg) = {
+        let theme = cx.theme();
+        (theme.radius, theme.sidebar_accent_foreground)
+    };
+    ListItem::new(ix)
+        .h(TREE_ROW_HEIGHT)
+        .w_full()
+        .pr_2()
+        .rounded(radius)
+        .text_sm()
+        .overflow_x_hidden()
+        .pl(indent(depth))
+        .when(selected, |this| this.font_medium().text_color(accent_fg))
+}
+
+/// 行的内容：前导图标 + 类型图标 + 名字。
+pub(super) fn row_content(
+    leading: Option<IconName>,
+    icon: impl IntoElement,
+    label: SharedString,
+) -> AnyElement {
+    let content = h_flex().gap_x_2().items_center();
+    let content = match leading {
+        Some(leading) => content.child(assets::ui_icon(leading)),
+        None => content,
+    };
+    content
+        .child(icon)
+        .child(ellipsis_label(label))
+        .into_any_element()
+}
+
+/// 摊平结果的缓存。
+pub(super) struct RowCache<T> {
+    version: u64,
+    rows: Option<(u64, Rc<Vec<T>>)>,
+}
+
+impl<T> Default for RowCache<T> {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            rows: None,
+        }
+    }
+}
+
+impl<T> RowCache<T> {
+    /// 让缓存失效。
+    pub(super) fn bump(&mut self) {
+        self.version += 1;
+    }
+
+    /// 版本没变就返回上次摊平的结果。
+    pub(super) fn cached(&self) -> Option<Rc<Vec<T>>> {
+        let (version, rows) = self.rows.as_ref()?;
+        (*version == self.version).then(|| rows.clone())
+    }
+
+    /// 存下这次摊平的结果。
+    pub(super) fn store(&mut self, rows: Vec<T>) -> Rc<Vec<T>> {
+        let rows = Rc::new(rows);
+        self.rows = Some((self.version, rows.clone()));
+        rows
+    }
+
+    /// 按行号取一行。
+    pub(super) fn row(&self, ix: usize) -> Option<T>
+    where
+        T: Clone,
+    {
+        self.cached()?.get(ix).cloned()
+    }
+}
