@@ -51,6 +51,8 @@ mod params;
 mod session;
 mod setup;
 pub use setup::{CommandOutput, SessionContext, SessionSetup, SshCommandConnection};
+pub mod transfer;
+pub use transfer::{TransferBook, TransferState};
 mod x11;
 mod x11_target;
 pub use x11_target::{SessionOptions, X11Lease, X11Stream, X11Target};

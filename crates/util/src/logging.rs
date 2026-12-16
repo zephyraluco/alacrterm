@@ -10,7 +10,7 @@ use time::{Date, OffsetDateTime, macros::format_description};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{EnvFilter, fmt::writer::BoxMakeWriter};
 
-const DEFAULT_FILTER: &str = "warn,alacrterm=info,alacrterm_update_helper=info,terminal=info,terminal_view=info,ssh=info,settings=info,session=info,platform=info,transfer=info,updater=info,util=info";
+const DEFAULT_FILTER: &str = "warn,alacrterm=info,alacrterm_update_helper=info,assets=info,completion=info,config=info,file_manager=info,platform=info,remote_editor=info,shell_integration=info,ssh=info,system_monitor=info,terminal=info,terminal_view=info,updater=info,util=info";
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Keep this value alive until all application shutdown work has finished.

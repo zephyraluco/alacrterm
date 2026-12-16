@@ -1,0 +1,20 @@
+[package]
+name = "config"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+util = { workspace = true, features = ["watch", "shell"] }
+anyhow.workspace = true
+dirs.workspace = true
+notify.workspace = true
+async-channel.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -9,15 +9,15 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, Axis, Context, CursorStyle, FocusHandle,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement,
-    Styled as _, WeakEntity, Window, WindowControlArea, div, prelude::FluentBuilder as _, px,
+    AnyElement, AnyView, App, AppContext as _, Axis, Context, FocusHandle, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, WeakEntity, Window,
+    WindowControlArea, div, prelude::FluentBuilder as _, px,
 };
 use gpui_kit::{
     base::ResizeHandleContext,
     component::{
-        ActiveTheme as _, Sizable as _, TITLE_BAR_HEIGHT,
+        ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         dock::{
             BasePanelView, DockArea, DockAreaRenderer, DockContext, DockSkin, DragPanel,
@@ -28,65 +28,13 @@ use gpui_kit::{
 };
 
 use crate::AppRoot;
-use crate::assets::IconName;
 use crate::terminal_panel::TabPane;
+use assets::IconName;
+pub(crate) use assets::chrome::{
+    TAB_BAR_HEIGHT, TAB_WIDTH, tab_close_button, tab_close_placeholder, tab_frame,
+};
 
-pub(crate) const TAB_BAR_HEIGHT: Pixels = TITLE_BAR_HEIGHT;
-pub(crate) const TAB_WIDTH: Pixels = px(200.);
-const TAB_PADDING_X: Pixels = px(8.);
-const TAB_GAP: Pixels = px(6.);
-/// 关闭按钮槽位（隐藏时占位）。
-const TAB_CLOSE_SLOT: Pixels = px(16.);
 const DRAG_PREVIEW_SIZE: gpui::Size<gpui::Pixels> = gpui::size(px(96.), px(30.));
-
-/// Shared presentation for terminal and editor tabs; behavior belongs to callers.
-pub(crate) fn tab_frame(
-    id: impl Into<gpui::ElementId>,
-    index: usize,
-    active: usize,
-    cx: &App,
-) -> Stateful<gpui::Div> {
-    let selected = index == active;
-    let muted = cx.theme().muted;
-    h_flex()
-        .id(id)
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .flex_none()
-        .w(TAB_WIDTH)
-        .h_full()
-        .relative()
-        .gap(TAB_GAP)
-        .px(TAB_PADDING_X)
-        .border_color(cx.theme().border)
-        .when(index > 0 && index <= active, |this| this.border_l_1())
-        .when(index >= active, |this| this.border_r_1())
-        .when(selected, |this| {
-            this.bg(cx.theme().tab_active)
-                .text_color(cx.theme().tab_active_foreground)
-        })
-        .when(!selected, |this| {
-            this.text_color(cx.theme().tab_foreground)
-                .hover(move |style| style.bg(muted))
-        })
-        .cursor(CursorStyle::PointingHand)
-}
-
-pub(crate) fn tab_close_button(id: impl Into<gpui::ElementId>) -> Button {
-    // Use the same ghost-button foreground and interaction colors as toolbars.
-    Button::new(id)
-        .ghost()
-        .xsmall()
-        .p_0()
-        .size(TAB_CLOSE_SLOT)
-        .rounded(px(3.))
-        .icon(crate::assets::ui_icon(IconName::CloseSmall))
-        .occlude()
-}
-
-pub(crate) fn tab_close_placeholder() -> gpui::Div {
-    div().flex_none().size(TAB_CLOSE_SLOT)
-}
 
 /// dock 区渲染器：只替换标签栏。
 pub(crate) struct TerminalDockSkin {
@@ -398,7 +346,7 @@ impl TerminalTabBar {
                                 .xsmall()
                                 .ghost()
                                 .tab_stop(false)
-                                .icon(crate::assets::ui_icon(if group.is_zoomed() {
+                                .icon(assets::ui_icon(if group.is_zoomed() {
                                     IconName::Minimize
                                 } else {
                                     IconName::Maximize
@@ -536,7 +484,7 @@ impl TerminalTabBar {
 
 struct TabDragPreview {
     title: SharedString,
-    icon: crate::system_icons::SystemIcon,
+    icon: assets::system_icons::SystemIcon,
 }
 
 impl Render for TabDragPreview {

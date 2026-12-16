@@ -96,7 +96,7 @@ impl TerminalView {
                             &command.label,
                             &this.completion.model.query_for(command),
                             this.completion.model.powershell == Some(true),
-                            command.kind == crate::completion::Kind::Command
+                            command.kind == crate::completion_types::Kind::Command
                                 && this.completion.model.settings.fuzzy,
                         );
                         let mut content = div()
@@ -107,9 +107,11 @@ impl TerminalView {
                             .overflow_hidden()
                             .child(
                                 Icon::new(match command.kind {
-                                    crate::completion::Kind::Directory => IconName::Folder,
-                                    crate::completion::Kind::File => IconName::File,
-                                    crate::completion::Kind::Command => IconName::SquareTerminal,
+                                    crate::completion_types::Kind::Directory => IconName::Folder,
+                                    crate::completion_types::Kind::File => IconName::File,
+                                    crate::completion_types::Kind::Command => {
+                                        IconName::SquareTerminal
+                                    }
                                     _ => IconName::FileText,
                                 })
                                 .size_4()

@@ -206,7 +206,7 @@ fn history_events(bytes: &[u8]) -> Vec<terminal::HistoryEvent> {
         .split(|byte| *byte == 7)
         .filter_map(|part| {
             let start = part.windows(2).rposition(|bytes| bytes == b"\x1b]")?;
-            match alacrterm::shell_integration::protocol::decode(&part[start + 2..])? {
+            match shell_integration::protocol::decode(&part[start + 2..])? {
                 terminal::ShellMetadata::History(event) => Some(event),
                 _ => None,
             }
@@ -408,9 +408,7 @@ fn returning_from_a_nested_bash_restores_parent_history() {
         );
         assert_eq!(sessions.first(), sessions.last());
         let mut model = terminal_view::SuggestionModel::default();
-        model.service = Some(std::sync::Arc::new(
-            alacrterm::completion::CompletionEngine::default(),
-        ));
+        model.service = Some(std::sync::Arc::new(completion::CompletionEngine::default()));
         for event in events {
             model.import_history(event);
         }

@@ -1,9 +1,9 @@
 use completion::CompletionEngine;
+use completion::candidate::{Candidate, Kind, Source};
 use completion::path_suggestions::PathQuery;
+use completion::suggestions::Suggestions;
+use shell_integration::PromptEvent;
 use std::sync::Arc;
-use terminal::PromptEvent;
-use terminal_view::SuggestionModel as Suggestions;
-use terminal_view::completion::{Candidate, Kind, Source};
 fn state() -> Suggestions {
     let mut state = Suggestions::default();
     state.service = Some(Arc::new(CompletionEngine::default()));
@@ -30,7 +30,7 @@ mod behavior {
         import_command(state, command);
     }
     fn import_command(state: &mut Suggestions, command: &str) {
-        use terminal::HistoryEvent;
+        use shell_integration::HistoryEvent;
         static BATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let batch = BATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         state.import_history(HistoryEvent::Session("test-shell".into()));
@@ -434,7 +434,7 @@ mod cached_sessions {
 
 mod imported_history {
     use super::*;
-    use terminal::HistoryEvent;
+    use shell_integration::HistoryEvent;
     fn batch(state: &mut Suggestions, id: u64, reset: bool, commands: &[&str]) {
         state.import_history(HistoryEvent::Session("active".into()));
         state.import_history(HistoryEvent::Begin {

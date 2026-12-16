@@ -405,7 +405,8 @@ mod tests {
                 "sha256": crate::hex_lower(&Sha256::digest(b"installer")), "kind": "exe" } }
         })
         .to_string();
-        let key = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let key = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+            .unwrap();
         let signature = minisign::sign(
             Some(&key.pk),
             &key.sk,

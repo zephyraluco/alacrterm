@@ -33,13 +33,13 @@ use terminal::{SessionId, SshFs, TerminalTarget};
 use terminal_view::{RenderSettings, TerminalView};
 
 use crate::AppRoot;
-use crate::assets::IconName;
-use crate::config;
+use crate::app_config;
 use crate::dialog::host_key;
 use crate::pane_layout::{Dir, Layout, ratio_at};
+use assets::IconName;
 
-pub(crate) use session::SessionRequest;
-use session::SessionTarget;
+pub(crate) use config::session::SessionRequest;
+use config::session::SessionTarget;
 
 impl AppRoot {
     /// 新建本地终端标签页。
@@ -167,13 +167,13 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalView> {
-        let settings = Arc::new(config::settings(cx).render.clone());
+        let settings = Arc::new(app_config::settings(cx).render.clone());
         let root = cx.weak_entity();
         // 主机密钥确认弹窗（仅远端）。
         let handler = target
             .is_ssh()
             .then(|| host_key::host_key_prompt_handler(root));
-        let options = crate::shell_integration::launch_options(
+        let options = shell_integration::launch_options(
             settings.suggestions,
             Some(Arc::new(crate::x11::WayxTarget)),
         );
@@ -187,7 +187,7 @@ impl AppRoot {
                 window,
                 cx,
             );
-            view.set_completion_service(Arc::new(crate::completion::CompletionEngine::default()));
+            view.set_completion_service(Arc::new(completion::CompletionEngine::default()));
             view
         });
         // 标题 / 焦点 / 连接状态变化时重绘（标签栏的文字也跟着它走）。
@@ -400,8 +400,8 @@ pub(crate) struct TabPane {
     group: Option<WeakEntity<TabGroup>>,
     /// 每格一台终端。
     panes: Vec<Entity<TerminalView>>,
-    system_icons: HashMap<EntityId, (SessionId, crate::system_icons::SystemIcon)>,
-    local_system_icon: crate::system_icons::SystemIcon,
+    system_icons: HashMap<EntityId, (SessionId, assets::system_icons::SystemIcon)>,
+    local_system_icon: assets::system_icons::SystemIcon,
     /// 与 `panes` 一一对应的订阅（终端标题 / 焦点变化时要重绘标签栏）。
     subs: Vec<Subscription>,
     /// 格子布局。
@@ -426,7 +426,7 @@ impl TabPane {
         let sub = Self::observe_pane(&view, window, cx);
         let local_system_icon = match &target {
             TerminalTarget::Local(shell) => {
-                crate::system_icons::SystemIcon::shell(&shell.program())
+                assets::system_icons::SystemIcon::shell(&shell.program())
             }
             TerminalTarget::Ssh(_) => Default::default(),
         };
@@ -488,7 +488,7 @@ impl TabPane {
             .unwrap_or_else(|| self.focused_view().read(cx).title())
     }
 
-    pub(crate) fn system_icon(&self, cx: &App) -> crate::system_icons::SystemIcon {
+    pub(crate) fn system_icon(&self, cx: &App) -> assets::system_icons::SystemIcon {
         match &self.target {
             TerminalTarget::Local(_) => self.local_system_icon,
             TerminalTarget::Ssh(_) => self
@@ -506,7 +506,7 @@ impl TabPane {
     pub(crate) fn set_system_icon(
         &mut self,
         target: (EntityId, SessionId),
-        icon: crate::system_icons::SystemIcon,
+        icon: assets::system_icons::SystemIcon,
         cx: &mut Context<Self>,
     ) {
         self.system_icons
@@ -554,7 +554,7 @@ impl TabPane {
 
     /// 当前格子所在远端目录（远端 shell 上报的 OSC 7）。
     ///
-    /// 「文件管理器跟着终端走」就看它（见 [`crate::sidebar_panel::files::FilesState`]），
+    /// 「文件管理器跟着终端走」就看它（见 [`file_manager::FilesState`]），
     /// 所以只问**聚焦**那一格：远端 shell 一 `cd`，面板就跟着换目录。
     pub(crate) fn remote_directory(&self, cx: &App) -> Option<String> {
         self.focused_view().read(cx).remote_directory(cx)
@@ -588,7 +588,7 @@ impl TabPane {
 
     /// 把渲染参数推给本页所有格子。
     pub(crate) fn set_render_settings(&mut self, settings: Arc<RenderSettings>, cx: &mut App) {
-        let options = crate::shell_integration::launch_options(
+        let options = shell_integration::launch_options(
             settings.suggestions,
             Some(Arc::new(crate::x11::WayxTarget)),
         );
@@ -841,7 +841,7 @@ impl TabPane {
         let root = self.root.clone();
         let group = self.group.clone();
         Button::new("new-terminal")
-            .icon(crate::assets::ui_icon(IconName::Plus))
+            .icon(assets::ui_icon(IconName::Plus))
             .tooltip("新建本地终端")
             .xsmall()
             .ghost()

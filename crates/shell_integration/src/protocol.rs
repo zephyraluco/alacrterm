@@ -1,5 +1,5 @@
 //! Decode Alacrterm-specific OSC extensions; standard lifecycle stays in terminal.
-use terminal::ShellMetadata;
+use crate::ShellMetadata;
 
 pub fn decode(payload: &[u8]) -> Option<ShellMetadata> {
     if let Some(cwd) = payload
@@ -74,8 +74,8 @@ mod tests {
 }
 
 // Hex is portable in Bash/Zsh/PowerShell and never contains OSC delimiters.
-fn decode_history(payload: &[u8]) -> Option<terminal::HistoryEvent> {
-    use terminal::HistoryEvent;
+fn decode_history(payload: &[u8]) -> Option<crate::HistoryEvent> {
+    use crate::HistoryEvent;
     let mut fields = std::str::from_utf8(payload).ok()?.split(';');
     let kind = fields.next()?;
     let session = fields.next()?;
@@ -150,7 +150,7 @@ fn decode_history(payload: &[u8]) -> Option<terminal::HistoryEvent> {
 #[cfg(test)]
 mod history_tests {
     use super::*;
-    use terminal::HistoryEvent;
+    use crate::HistoryEvent;
     #[test]
     fn history_messages_validate_framing_and_decode_literal_utf8() {
         assert_eq!(

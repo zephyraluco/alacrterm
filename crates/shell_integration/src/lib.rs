@@ -1,9 +1,14 @@
 //! Alacrterm's shell scripts, activation policy, installation and OSC extensions.
+pub mod launch;
 pub mod local;
 pub mod protocol;
 pub mod remote;
 use std::sync::Arc;
-use terminal::{LaunchOptions, LocalSessionSetup, PreparedShell};
+
+pub use launch::{
+    HistoryEvent, LaunchOptions, LocalSessionSetup, OscDecoder, PreparedShell, PromptEvent,
+    SessionResources, ShellMetadata,
+};
 
 /// Bump when remote scripts or startup entry semantics change.
 pub const VERSION: &str = "1.1.1";
@@ -45,7 +50,7 @@ impl LocalSessionSetup for LocalIntegration {
 
 /// 组装一个会话的启动配置（shell 集成、X11 转发目标与 OSC 解析）。
 pub fn launch_options(
-    settings: settings::SuggestionSettings,
+    settings: config::SuggestionSettings,
     ssh_x11: Option<Arc<dyn ssh::X11Target>>,
 ) -> LaunchOptions {
     let enabled = std::env::var_os("ALACRTERM_SHELL_INTEGRATION").as_deref()

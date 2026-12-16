@@ -23,6 +23,7 @@ parking_lot.workspace = true
 percent-encoding.workspace = true
 regex.workspace = true
 serde.workspace = true
+shell_integration.workspace = true
 ssh.workspace = true
 sysinfo.workspace = true
 thiserror.workspace = true

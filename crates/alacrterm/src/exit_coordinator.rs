@@ -101,7 +101,7 @@ pub(crate) fn request_with_completion(
             if let Ok(view) = root
                 .view()
                 .clone()
-                .downcast::<crate::editor_window::EditorWindow>()
+                .downcast::<remote_editor::EditorWindow>()
             {
                 sources.extend(view.update(cx, |preview, _| preview.shutdown_sources()));
             }

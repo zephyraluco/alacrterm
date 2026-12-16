@@ -1,11 +1,5 @@
 //! Bounded OSC 133/633 shell lifecycle scanner, shared by PTY and SSH output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PromptEvent {
-    Prompt,
-    Input,
-    Execute,
-    Finished,
-}
+pub use shell_integration::PromptEvent;
 #[derive(Default)]
 pub(crate) struct PromptScanner {
     state: u8,

@@ -9,18 +9,15 @@
 //! - IME 组合文本状态
 //! - 高性能网格渲染（批量文本 / 背景矩形 / 块字符 / 光标 / 高亮）
 
-pub mod completion;
-mod completion_controller;
-pub mod completion_service;
 mod contrast;
-mod history;
-mod prompt_input;
 mod scrollbar;
 mod suggestion_popup;
 
-mod suggestions;
-pub use settings::SuggestionSettings;
-pub use suggestions::Suggestions as SuggestionModel;
+pub use completion::candidate as completion_types;
+pub use completion::{
+    SuggestionSettings, service as completion_service, suggestions::Suggestions as SuggestionModel,
+};
+use completion::{controller as completion_controller, prompt_input};
 pub mod terminal_element;
 
 use std::{cell::Cell, ops::Range as StdRange, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
@@ -44,6 +41,18 @@ pub use crate::terminal_element::TerminalRenderSettings as RenderSettings;
 /// 握手线程在等回答（最多 `ssh::HOST_KEY_TIMEOUT`），所以回调必须**尽快**把窗口弹出来，
 /// 不能在这里阻塞等待；也不能直接放弃 —— 不回答的话连接要等超时。
 pub type HostKeyPromptHandler = Arc<dyn Fn(&HostKeyPrompt, &mut App) + Send + Sync + 'static>;
+
+struct GpuiCompletionExecutor(gpui::BackgroundExecutor);
+
+impl completion_service::CompletionExecutor for GpuiCompletionExecutor {
+    fn spawn_blocking(&self, work: Box<dyn FnOnce() + Send + 'static>) {
+        self.0.spawn(async move { work() }).detach();
+    }
+
+    fn timer(&self, duration: Duration) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(self.0.timer(duration))
+    }
+}
 
 /// 实现 [`gpui::Focusable`]：让应用层能直接聚焦 / 判断某个会话的焦点状态
 /// （焦点策略由应用层掌握，见 `AppRoot::on_background_mouse_down`）。
@@ -569,7 +578,7 @@ impl TerminalView {
         );
         cx.notify();
         let generation = self.completion.generation();
-        self.completion.task = cx.spawn(async move |this, cx| {
+        self.completion.set_task(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(if manual {
                     Duration::ZERO
@@ -601,7 +610,9 @@ impl TerminalView {
                 });
                 return;
             };
-            let Some(response) = request.resolve(cx.background_executor().clone()).await else {
+            let executor: Arc<dyn completion_service::CompletionExecutor> =
+                Arc::new(GpuiCompletionExecutor(cx.background_executor().clone()));
+            let Some(response) = request.resolve(executor).await else {
                 let _ = this.update(cx, |this, cx| {
                     this.completion.finish(generation);
                     cx.notify();
@@ -617,7 +628,7 @@ impl TerminalView {
                     cx.notify();
                 }
             });
-        });
+        }));
     }
 
     fn request_input_recovery(&mut self, cx: &mut gpui::Context<Self>) {
@@ -654,9 +665,10 @@ impl TerminalView {
         {
             return;
         }
+        let snapshot = prompt_line_snapshot(terminal.last_content());
         if self
             .completion
-            .recover_input(terminal.last_content(), terminal.content_generation())
+            .recover_input(&snapshot, terminal.content_generation())
             && self.completion.take_recovery_trigger()
         {
             self.schedule_suggestions(false, cx);
@@ -668,14 +680,14 @@ impl TerminalView {
 
     /// False leaves Enter to the normal terminal key encoding and submission path.
     fn accept_suggestion_for_key(&mut self, enter: bool, cx: &mut gpui::Context<Self>) -> bool {
-        let content = self
+        let snapshot = self
             .terminal
             .as_ref()
-            .map(|terminal| terminal.read(cx).last_content());
+            .map(|terminal| prompt_line_snapshot(terminal.read(cx).last_content()));
         let acceptance = if enter {
-            self.completion.accept_enter(content)
+            self.completion.accept_enter(snapshot.as_ref())
         } else {
-            self.completion.accept(content)
+            self.completion.accept(snapshot.as_ref())
         };
         match acceptance {
             completion_controller::Acceptance::Submit => return false,
@@ -967,9 +979,11 @@ impl Render for TerminalView {
                 terminal.sync(window, cx);
             });
         }
-        if let Some(terminal) = &self.terminal {
-            self.completion
-                .capture_input(terminal.read(cx).last_content());
+        if self.completion.needs_input_anchor()
+            && let Some(terminal) = &self.terminal
+        {
+            let snapshot = prompt_line_snapshot(terminal.read(cx).last_content());
+            self.completion.capture_input(&snapshot);
         }
         self.recover_input(window, cx);
         let focused = self.focus_handle.is_focused(window);
@@ -1095,10 +1109,37 @@ fn local_suggestions_supported(program: &str) -> bool {
     )
 }
 
-fn suggestion_policy(
-    mut settings: settings::SuggestionSettings,
-    supported: bool,
-) -> settings::SuggestionSettings {
+fn prompt_line_snapshot(content: &terminal::Content) -> prompt_input::PromptLineSnapshot {
+    let cursor_line = content.cursor.point.line;
+    let cells = content
+        .cells
+        .iter()
+        .filter(|cell| cell.point.line == cursor_line)
+        .map(|cell| {
+            let mut text = String::new();
+            if !cell.is_wide_char_spacer() {
+                text.push(cell.character());
+                if let Some(chars) = cell.zerowidth() {
+                    text.extend(chars);
+                }
+            }
+            prompt_input::PromptCell {
+                column: cell.point.column,
+                text,
+                is_wide_char_spacer: cell.is_wide_char_spacer(),
+            }
+        })
+        .collect();
+    prompt_input::PromptLineSnapshot {
+        display_offset: content.display_offset,
+        cursor_line,
+        cursor_column: content.cursor.point.column,
+        columns: content.terminal_bounds.num_columns(),
+        cells,
+    }
+}
+
+fn suggestion_policy(mut settings: SuggestionSettings, supported: bool) -> SuggestionSettings {
     settings.enabled &= supported;
     settings
 }
@@ -1110,7 +1151,7 @@ mod local_suggestion_policy_tests {
     fn only_local_powershell_supports_suggestions() {
         for program in ["bash", "/bin/zsh", "bash.exe", "cmd.exe"] {
             assert!(!local_suggestions_supported(program));
-            assert!(!suggestion_policy(settings::SuggestionSettings::default(), false).enabled);
+            assert!(!suggestion_policy(SuggestionSettings::default(), false).enabled);
         }
         for program in [
             "pwsh",
@@ -1119,9 +1160,9 @@ mod local_suggestion_policy_tests {
         ] {
             assert!(local_suggestions_supported(program));
         }
-        let settings = settings::SuggestionSettings::default();
+        let settings = SuggestionSettings::default();
         assert_eq!(suggestion_policy(settings, true), settings);
-        let disabled = settings::SuggestionSettings {
+        let disabled = SuggestionSettings {
             enabled: false,
             ..settings
         };

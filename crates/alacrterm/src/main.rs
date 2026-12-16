@@ -7,11 +7,10 @@
 //! 只把模块声明换成对库的引用。
 
 use alacrterm::AppRoot;
-use alacrterm::assets;
-use alacrterm::config;
+use alacrterm::app_config;
 use alacrterm::keymap;
-use alacrterm::preview_cache;
 use alacrterm::updates;
+use remote_editor::preview_cache;
 
 #[cfg(target_os = "macos")]
 use alacrterm::exit_coordinator;
@@ -49,11 +48,11 @@ fn main() {
             })
             .detach();
             gpui_kit::init(cx);
-            config::install(cx);
+            app_config::install(cx);
             updates::install(cx);
-            config::load_themes(cx);
-            config::apply_saved_themes(cx);
-            config::change_theme(config::saved_theme_mode(cx), cx);
+            app_config::load_themes(cx);
+            app_config::apply_saved_themes(cx);
+            app_config::change_theme(app_config::saved_theme_mode(cx), cx);
             // 上次跑剩下的预览缓存(交给系统程序打开的那些副本)现在没人用了,清掉。
             // ⚠️ 必须在任何窗口打开之前。
             preview_cache::PreviewCache::install(cx);

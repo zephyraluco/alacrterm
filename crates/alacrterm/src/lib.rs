@@ -4,47 +4,37 @@
 //! `crate::…` 互相引用，因此根视图必须是**库 crate** 的根模块（crate 根的私有成员
 //! 对整个 crate 可见，子模块不用逐个加 `pub(crate)`）。
 //!
-//! 集成测试在 `tests/`，它们通过本文件 `pub` 导出的 `completion`、`shell_integration`
-//! 与 `x11` 模块访问同样的实现。
+//! 集成测试在 `tests/`，其中 X11 集成测试通过 `x11` 模块访问应用侧的 WayX 策略桥。
 //!
-//! `main.rs` 里原有的启动流程保持不变，只是把模块声明换成对本库的引用，所以
-//! `assets` / `config` / `keymap` / `updates` / `preview_cache` / `exit_coordinator`
-//! 与 `AppRoot` 需要对外可见。
+//! `main.rs` 保留启动流程，引用本库导出的 `app_config` / `keymap` / `updates` /
+//! `exit_coordinator` 与 `AppRoot`。
 
 mod actions;
-pub mod assets;
+pub mod app_config;
 mod command_palette;
-pub use completion;
-mod components;
-pub mod config;
 mod dialog;
-mod file_icons;
-mod file_open;
-mod system_fonts;
-use util::format;
-mod editor_window;
 pub mod exit_coordinator;
 pub mod keymap;
 #[cfg(any(target_os = "macos", test))]
 mod macos_menu;
 mod pane_layout;
-pub mod preview_cache;
 mod resource_registry;
+mod sessions;
 mod settings_window;
-pub use shell_integration;
-mod sidebar_panel;
-mod status_bar;
-mod system_icons;
-mod system_monitor;
+mod system_fonts;
 mod tab_bar;
 mod terminal_panel;
-mod transfer_manager;
 pub mod updates;
 mod wayx_control;
 mod welcome;
 pub mod x11;
 
+use std::sync::Arc;
+
 use command_palette::CommandPalette;
+use file_manager::{
+    DownloadedFile, FileManagerPanel, FilesCallbacks, FilesState, TransferDone, TransferManager,
+};
 #[cfg(not(target_os = "macos"))]
 use gpui::Anchor;
 use gpui::{
@@ -64,12 +54,13 @@ use gpui_kit::component::{
     resizable::{h_resizable, resizable_panel},
     v_flex,
 };
-use sidebar_panel::Sidebar;
-use sidebar_panel::files::FilesState;
-use sidebar_panel::sessions::SessionsState;
+use remote_editor::{
+    FileOpenRequest, handoff_to_existing_window, open_in_system, open_new_editor_window,
+    should_edit,
+};
+use sessions::SessionsState;
 use tab_bar::{TerminalDockSkin, TerminalTabBar};
 use terminal_panel::TabPane;
-use transfer_manager::{TransferDone, TransferManager};
 
 /// 这次同步需要真的应用吗。
 ///
@@ -94,7 +85,7 @@ pub struct AppRoot {
     /// 当前标签页下标。
     active: usize,
     /// 内嵌在终端容器右侧的文件管理器面板。
-    right_sidebar: Entity<Sidebar>,
+    right_sidebar: Entity<FileManagerPanel>,
     _right_sidebar_sub: Subscription,
     /// 「会话」视图状态。
     sessions: Entity<SessionsState>,
@@ -194,12 +185,12 @@ impl AppRoot {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let dock = Self::build_dock(window, cx);
         let dock_sub = cx.observe(&dock, |_, _, cx| cx.notify());
-        let palette_watch = cx.observe_global::<config::ColorSchemeRegistry>(|_, cx| {
-            config::refresh_color_scheme(cx);
+        let palette_watch = cx.observe_global::<app_config::ColorSchemeRegistry>(|_, cx| {
+            app_config::refresh_color_scheme(cx);
             cx.refresh_windows();
         });
-        cx.observe_global::<config::Settings>(|root, cx| {
-            let render = config::settings(cx).render.clone();
+        cx.observe_global::<app_config::Settings>(|root, cx| {
+            let render = app_config::settings(cx).render.clone();
             root.apply_render_settings(render, cx);
             cx.refresh_windows();
         })
@@ -214,12 +205,11 @@ impl AppRoot {
             }
             if event.result.is_ok() {
                 match &event.done {
-                    TransferDone::OpenFile(request) => {
-                        let request = request.clone();
+                    TransferDone::OpenFile(file) => {
+                        let file = file.clone();
                         let root = cx.weak_entity();
                         cx.defer(move |cx| {
-                            let _ =
-                                root.update(cx, |root, cx| root.open_downloaded_file(request, cx));
+                            let _ = root.update(cx, |root, cx| root.open_downloaded_file(file, cx));
                         });
                     }
                     TransferDone::Nothing => {}
@@ -235,10 +225,23 @@ impl AppRoot {
                 )
             });
         });
-        let files = cx.new(|cx| FilesState::new(window, app_root.clone(), transfers.clone(), cx));
+        let sync_root = app_root.clone();
+        let notify_root = app_root.clone();
+        let files_callbacks = FilesCallbacks {
+            on_sync: Arc::new(move |cx| {
+                let _ = sync_root.update(cx, |root, cx| root.schedule_context_sync(cx));
+            }),
+            on_notify: Arc::new(move |note, cx| {
+                let _ = notify_root.update(cx, |root, cx| root.notify(note, cx));
+            }),
+            allocate_preview: Arc::new(|name, cx| {
+                remote_editor::preview_cache::PreviewCache::global(cx).allocate(name)
+            }),
+        };
+        let files = cx.new(|cx| FilesState::new(window, files_callbacks, transfers.clone(), cx));
         let command_palette = cx.new(|cx| CommandPalette::new(app_root, window, cx));
         let command_palette_sub = cx.observe(&command_palette, |_, _, cx| cx.notify());
-        let right_sidebar = cx.new(|cx| Sidebar::new(files.clone(), cx));
+        let right_sidebar = cx.new(|cx| FileManagerPanel::new(files.clone(), cx));
         let right_sidebar_sub = cx.observe(&right_sidebar, |root, _, cx| {
             root.on_right_sidebar_changed(cx);
             cx.notify();
@@ -398,6 +401,93 @@ impl AppRoot {
             .update(cx, |files, cx| files.reload_from(session, dir, cx));
     }
 
+    /// 打开右侧 SFTP 文件管理器面板（`Ctrl+Shift+G`）。
+    pub(crate) fn open_files_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.right_sidebar
+            .update(cx, |sidebar, cx| sidebar.open(cx));
+    }
+
+    /// 切换右侧 SFTP 文件管理器面板。
+    pub(crate) fn toggle_files_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.right_sidebar
+            .update(cx, |sidebar, cx| sidebar.toggle(cx));
+    }
+
+    /// 右侧 SFTP 文件管理器面板当前是否展开。
+    pub(crate) fn is_files_sidebar_visible(&self, cx: &App) -> bool {
+        self.right_sidebar.read(cx).panel_visible(cx)
+    }
+
+    /// 分类已下载的远端文件：文本进入独立编辑器窗口，其它文件交给系统默认程序。
+    pub(crate) fn open_downloaded_file(&mut self, file: DownloadedFile, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        let saved_root = cx.weak_entity();
+        let notify_root = cx.weak_entity();
+        let request = FileOpenRequest {
+            name: file.name,
+            host: file.host,
+            remote_path: file.remote_path,
+            session: file.session,
+            local_path: file.local_path,
+            _lease: file.lease,
+            size: file.size,
+            fs: file.fs,
+            on_saved: Arc::new(move |session, dir, cx| {
+                let _ = saved_root.update(cx, |root, cx| root.reload_files_dir(session, &dir, cx));
+            }),
+            on_notify: Arc::new(move |note, cx| {
+                let _ = notify_root.update(cx, |root, cx| root.notify(note, cx));
+            }),
+        };
+        cx.spawn(async move |this, cx| {
+            let path = request.local_path.clone();
+            let name = request.name.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { should_edit(&path, &name) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                if root.closing {
+                    return;
+                }
+                match result {
+                    Ok(true) => root.open_editor_window(request, cx),
+                    Ok(false) => open_in_system(request, cx),
+                    Err(error) => {
+                        root.notify(Notification::error(format!("无法打开文件：{error}")), cx)
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_editor_window(&mut self, request: FileOpenRequest, cx: &mut Context<Self>) {
+        if self.closing || handoff_to_existing_window(&mut self.editor_window, &request, cx) {
+            return;
+        }
+        let Some(main_window) = cx.active_window() else {
+            log::warn!("没有活动窗口,不打开预览");
+            return;
+        };
+        let opening = open_new_editor_window(request, main_window, cx);
+        cx.spawn(async move |this, cx| match opening.await {
+            Ok(handle) => {
+                let _ = this.update(cx, |this, cx| {
+                    if this.closing {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    } else {
+                        this.editor_window = Some(handle);
+                    }
+                });
+            }
+            Err(error) => log::error!("failed to open preview window: {error:#}"),
+        })
+        .detach();
+    }
+
     /// 重算「当前会话」并只在**变化**时应用。
     ///
     /// 以前这段逻辑在 [`Self::render`] 里逐帧跑（依赖重绘驱动业务）。现在由
@@ -510,16 +600,16 @@ impl AppRoot {
 
     /// 终端容器底部的状态栏：左侧为系统监控，右侧为文件管理器切换按钮。
     fn render_terminal_status_bar(&self, cx: &Context<Self>) -> AnyElement {
-        let mut bar = status_bar::new_status_bar().child(self.system_monitor.clone());
+        let mut bar = assets::chrome::new_status_bar().child(self.system_monitor.clone());
         if self.right_sidebar.read(cx).files_view_available(cx) {
             let right_sidebar = self.right_sidebar.downgrade();
             let selected = self.is_files_sidebar_visible(cx);
             let button = Button::new("files")
                 .ghost()
                 .small()
-                .h(status_bar::STATUS_BAR_ITEM_HEIGHT)
-                .w(status_bar::STATUS_BAR_ITEM_HEIGHT)
-                .icon(crate::assets::ui_icon(assets::IconName::Folder))
+                .h(assets::chrome::STATUS_BAR_ITEM_HEIGHT)
+                .w(assets::chrome::STATUS_BAR_ITEM_HEIGHT)
+                .icon(assets::ui_icon(assets::IconName::Folder))
                 .tooltip("当前终端目录下的内容")
                 .tooltip_placement(Placement::Top)
                 .accessibility_label("文件管理器")
@@ -584,7 +674,7 @@ impl AppRoot {
                     .ghost()
                     .small()
                     .tab_stop(false)
-                    .icon(crate::assets::ui_icon(assets::IconName::Menu))
+                    .icon(assets::ui_icon(assets::IconName::Menu))
                     .tooltip("菜单")
                     .accessibility_label("菜单")
                     .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _window, cx| {
@@ -602,14 +692,14 @@ impl AppRoot {
 
                         menu.item(
                             PopupMenuItem::new("新建本地终端")
-                                .icon(crate::assets::ui_icon(assets::IconName::SquareTerminal))
+                                .icon(assets::ui_icon(assets::IconName::SquareTerminal))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(actions::NewLocalTerminal), cx);
                                 }),
                         )
                         .item(
                             PopupMenuItem::new("新建 SSH 会话")
-                                .icon(crate::assets::ui_icon(assets::IconName::Plus))
+                                .icon(assets::ui_icon(assets::IconName::Plus))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(actions::NewSessionDialog), cx);
                                 }),
@@ -621,7 +711,7 @@ impl AppRoot {
                             } else {
                                 "显示 SFTP 文件管理器"
                             })
-                            .icon(crate::assets::ui_icon(assets::IconName::Folder))
+                            .icon(assets::ui_icon(assets::IconName::Folder))
                             .disabled(!remote_active)
                             .on_click(move |_, _, cx| {
                                 let _ = toggle_files_root
@@ -631,14 +721,14 @@ impl AppRoot {
                         .separator()
                         .item(
                             PopupMenuItem::new("设置")
-                                .icon(crate::assets::ui_icon(assets::IconName::Settings))
+                                .icon(assets::ui_icon(assets::IconName::Settings))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(actions::OpenSettings), cx);
                                 }),
                         )
                         .item(
                             PopupMenuItem::new("检查更新")
-                                .icon(crate::assets::ui_icon(assets::IconName::CircleArrowUp))
+                                .icon(assets::ui_icon(assets::IconName::CircleArrowUp))
                                 .on_click(move |_, window, cx| {
                                     dialog::update::check(update_root.clone(), window, cx);
                                 }),

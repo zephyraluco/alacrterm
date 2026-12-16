@@ -1,5 +1,5 @@
 /target
 
-config/
+/config/
 __pycache__/
 .tmp/

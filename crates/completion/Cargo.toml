@@ -9,10 +9,8 @@ workspace = true
 
 [dependencies]
 futures.workspace = true
-gpui.workspace = true
 log.workspace = true
 serde_json.workspace = true
-settings.workspace = true
+config.workspace = true
+shell_integration.workspace = true
 ssh.workspace = true
-terminal.workspace = true
-terminal_view.workspace = true

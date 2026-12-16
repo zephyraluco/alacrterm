@@ -153,7 +153,7 @@ pub(crate) fn model(cx: &App) -> Entity<Updates> {
 }
 
 pub fn install(cx: &mut App) {
-    let automatic = settings::read_config_file("config/update.json")
+    let automatic = config::read_config_file("config/update.json")
         .and_then(|(_, text)| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|value| value["automatic"].as_bool())
         .unwrap_or(true);
@@ -303,7 +303,7 @@ impl Updates {
     }
 
     pub(crate) fn set_automatic(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        let store = settings::SettingsStore::new(settings::write_target("config/update.json"));
+        let store = config::SettingsStore::new(config::write_target("config/update.json"));
         match store.update(serde_json::Map::from_iter([(
             "automatic".into(),
             serde_json::json!(enabled),
@@ -660,7 +660,7 @@ impl gpui::Render for Updates {
                         .ghost()
                         .small()
                         .icon(
-                            crate::assets::ui_icon(crate::assets::IconName::CircleArrowUp)
+                            assets::ui_icon(assets::IconName::CircleArrowUp)
                                 .text_color(gpui::rgb(0x35d04f)),
                         )
                         .tooltip(format!(
