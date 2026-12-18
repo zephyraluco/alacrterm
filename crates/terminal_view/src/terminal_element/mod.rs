@@ -856,6 +856,10 @@ impl Element for TerminalElement {
                 let hitbox = hitbox.unwrap();
                 let colors = settings.colors.clone();
                 let font_size = settings.font_size;
+                let scale_factor = window.scale_factor().max(1.0);
+                let raw_line_height = f32::from(font_size) * settings.line_height_multiplier;
+                let (line_height, snapped_height, padding) =
+                    snapped_grid_metrics(bounds.size.height, raw_line_height, scale_factor);
 
                 let text_style = TextStyle {
                     font_family: settings.font_family.clone(),
@@ -864,7 +868,7 @@ impl Element for TerminalElement {
                     font_fallbacks: None,
                     font_size: font_size.into(),
                     font_style: FontStyle::Normal,
-                    line_height: px(f32::from(font_size) * settings.line_height_multiplier).into(),
+                    line_height: line_height.into(),
                     background_color: Some(colors.terminal_background),
                     white_space: WhiteSpace::Normal,
                     // These are going to be overridden per-cell
@@ -874,9 +878,7 @@ impl Element for TerminalElement {
 
                 let text_system = window.text_system();
                 let font_id = text_system.resolve_font(&text_style.font());
-                let line_height_multiplier = settings.line_height_multiplier;
                 let cell_width = text_system.advance(font_id, font_size, 'm').unwrap().width;
-                let line_height_px = f32::from(font_size) * line_height_multiplier;
 
                 let mut grid_size = bounds.size;
                 // https://github.com/zed-industries/zed/issues/2750
@@ -884,7 +886,6 @@ impl Element for TerminalElement {
                 if grid_size.width < cell_width * 2.0 {
                     grid_size.width = cell_width * 2.0;
                 }
-                let available_height = grid_size.height;
                 let mut origin = bounds.origin;
 
                 // 独立终端：行高与可用高度按设备像素对齐；「底部锚定」时把不足一行的
@@ -898,23 +899,6 @@ impl Element for TerminalElement {
                         content.mode.contains(Modes::ALT_SCREEN)
                             || (content.scrolled_to_bottom && content.bottom_row_occupied)
                     };
-                    let scale_factor = window.scale_factor();
-                    let line_height_px = px(line_height_px);
-                    let line_height_device_px =
-                        (f32::from(line_height_px) * scale_factor).round().max(1.0) as i32;
-                    let available_height_device_px = (f32::from(available_height) * scale_factor)
-                        .floor()
-                        .max(0.0) as i32;
-
-                    let rows =
-                        ((available_height_device_px / line_height_device_px) as usize).max(1);
-                    let snapped_height_device_px = (rows as i32) * line_height_device_px;
-                    let padding_device_px =
-                        (available_height_device_px - snapped_height_device_px).max(0);
-
-                    let snapped_height =
-                        px(snapped_height_device_px as f32 / scale_factor.max(1.0));
-                    let padding = px(padding_device_px as f32 / scale_factor.max(1.0));
 
                     grid_size.height = snapped_height;
                     if should_anchor_to_bottom {
@@ -925,7 +909,6 @@ impl Element for TerminalElement {
                 // Snap to device pixels to avoid subpixel jitter while resizing.
                 // Terminal rendering is grid-based; allowing fractional origins can cause the
                 // glyph rasterization to shift between frames, which looks like flicker.
-                let scale_factor = window.scale_factor();
                 let snap_px = |value: Pixels| {
                     Pixels::from((f32::from(value) * scale_factor).floor() / scale_factor)
                 };
@@ -933,7 +916,7 @@ impl Element for TerminalElement {
                 origin.y = snap_px(origin.y);
 
                 let dimensions = TerminalBounds::new(
-                    px(line_height_px),
+                    line_height,
                     cell_width,
                     Bounds {
                         origin,
@@ -1013,6 +996,7 @@ impl Element for TerminalElement {
                 } else {
                     let mut old_rows = std::mem::take(&mut cache.rows);
                     if intersection.size.height > px(0.) && intersection.size.width > px(0.) {
+                        let line_height_px = f32::from(line_height);
                         let first =
                             (f32::from((intersection.top() - content_bounds.top()).max(px(0.)))
                                 / line_height_px) as usize;
@@ -1282,5 +1266,61 @@ impl Element for TerminalElement {
                 },
             );
         });
+    }
+}
+
+/// 将行高和网格总高度按设备像素对齐，确保 `TerminalBounds::num_lines() * line_height == snapped_height`
+/// 且剩余底部留白严格小于一行，避免出现整行空白无法选中的现象。
+fn snapped_grid_metrics(
+    available_height: Pixels,
+    raw_line_height: f32,
+    scale_factor: f32,
+) -> (Pixels, Pixels, Pixels) {
+    let scale = scale_factor.max(1.0);
+    let line_height_device_px = (raw_line_height * scale).round().max(1.0) as i32;
+    let available_height_device_px = (f32::from(available_height) * scale).floor().max(0.0) as i32;
+
+    let rows = ((available_height_device_px / line_height_device_px) as usize).max(1);
+    let snapped_height_device_px = (rows as i32) * line_height_device_px;
+    let padding_device_px = (available_height_device_px - snapped_height_device_px).max(0);
+
+    (
+        px(line_height_device_px as f32 / scale),
+        px(snapped_height_device_px as f32 / scale),
+        px(padding_device_px as f32 / scale),
+    )
+}
+
+#[cfg(test)]
+mod grid_metrics_tests {
+    use super::*;
+
+    #[test]
+    fn snapped_grid_never_leaves_a_full_unselectable_row_at_bottom() {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            for available in [200.0_f32, 593.0, 600.0, 720.0, 1000.0] {
+                let (line_height, snapped_height, padding) =
+                    snapped_grid_metrics(px(available), 15.0 * 1.3, scale);
+                let bounds = TerminalBounds::new(
+                    line_height,
+                    px(9.0),
+                    Bounds {
+                        origin: point(px(0.), px(0.)),
+                        size: size(px(800.), snapped_height),
+                    },
+                );
+                let painted_height = bounds.num_lines() as f32 * f32::from(line_height);
+                assert!(
+                    (painted_height - f32::from(snapped_height)).abs() < 0.01,
+                    "scale={scale}, available={available}: painted={painted_height}, snapped={snapped_height:?}"
+                );
+                let bottom_gap = available - painted_height;
+                assert!(
+                    bottom_gap < f32::from(line_height),
+                    "scale={scale}, available={available}: bottom_gap={bottom_gap} >= line_height={line_height:?}"
+                );
+                assert!(f32::from(padding) < f32::from(line_height));
+            }
+        }
     }
 }

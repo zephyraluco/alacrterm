@@ -595,15 +595,15 @@ impl TerminalBounds {
 
     pub fn num_lines(&self) -> usize {
         // Tolerance to prevent f32 precision from losing a row:
-        // `N * line_height / line_height` can be N-epsilon, which floor()
-        // would round down, pushing the first line into invisible scrollback.
+        // `(rows * device_line_height / scale) / (device_line_height / scale)` can
+        // drift by up to ~2 ULPs below `rows` at non-power-of-two DPI scales (e.g. 1.5x).
         let raw = self.bounds.size.height / self.line_height;
-        raw.next_up().floor() as usize
+        (raw + 1e-4).floor() as usize
     }
 
     pub fn num_columns(&self) -> usize {
         let raw = self.bounds.size.width / self.cell_width;
-        raw.next_up().floor() as usize
+        (raw + 1e-4).floor() as usize
     }
 
     pub fn height(&self) -> Pixels {
@@ -2324,4 +2324,37 @@ fn content_index_for_mouse(pos: GpuiPoint<Pixels>, terminal_bounds: &TerminalBou
     let row = (pos.y / terminal_bounds.line_height()).round() as usize;
     let clamped_row = min(row, terminal_bounds.num_lines().saturating_sub(1));
     clamped_row * terminal_bounds.num_columns() + clamped_col
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    #[test]
+    fn num_lines_preserves_exact_snapped_rows_across_fractional_dpi_scales() {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            for device_line_height in [16_i32, 19, 20, 24, 29, 31] {
+                let line_height = px(device_line_height as f32 / scale);
+                for rows in [1_usize, 12, 29, 30, 31, 45, 80] {
+                    let height = px((rows as i32 * device_line_height) as f32 / scale);
+                    let bounds = TerminalBounds::new(
+                        line_height,
+                        px(9.0),
+                        Bounds {
+                            origin: GpuiPoint::default(),
+                            size: Size {
+                                width: px(720.0),
+                                height,
+                            },
+                        },
+                    );
+                    assert_eq!(
+                        bounds.num_lines(),
+                        rows,
+                        "scale={scale}, device_line_height={device_line_height}, rows={rows}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -336,12 +336,13 @@ fn to_highlighted_range_lines(
     let unclamped_end_line = range.end().line.saturating_add(display_offset);
     let unclamped_end_column = range.end().column;
 
-    if unclamped_end_line < 0 || unclamped_start_line > layout.dimensions.num_lines() as i32 {
+    let last_line = layout.dimensions.num_lines().saturating_sub(1) as i32;
+    if unclamped_end_line < 0 || unclamped_start_line > last_line {
         return None;
     }
 
     let clamped_start_line = unclamped_start_line.max(0) as usize;
-    let clamped_end_line = unclamped_end_line.min(layout.dimensions.num_lines() as i32) as usize;
+    let clamped_end_line = unclamped_end_line.min(last_line) as usize;
     let start_y = origin.y + clamped_start_line as f32 * layout.dimensions.line_height;
 
     let mut highlighted_range_lines = Vec::new();
@@ -352,7 +353,7 @@ fn to_highlighted_range_lines(
         if line == clamped_start_line && unclamped_start_line >= 0 {
             line_start = unclamped_start_column;
         }
-        if line == clamped_end_line && unclamped_end_line <= layout.dimensions.num_lines() as i32 {
+        if line == clamped_end_line && unclamped_end_line <= last_line {
             line_end = unclamped_end_column + 1;
         }
 
