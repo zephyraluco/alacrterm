@@ -10,7 +10,7 @@ use alacritty_terminal::vte::ansi::Handler;
 use alacritty_terminal::{
     event::{Event as AlacTermEvent, EventListener, Notify, WindowSize},
     event_loop::{EventLoop, Msg, Notifier},
-    grid::{Dimensions, GridIterator, Scroll as AlacScroll},
+    grid::{Dimensions, Scroll as AlacScroll},
     index::{Boundary, Column, Direction as AlacDirection, Line, Point as AlacPoint},
     selection::{
         Selection as AlacSelection, SelectionRange as AlacSelectionRange,
@@ -34,8 +34,8 @@ use windows::Win32::{Foundation::HANDLE, System::Threading::GetProcessId};
 
 use crate::{
     Cell, Color, Content, Cursor, CursorShape, Hyperlink, HyperlinkData, IndexedCell, Modes, Point,
-    Range, RenderableCells, Scroll, Search, Selection, SelectionRange, SelectionSide,
-    SelectionType, TerminalBackendEvent, TerminalBounds, ViMotion, pty_info::ProcessIdGetter,
+    Range, Scroll, Search, Selection, SelectionRange, SelectionSide, SelectionType,
+    TerminalBackendEvent, TerminalBounds, ViMotion, pty_info::ProcessIdGetter,
 };
 
 pub(super) use hyperlinks::{HyperlinkMatch, RegexSearches};
@@ -45,7 +45,6 @@ pub(super) type AlacrittyTerm = Term<ZedListener>;
 pub(super) type AlacrittyTermConfig = Config;
 pub(super) type AlacrittyTermLock = FairMutex<AlacrittyTerm>;
 pub(super) type AlacrittyCell = AlacCell;
-pub(super) type AlacrittyGridIterator<'a> = GridIterator<'a, AlacCell>;
 pub(super) type AlacrittyHyperlink = AlacHyperlink;
 
 #[derive(Clone)]
@@ -504,26 +503,37 @@ impl Cell {
             .flags
             .intersects(Flags::ALL_UNDERLINES | Flags::INVERSE | Flags::STRIKEOUT)
     }
-}
 
-impl<'a> RenderableCells<'a> {
-    pub(super) fn new(cells: GridIterator<'a, AlacCell>) -> Self {
-        Self { cells }
+    /// Hash all visually significant attributes of the cell so row caches can
+    /// reuse shifted rows across scrolling and streaming output.
+    #[inline]
+    pub fn hash_visual<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash as _;
+        self.cell.c.hash(state);
+        hash_color(self.cell.fg, state);
+        hash_color(self.cell.bg, state);
+        self.cell.flags.bits().hash(state);
+        self.cell.zerowidth().hash(state);
+        self.cell.hyperlink().is_some().hash(state);
     }
 }
 
-impl Iterator for RenderableCells<'_> {
-    type Item = IndexedCell;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.cells.next().map(|cell| IndexedCell {
-            point: terminal_point_from_alacritty(cell.point),
-            cell: terminal_cell_from_alacritty(cell.cell),
-        })
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.cells.size_hint()
+#[inline]
+fn hash_color<H: std::hash::Hasher>(color: Color, state: &mut H) {
+    use std::hash::Hash as _;
+    match color {
+        Color::Named(named) => {
+            0u8.hash(state);
+            (named as u8).hash(state);
+        }
+        Color::Spec(rgb) => {
+            1u8.hash(state);
+            [rgb.r, rgb.g, rgb.b].hash(state);
+        }
+        Color::Indexed(index) => {
+            2u8.hash(state);
+            index.hash(state);
+        }
     }
 }
 

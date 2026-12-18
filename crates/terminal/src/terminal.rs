@@ -74,10 +74,10 @@ use gpui::{
 };
 
 use crate::alacritty::{
-    AlacrittyCell, AlacrittyGridIterator, AlacrittyHyperlink, AlacrittySearch, AlacrittyTerm,
-    AlacrittyTermConfig, AlacrittyTermLock, HyperlinkMatch, RegexSearches, apply_config,
-    clear_saved_screen, display_offset, find_from_terminal_point, full_content_range, make_content,
-    resize, screen_lines, scroll_display, scroll_to_point, search_matches, selection_text,
+    AlacrittyCell, AlacrittyHyperlink, AlacrittySearch, AlacrittyTerm, AlacrittyTermConfig,
+    AlacrittyTermLock, HyperlinkMatch, RegexSearches, apply_config, clear_saved_screen,
+    display_offset, find_from_terminal_point, full_content_range, make_content, resize,
+    screen_lines, scroll_display, scroll_to_point, search_matches, selection_text,
     set_default_cursor_style, set_selection as set_term_selection,
     toggle_vi_mode as toggle_term_vi_mode, total_lines, update_selection as update_term_selection,
     update_selection_to_vi_cursor, update_vi_cursor_for_scroll, vi_goto_point, vi_motion,
@@ -197,10 +197,6 @@ enum HyperlinkData {
 #[derive(Default, Debug, Clone, Eq, PartialEq)]
 pub struct Cell {
     cell: AlacrittyCell,
-}
-
-pub struct RenderableCells<'a> {
-    cells: AlacrittyGridIterator<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1666,12 +1662,6 @@ impl Terminal {
     /// Changes only when the render snapshot is rebuilt.
     pub fn content_generation(&self) -> u64 {
         self.content_generation
-    }
-
-    pub fn with_renderable_cells<R>(&self, f: impl for<'a> FnOnce(RenderableCells<'a>) -> R) -> R {
-        let term = self.term.lock_unfair();
-        let content = term.renderable_content();
-        f(RenderableCells::new(content.display_iter))
     }
 
     pub fn focus_in(&self) {

@@ -25,6 +25,8 @@ mod cursor;
 mod input_handler;
 mod layout;
 
+use std::collections::HashMap;
+use std::hash::{Hash as _, Hasher};
 use std::mem;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -45,8 +47,8 @@ use layout::{
 };
 pub use layout::{convert_color, is_blank};
 use terminal::{
-    Cell, Color, CursorShape, IndexedCell, Modes, Point, Range, Terminal, TerminalBounds,
-    TerminalColors, is_app_chosen_exact_color, is_default_background_color,
+    Cell, Color, CursorShape, IndexedCell, Modes, Range, Terminal, TerminalBounds, TerminalColors,
+    is_app_chosen_exact_color, is_default_background_color,
 };
 
 use crate::{TerminalView, contrast::ensure_minimum_contrast};
@@ -99,6 +101,8 @@ type GridLayout = (
     Vec<BlockElementLayoutRect>,
 );
 
+const CONTRAST_CACHE_LIMIT: usize = 512;
+
 #[derive(Default)]
 pub(crate) struct GridCache {
     settings: Option<Arc<TerminalRenderSettings>>,
@@ -109,13 +113,29 @@ pub(crate) struct GridCache {
     cell_width: Option<Pixels>,
     rem_size: Option<Pixels>,
     scale_factor: Option<f32>,
-    rows: Vec<Option<CachedRow>>,
+    /// 当前可见行列表 `(display_line, row_relative_layout)`，同帧或同 generation 时直接复用。
+    visible_rows: Vec<(i32, Rc<GridLayout>)>,
+    /// 按行内容哈希索引的行级布局池（跨滚轮滚动与流式输出复用未变行）。
+    row_pool: HashMap<u64, Vec<CachedRow>>,
+    /// APCA 最小对比度配色缓存 `(fg_bits, bg_bits) -> 调整后前景色`。
+    contrast_cache: HashMap<(u128, u128), Hsla>,
     cursor: Option<CachedCursorText>,
 }
 struct CachedRow {
-    cells: Vec<IndexedCell>,
-    link: Option<Range>,
+    cells: Vec<(usize, Cell)>,
+    row_link: Option<(usize, usize)>,
     layout: Rc<GridLayout>,
+}
+impl CachedRow {
+    fn matches(&self, cells: &[IndexedCell], row_link: Option<(usize, usize)>) -> bool {
+        self.row_link == row_link
+            && self.cells.len() == cells.len()
+            && self
+                .cells
+                .iter()
+                .zip(cells)
+                .all(|((col, cell), ic)| *col == ic.point.column && cell == &ic.cell)
+    }
 }
 struct CachedCursorText {
     ch: char,
@@ -127,7 +147,7 @@ struct CachedCursorText {
 /// The information generated during layout that is necessary for painting.
 pub struct LayoutState {
     hitbox: Hitbox,
-    grids: Vec<Rc<GridLayout>>,
+    grids: Vec<(i32, Rc<GridLayout>)>,
     relative_highlighted_ranges: Vec<(Range, Hsla)>,
     cursor: Option<CursorLayout>,
     ime_cursor_bounds: Option<Bounds<Pixels>>,
@@ -178,17 +198,18 @@ impl TerminalElement {
         .track_focus(&focus)
     }
 
-    /// 把单行网格 cell 转换为三类图元：背景矩形、预整形文本 run、块字符矩形。
+    /// 把单行网格 cell 转换为行内相对坐标（`line = 0`）的三类图元：
+    /// 背景矩形、预整形文本 run、块字符矩形。
     #[allow(clippy::too_many_arguments)]
     fn layout_row(
         cells: &[IndexedCell],
-        display_line: i32,
         text_style: &TextStyle,
         font_size_px: Pixels,
         cell_width: Pixels,
-        hyperlink: Option<(HighlightStyle, &Range)>,
+        hyperlink: Option<(HighlightStyle, (usize, usize))>,
         minimum_contrast: f32,
         colors: &TerminalColors,
+        contrast_cache: &mut HashMap<(u128, u128), Hsla>,
         window: &mut Window,
     ) -> GridLayout {
         let estimated_runs = (cells.len() / 10).max(1);
@@ -199,7 +220,7 @@ impl TerminalElement {
         let mut previous_cell_had_extras = false;
 
         for ic in cells {
-            let point = ic.point;
+            let column = ic.point.column;
             let cell = &ic.cell;
             let mut fg = cell.foreground();
             let mut bg = cell.background();
@@ -210,20 +231,15 @@ impl TerminalElement {
             // Collect non-default background rects in a single O(N) pass.
             if !is_default_background_color(bg) {
                 let color = convert_color(&bg, colors);
-                let col = point.column as i32;
+                let col = column as i32;
 
                 if let Some(last_rect) = rects.last_mut()
                     && last_rect.color == color
-                    && last_rect.point.line == display_line
                     && last_rect.point.column + last_rect.num_of_cells as i32 == col
                 {
                     last_rect.num_of_cells += 1;
                 } else {
-                    rects.push(LayoutRect::new(
-                        LayoutPoint::new(display_line, col),
-                        1,
-                        color,
-                    ));
+                    rects.push(LayoutRect::new(LayoutPoint::new(0, col), 1, color));
                 }
             }
 
@@ -241,16 +257,17 @@ impl TerminalElement {
 
             if !is_blank(cell) {
                 let cell_style = TerminalElement::cell_style(
-                    point,
+                    column,
                     cell,
                     (fg, bg),
                     colors,
                     text_style,
                     hyperlink,
                     minimum_contrast,
+                    contrast_cache,
                 );
 
-                let cell_point = LayoutPoint::new(display_line, point.column as i32);
+                let cell_point = LayoutPoint::new(0, column as i32);
                 if block_chars::collect_block_element_regions(
                     cell_point,
                     cell.character(),
@@ -267,7 +284,6 @@ impl TerminalElement {
 
                 if let Some(ref mut batch) = current_batch {
                     if batch.can_append(&cell_style)
-                        && batch.start_point.line == cell_point.line
                         && batch.start_point.column + batch.cell_count as i32 == cell_point.column
                     {
                         batch.append_char(cell.character());
@@ -322,21 +338,36 @@ impl TerminalElement {
     }
 
     /// Converts the Alacritty cell styles to GPUI text styles.
+    #[allow(clippy::too_many_arguments)]
     fn cell_style(
-        point: Point,
+        column: usize,
         cell: &Cell,
         (fg, bg): (Color, Color),
         colors: &TerminalColors,
         text_style: &TextStyle,
-        hyperlink: Option<(HighlightStyle, &Range)>,
+        hyperlink: Option<(HighlightStyle, (usize, usize))>,
         minimum_contrast: f32,
+        contrast_cache: &mut HashMap<(u128, u128), Hsla>,
     ) -> TextRun {
         let skip_contrast = is_app_chosen_exact_color(fg);
         let mut fg = convert_color(&fg, colors);
         let bg = convert_color(&bg, colors);
 
-        if !skip_contrast && !block_chars::is_decorative_character(cell.character()) {
-            fg = ensure_minimum_contrast(fg, bg, minimum_contrast);
+        if !skip_contrast
+            && minimum_contrast > 0.0
+            && !block_chars::is_decorative_character(cell.character())
+        {
+            let key = (hsla_bits(fg), hsla_bits(bg));
+            if let Some(&adjusted) = contrast_cache.get(&key) {
+                fg = adjusted;
+            } else {
+                let adjusted = ensure_minimum_contrast(fg, bg, minimum_contrast);
+                if contrast_cache.len() >= CONTRAST_CACHE_LIMIT {
+                    contrast_cache.clear();
+                }
+                contrast_cache.insert(key, adjusted);
+                fg = adjusted;
+            }
         }
 
         // Use a dim multiplier that stays close to the existing Alacritty look.
@@ -381,8 +412,9 @@ impl TerminalElement {
             strikethrough,
         };
 
-        if let Some((style, range)) = hyperlink
-            && range.contains(point)
+        if let Some((style, (start_col, end_col))) = hyperlink
+            && column >= start_col
+            && column <= end_col
         {
             if let Some(underline) = style.underline {
                 result.underline = Some(underline);
@@ -745,19 +777,17 @@ impl Element for TerminalElement {
                     };
                 }
                 let hovered_link = last_hovered_word.as_ref().map(|word| word.word_match);
-                let grids: Vec<Rc<GridLayout>> = if cache.generation == Some(generation)
+                let grids: Vec<(i32, Rc<GridLayout>)> = if cache.generation == Some(generation)
                     && cache.link == hovered_link
                     && cache.clip == Some(intersection)
                     && cache.bounds == Some(content_bounds)
                 {
-                    cache
-                        .rows
-                        .iter()
-                        .flatten()
-                        .map(|row| row.layout.clone())
-                        .collect()
+                    cache.visible_rows.clone()
                 } else {
-                    let mut old_rows = std::mem::take(&mut cache.rows);
+                    let mut old_pool = std::mem::take(&mut cache.row_pool);
+                    let mut new_pool: HashMap<u64, Vec<CachedRow>> =
+                        HashMap::with_capacity(old_pool.len());
+                    let mut visible_rows = Vec::new();
                     if intersection.size.height > px(0.) && intersection.size.width > px(0.) {
                         let line_height_px = f32::from(line_height);
                         let first =
@@ -768,49 +798,57 @@ impl Element for TerminalElement {
                             + 1;
                         let groups = content.cells.chunk_by(|a, b| a.point.line == b.point.line);
                         for (index, cells) in groups.enumerate().skip(first).take(count) {
-                            let reused =
-                                old_rows
-                                    .get_mut(index)
-                                    .and_then(Option::take)
-                                    .filter(|old| {
-                                        old.link == hovered_link && old.cells.as_slice() == cells
-                                    });
-                            let row = if let Some(existing) = reused {
-                                existing
+                            let row_link = cells.first().and_then(|first| {
+                                row_link_columns(first.point.line, hovered_link.as_ref())
+                            });
+                            let hash = hash_row(cells, row_link);
+                            let layout = if let Some(hit) = new_pool.get(&hash).and_then(|bucket| {
+                                bucket.iter().find(|r| r.matches(cells, row_link))
+                            }) {
+                                hit.layout.clone()
+                            } else if let Some(reused) =
+                                old_pool.get_mut(&hash).and_then(|bucket| {
+                                    bucket
+                                        .iter()
+                                        .position(|r| r.matches(cells, row_link))
+                                        .map(|pos| bucket.swap_remove(pos))
+                                })
+                            {
+                                let layout = reused.layout.clone();
+                                new_pool.entry(hash).or_default().push(reused);
+                                layout
                             } else {
                                 let layout = Rc::new(Self::layout_row(
                                     cells,
-                                    index as i32,
                                     &text_style,
                                     font_size_px,
                                     cell_width,
-                                    hovered_link.as_ref().map(|range| (link_style, range)),
+                                    row_link.map(|span| (link_style, span)),
                                     settings.minimum_contrast,
                                     &colors,
+                                    &mut cache.contrast_cache,
                                     window,
                                 ));
-                                CachedRow {
-                                    cells: cells.to_vec(),
-                                    link: hovered_link,
-                                    layout,
-                                }
+                                new_pool.entry(hash).or_default().push(CachedRow {
+                                    cells: cells
+                                        .iter()
+                                        .map(|ic| (ic.point.column, ic.cell.clone()))
+                                        .collect(),
+                                    row_link,
+                                    layout: layout.clone(),
+                                });
+                                layout
                             };
-                            if cache.rows.len() <= index {
-                                cache.rows.resize_with(index + 1, || None);
-                            }
-                            cache.rows[index] = Some(row);
+                            visible_rows.push((index as i32, layout));
                         }
                     }
+                    cache.row_pool = new_pool;
+                    cache.visible_rows = visible_rows;
                     cache.generation = Some(generation);
                     cache.link = hovered_link;
                     cache.clip = Some(intersection);
                     cache.bounds = Some(content_bounds);
-                    cache
-                        .rows
-                        .iter()
-                        .flatten()
-                        .map(|row| row.layout.clone())
-                        .collect()
+                    cache.visible_rows.clone()
                 };
 
                 // Layout cursor. Rectangle is used for IME, so we should lay it out even
@@ -974,9 +1012,19 @@ impl Element for TerminalElement {
                         }
                     });
 
+                    let row_origin = |display_line: i32| {
+                        point(
+                            origin.x,
+                            origin.y + display_line as f32 * layout.dimensions.line_height,
+                        )
+                    };
+
                     // 1. 背景矩形（cell 非默认背景）
-                    for rect in layout.grids.iter().flat_map(|grid| &grid.0) {
-                        rect.paint(origin, &layout.dimensions, window);
+                    for (display_line, grid) in &layout.grids {
+                        let ro = row_origin(*display_line);
+                        for rect in &grid.0 {
+                            rect.paint(ro, &layout.dimensions, window);
+                        }
                     }
 
                     // 2. 选择 / 搜索高亮
@@ -988,13 +1036,19 @@ impl Element for TerminalElement {
                     );
 
                     // 3. 批量文本 run
-                    for batch in layout.grids.iter().flat_map(|grid| &grid.1) {
-                        batch.paint(origin, &layout.dimensions, window, cx);
+                    for (display_line, grid) in &layout.grids {
+                        let ro = row_origin(*display_line);
+                        for batch in &grid.1 {
+                            batch.paint(ro, &layout.dimensions, window, cx);
+                        }
                     }
 
                     // 4. 块字符矩形（subcell 网格）
-                    for block_element_rect in layout.grids.iter().flat_map(|grid| &grid.2) {
-                        block_element_rect.paint(origin, &layout.dimensions, window);
+                    for (display_line, grid) in &layout.grids {
+                        let ro = row_origin(*display_line);
+                        for block_element_rect in &grid.2 {
+                            block_element_rect.paint(ro, &layout.dimensions, window);
+                        }
                     }
 
                     // 5. IME 组合文本
@@ -1055,6 +1109,66 @@ impl Element for TerminalElement {
     }
 }
 
+/// 计算当前行命中的悬停超链接列范围（行内相对，脱离绝对行号）。
+fn row_link_columns(line: i32, range: Option<&Range>) -> Option<(usize, usize)> {
+    let range = range?;
+    let start = range.start();
+    let end = range.end();
+    if line < start.line || line > end.line {
+        return None;
+    }
+    let start_col = if line == start.line { start.column } else { 0 };
+    let end_col = if line == end.line {
+        end.column
+    } else {
+        usize::MAX
+    };
+    Some((start_col, end_col))
+}
+
+#[inline]
+fn hsla_bits(color: Hsla) -> u128 {
+    (u128::from(color.h.to_bits()) << 96)
+        | (u128::from(color.s.to_bits()) << 64)
+        | (u128::from(color.l.to_bits()) << 32)
+        | u128::from(color.a.to_bits())
+}
+
+struct FnvHasher(u64);
+
+impl Default for FnvHasher {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+}
+
+/// 仅对列号、单元格视觉属性与行内链接范围哈希（排除绝对行号），使滚动平移后的行可命中缓存。
+fn hash_row(cells: &[IndexedCell], row_link: Option<(usize, usize)>) -> u64 {
+    let mut hasher = FnvHasher::default();
+    cells.len().hash(&mut hasher);
+    row_link.hash(&mut hasher);
+    for ic in cells {
+        ic.point.column.hash(&mut hasher);
+        ic.cell.hash_visual(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// 将行高和网格总高度按设备像素对齐，确保 `TerminalBounds::num_lines() * line_height == snapped_height`
 /// 且剩余底部留白严格小于一行，避免出现整行空白无法选中的现象。
 fn snapped_grid_metrics(
@@ -1108,5 +1222,34 @@ mod grid_metrics_tests {
                 assert!(f32::from(padding) < f32::from(line_height));
             }
         }
+    }
+
+    #[test]
+    fn row_hash_ignores_line_shift_and_row_link_columns_tracks_wrapped_ranges() {
+        use terminal::Point;
+
+        let make_row = |line: i32| {
+            (0..4)
+                .map(|column| IndexedCell {
+                    point: Point::new(line, column),
+                    cell: Cell::default(),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let row_at_5 = make_row(5);
+        let row_at_4 = make_row(4);
+        assert_eq!(hash_row(&row_at_5, None), hash_row(&row_at_4, None));
+        assert_ne!(hash_row(&row_at_5, None), hash_row(&row_at_5, Some((1, 3))));
+
+        let single = Range::new(Point::new(2, 5), Point::new(2, 12));
+        assert_eq!(row_link_columns(1, Some(&single)), None);
+        assert_eq!(row_link_columns(2, Some(&single)), Some((5, 12)));
+        assert_eq!(row_link_columns(3, Some(&single)), None);
+
+        let wrapped = Range::new(Point::new(2, 10), Point::new(4, 3));
+        assert_eq!(row_link_columns(2, Some(&wrapped)), Some((10, usize::MAX)));
+        assert_eq!(row_link_columns(3, Some(&wrapped)), Some((0, usize::MAX)));
+        assert_eq!(row_link_columns(4, Some(&wrapped)), Some((0, 3)));
     }
 }
