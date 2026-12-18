@@ -53,7 +53,7 @@ use russh_sftp::protocol::{File, FileAttributes, Name, OpenFlags, SftpHandle, St
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender as TokioSender, unbounded_channel};
 
-use crate::auth;
+use crate::auth::{self, UnlockedKeys};
 use crate::error::SshError;
 use crate::handler::ClientHandler;
 use crate::params::SshParams;
@@ -87,6 +87,8 @@ struct Inner {
     id: SessionId,
     /// 建连要用的参数(与终端会话同一份)。
     params: SshParams,
+    /// 与同会话终端共享的已解锁私钥缓存（不落盘）。
+    unlocked_keys: UnlockedKeys,
     /// **浏览** worker 的入口;`None` = 还没连过,或上一条已经不可用(下次调用会重连)。
     worker: Mutex<Option<TokioSender<Request>>>,
     /// **传输** worker 的入口(另一条连接,见模块文档);同样是懒的。
@@ -107,9 +109,14 @@ impl SshFs {
     /// 通常不直接调它:终端那边用 [`SshSession::fs`](crate::SshSession::fs) 拿到与那条会话
     /// 同参数的句柄。单独构造的场合是「只要远端文件、不开终端」。
     pub fn new(params: SshParams) -> Self {
+        Self::new_with_unlocked_keys(params, Arc::default())
+    }
+
+    pub(crate) fn new_with_unlocked_keys(params: SshParams, unlocked_keys: UnlockedKeys) -> Self {
         Self(Arc::new(Inner {
             id: SessionId::next(),
             params,
+            unlocked_keys,
             worker: Mutex::new(None),
             transfer: Mutex::new(None),
             completion: Mutex::new(None),
@@ -335,7 +342,7 @@ impl SshFs {
             let sender = match slot.as_ref() {
                 Some(sender) if !sender.is_closed() => sender.clone(),
                 _ => {
-                    let sender = spawn_worker(self.0.params.clone());
+                    let sender = spawn_worker(self.0.params.clone(), self.0.unlocked_keys.clone());
                     *slot = Some(sender.clone());
                     sender
                 }
@@ -377,7 +384,8 @@ impl SshFs {
             let sender = match slot.as_ref() {
                 Some(sender) if !sender.is_closed() => sender.clone(),
                 _ => {
-                    let sender = spawn_transfer_worker(self.0.params.clone());
+                    let sender =
+                        spawn_transfer_worker(self.0.params.clone(), self.0.unlocked_keys.clone());
                     *slot = Some(sender.clone());
                     sender
                 }
@@ -486,16 +494,21 @@ impl Drop for TransferRequest {
 }
 
 /// 起**浏览** worker(线程 + 运行时 + 一条连接),返回它的入口。
-fn spawn_worker(params: SshParams) -> TokioSender<Request> {
+fn spawn_worker(params: SshParams, unlocked_keys: UnlockedKeys) -> TokioSender<Request> {
     let name = format!("ssh-fs {}", params.endpoint());
-    spawn_thread(name, move |requests| Box::pin(serve(params, requests)))
+    spawn_thread(name, move |requests| {
+        Box::pin(serve(params, unlocked_keys, requests))
+    })
 }
 
 /// 起**传输** worker(另一条连接,见模块文档),返回它的入口。
-fn spawn_transfer_worker(params: SshParams) -> TokioSender<TransferRequest> {
+fn spawn_transfer_worker(
+    params: SshParams,
+    unlocked_keys: UnlockedKeys,
+) -> TokioSender<TransferRequest> {
     let name = format!("ssh-fs transfer {}", params.endpoint());
     spawn_thread(name, move |requests| {
-        Box::pin(serve_transfers(params, requests))
+        Box::pin(serve_transfers(params, unlocked_keys, requests))
     })
 }
 
@@ -528,7 +541,11 @@ fn spawn_thread<T: Send + 'static>(
 }
 
 /// 线程主循环:按需建 SFTP 连接,然后一条条伺候请求。
-async fn serve(params: SshParams, mut requests: UnboundedReceiver<Request>) {
+async fn serve(
+    params: SshParams,
+    unlocked_keys: UnlockedKeys,
+    mut requests: UnboundedReceiver<Request>,
+) {
     let mut sftp: Option<Arc<RawSftpSession>> = None;
 
     while let Some(request) = requests.recv().await {
@@ -540,11 +557,14 @@ async fn serve(params: SshParams, mut requests: UnboundedReceiver<Request>) {
                 request.kind,
                 RequestKind::CompletionList(_) | RequestKind::CompletionRead(_)
             ) {
-                tokio::time::timeout(std::time::Duration::from_secs(5), connect_browse(&params))
-                    .await
-                    .unwrap_or_else(|_| Err(SshError::Sftp("补全连接超时".into())))
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    connect_browse(&params, &unlocked_keys),
+                )
+                .await
+                .unwrap_or_else(|_| Err(SshError::Sftp("补全连接超时".into())))
             } else {
-                connect_browse(&params).await
+                connect_browse(&params, &unlocked_keys).await
             };
             match connection {
                 Ok(session) => sftp = Some(session),
@@ -650,7 +670,10 @@ impl std::ops::Deref for FsConnection {
     }
 }
 
-async fn connect_ssh_handle(params: &SshParams) -> Result<client::Handle<ClientHandler>, SshError> {
+async fn connect_ssh_handle(
+    params: &SshParams,
+    unlocked_keys: &UnlockedKeys,
+) -> Result<client::Handle<ClientHandler>, SshError> {
     let socket = TcpStream::connect((params.host.as_str(), params.port))
         .await
         .map_err(|source| SshError::Connect {
@@ -679,13 +702,16 @@ async fn connect_ssh_handle(params: &SshParams) -> Result<client::Handle<ClientH
 
     // 认证进度不进终端(那条连接有自己的进度行):丢掉接收端,发送失败会被静默忽略。
     let (events, _) = futures::channel::mpsc::unbounded();
-    let sink = EventSink::new(events);
-    auth::authenticate(&mut handle, params, &sink).await?;
+    let sink = EventSink::non_interactive(events);
+    auth::authenticate(&mut handle, params, &sink, Some(unlocked_keys)).await?;
     Ok(handle)
 }
 
-async fn connect_browse(params: &SshParams) -> Result<Arc<RawSftpSession>, SshError> {
-    let handle = connect_ssh_handle(params).await?;
+async fn connect_browse(
+    params: &SshParams,
+    unlocked_keys: &UnlockedKeys,
+) -> Result<Arc<RawSftpSession>, SshError> {
+    let handle = connect_ssh_handle(params, unlocked_keys).await?;
     let channel = handle
         .channel_open_session()
         .await
@@ -701,8 +727,12 @@ async fn connect_browse(params: &SshParams) -> Result<Arc<RawSftpSession>, SshEr
     Ok(Arc::new(raw))
 }
 
-async fn connect(params: &SshParams, transfer: bool) -> Result<FsConnection, SshError> {
-    let handle = connect_ssh_handle(params).await?;
+async fn connect(
+    params: &SshParams,
+    unlocked_keys: &UnlockedKeys,
+    transfer: bool,
+) -> Result<FsConnection, SshError> {
+    let handle = connect_ssh_handle(params, unlocked_keys).await?;
     let channel = handle
         .channel_open_session()
         .await

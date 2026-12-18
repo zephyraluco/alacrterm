@@ -12,6 +12,7 @@
 mod completion_bridge;
 mod contrast;
 mod scrollbar;
+mod search_bar;
 mod suggestion_popup;
 
 pub use completion::candidate as completion_types;
@@ -30,8 +31,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, rgb,
 };
 use terminal::{
-    Event as TerminalEvent, HostKeyPrompt, LaunchOptions, Modes, SshFs, Terminal, TerminalBounds,
-    TerminalBuilder, TerminalTarget,
+    AuthPrompt, Event as TerminalEvent, HostKeyPrompt, LaunchOptions, Modes, SshFs, Terminal,
+    TerminalBounds, TerminalBuilder, TerminalTarget,
 };
 
 use crate::terminal_element::{TerminalElement, TerminalRenderSettings};
@@ -43,6 +44,9 @@ pub use crate::terminal_element::TerminalRenderSettings as RenderSettings;
 /// 握手线程在等回答（最多 `ssh::HOST_KEY_TIMEOUT`），所以回调必须**尽快**把窗口弹出来，
 /// 不能在这里阻塞等待；也不能直接放弃 —— 不回答的话连接要等超时。
 pub type HostKeyPromptHandler = Arc<dyn Fn(&HostKeyPrompt, &mut App) + Send + Sync + 'static>;
+
+/// 交互式 SSH 认证（加密私钥口令 / `keyboard-interactive`）的回调。
+pub type AuthPromptHandler = Arc<dyn Fn(&AuthPrompt, &mut App) + Send + Sync + 'static>;
 
 /// 实现 [`gpui::Focusable`]：让应用层能直接聚焦 / 判断某个会话的焦点状态
 /// （焦点策略由应用层掌握，见 `AppRoot::on_background_mouse_down`）。
@@ -100,8 +104,11 @@ pub struct TerminalView {
     recovery_task: gpui::Task<()>,
     grid_cache: std::cell::RefCell<terminal_element::GridCache>,
     scrollbar_target: std::rc::Rc<std::cell::Cell<Option<usize>>>,
+    search: search_bar::TerminalSearch,
     /// 主机密钥确认的回调（仅远端会话有）。
     host_key_prompt: Option<HostKeyPromptHandler>,
+    /// 交互式认证（私钥口令 / keyboard-interactive）回调（仅远端会话有）。
+    auth_prompt: Option<AuthPromptHandler>,
     launch_options: LaunchOptions,
 }
 
@@ -249,7 +256,9 @@ impl TerminalView {
             recovery_task: gpui::Task::ready(()),
             grid_cache: Default::default(),
             scrollbar_target: Default::default(),
+            search: Default::default(),
             host_key_prompt: host_key,
+            auth_prompt: None,
             launch_options,
         }
     }
@@ -261,6 +270,11 @@ impl TerminalView {
     ) {
         self.completion.cancel();
         self.completion.model.service = Some(service);
+    }
+
+    /// 注册交互式认证（私钥口令 / `keyboard-interactive`）弹窗回调。
+    pub fn set_auth_prompt_handler(&mut self, handler: AuthPromptHandler) {
+        self.auth_prompt = Some(handler);
     }
 
     /// Reconnect an SSH pane while keeping the same view and scrollback.
@@ -362,7 +376,11 @@ impl TerminalView {
                 }
                 cx.notify();
             }
-            TerminalEvent::Wakeup | TerminalEvent::SelectionsChanged => cx.notify(),
+            TerminalEvent::Wakeup => {
+                self.refresh_search_on_wakeup(cx);
+                cx.notify();
+            }
+            TerminalEvent::SelectionsChanged => cx.notify(),
             TerminalEvent::TitleChanged | TerminalEvent::BreadcrumbsChanged => {
                 if let Some(terminal) = &self.terminal {
                     terminal.read_with(cx, |terminal, _| {
@@ -396,6 +414,14 @@ impl TerminalView {
                 // 首次连接某台主机：交给应用弹窗（握手线程在等回答）。
                 if let Some(handler) = &self.host_key_prompt {
                     handler(prompt, cx);
+                }
+            }
+            TerminalEvent::AuthPrompt(prompt) => {
+                // 加密私钥口令或 keyboard-interactive 质询：交给应用弹窗。
+                if let Some(handler) = &self.auth_prompt {
+                    handler(prompt, cx);
+                } else {
+                    prompt.respond(terminal::AuthPromptResponse::Cancel);
                 }
             }
             _ => {}
@@ -559,7 +585,7 @@ impl TerminalView {
     }
 
     fn on_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut gpui::Context<Self>) {
-        if self.ime_state.is_some() {
+        if !self.focus_handle.is_focused(window) || self.ime_state.is_some() {
             return;
         }
         let key = e.keystroke.key.as_str();
@@ -688,9 +714,9 @@ impl TerminalView {
         }
     }
 
-    /// 该终端当前是否持有焦点（供应用层判断点击是否落在终端之外）。
+    /// 该终端（或其内嵌查找栏）当前是否持有焦点（供应用层判断点击是否落在终端之外）。
     pub fn is_focused(&self, window: &Window) -> bool {
-        self.focus_handle.is_focused(window)
+        self.focus_handle.is_focused(window) || self.search.is_focused(window)
     }
 
     /// 左键点击终端区域：聚焦，并**停止冒泡**。
@@ -777,6 +803,7 @@ impl TerminalView {
         self.subscription = None;
         self.terminal = None;
         self.completion.dismiss();
+        self.search.cancel();
         cx.notify();
     }
 
@@ -842,10 +869,7 @@ impl Render for TerminalView {
         self.focused = focused;
         let cursor_visible = self.should_show_cursor(focused, cx);
 
-        let mut root = div()
-            // 一页里可能同时有好几格终端，id 必须逐台区分
-            // （`TerminalElement` 自己不贡献 element id）。
-            .id(("terminal-view", cx.entity_id()))
+        let mut terminal_surface = div()
             .size_full()
             .p(gpui::px(TERMINAL_VIEW_PADDING))
             .relative()
@@ -853,11 +877,10 @@ impl Render for TerminalView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
-            .bg(self.settings.colors.terminal_background);
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down));
 
         if let Some(terminal) = &self.terminal {
-            root = root.child(TerminalElement::new(
+            terminal_surface = terminal_surface.child(TerminalElement::new(
                 terminal.clone(),
                 cx.entity(),
                 self.focus_handle.clone(),
@@ -866,14 +889,14 @@ impl Render for TerminalView {
                 self.settings.clone(),
             ));
         } else if let Some(error) = &self.error {
-            root = root.child(
+            terminal_surface = terminal_surface.child(
                 div()
                     .text_color(rgb(0xff0000))
                     .child(error.clone())
                     .into_element(),
             );
         } else {
-            root = root.child(
+            terminal_surface = terminal_surface.child(
                 div()
                     .text_color(self.settings.colors.terminal_foreground)
                     .child("正在启动终端…"),
@@ -899,7 +922,7 @@ impl Render for TerminalView {
                 self.scrollbar_target.clone(),
             );
             let geometry = handle.clone();
-            root = root.child(
+            terminal_surface = terminal_surface.child(
                 div()
                     .absolute()
                     .inset_0()
@@ -921,11 +944,11 @@ impl Render for TerminalView {
         }
 
         if let Some(popup) = self.render_suggestions(cx) {
-            root = root.child(popup);
+            terminal_surface = terminal_surface.child(popup);
         }
 
-        if self.remote && self.has_exited(cx) {
-            root = root.child(
+        if self.remote && self.has_exited(cx) && !self.search.is_open() {
+            terminal_surface = terminal_surface.child(
                 div().absolute().top_0().right_0().p_2().child(
                     div()
                         .id("reconnect-ssh")
@@ -942,6 +965,19 @@ impl Render for TerminalView {
                         })),
                 ),
             );
+        }
+
+        let mut root = div()
+            // 一页里可能同时有好几格终端，id 必须逐台区分
+            // （`TerminalElement` 自己不贡献 element id）。
+            .id(("terminal-view", cx.entity_id()))
+            .size_full()
+            .relative()
+            .bg(self.settings.colors.terminal_background)
+            .child(terminal_surface);
+
+        if let Some(search_bar) = self.render_search_bar(cx) {
+            root = root.child(search_bar);
         }
         root
     }

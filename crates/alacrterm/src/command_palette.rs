@@ -29,6 +29,7 @@ const ROW_HEIGHT: f32 = 34.;
 enum CommandId {
     NewLocalTerminal,
     NewSshSession,
+    SearchTerminal,
     ToggleFilesSidebar,
     SplitRight,
     SplitDown,
@@ -216,6 +217,9 @@ impl CommandPalette {
                 }
                 CommandId::NewSshSession => {
                     window.dispatch_action(Box::new(actions::NewSessionDialog), cx);
+                }
+                CommandId::SearchTerminal => {
+                    window.dispatch_action(Box::new(actions::SearchTerminal), cx);
                 }
                 CommandId::ToggleFilesSidebar => {
                     let _ = root.update(cx, |root, cx| root.toggle_files_sidebar(cx));
@@ -677,6 +681,13 @@ fn available_commands(context: PaletteContext) -> Vec<CommandEntry> {
         });
     }
     if context.has_tabs {
+        commands.push(CommandEntry {
+            id: CommandId::SearchTerminal,
+            title: "在终端中查找",
+            keywords: "search find grep terminal regex 查找 搜索 终端 正则",
+            shortcut: Some(if mac { "⌘F" } else { "Ctrl+Shift+F" }),
+            icon: IconName::Search,
+        });
         commands.push(CommandEntry {
             id: CommandId::SplitRight,
             title: "向右分屏",

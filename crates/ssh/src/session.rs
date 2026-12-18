@@ -19,7 +19,7 @@ use russh::client;
 use russh::{ChannelMsg, Disconnect};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender as TokioSender, unbounded_channel};
 
-use crate::auth;
+use crate::auth::{self, AuthPrompt, UnlockedKeys};
 use crate::error::SshError;
 use crate::fs::SshFs;
 use crate::handler::{ClientHandler, HostKeyPrompt};
@@ -38,6 +38,11 @@ pub enum SshEvent {
     /// 握手线程在等回答(最多 [`HOST_KEY_TIMEOUT`](crate::HOST_KEY_TIMEOUT)):
     /// 宿主弹窗,用户选完调 [`HostKeyPrompt::respond`]。不回答则超时放弃连接。
     HostKeyPrompt(HostKeyPrompt),
+    /// 认证阶段需要宿主交互输入（加密私钥口令或 `keyboard-interactive` 质询）。
+    ///
+    /// 认证线程在等回答(最多 [`AUTH_PROMPT_TIMEOUT`](crate::AUTH_PROMPT_TIMEOUT)):
+    /// 宿主弹窗收集输入后调 [`AuthPrompt::respond`]。
+    AuthPrompt(AuthPrompt),
     /// 会话可用了(握手 / 认证 / 申请 PTY 与 shell 全部成功)。
     ///
     /// 只有交互式 shell 会话会发它。宿主可以放心地把同一份参数交给别的用途
@@ -70,44 +75,82 @@ const OUTPUT_CHUNK: usize = 32 * 1024;
 ///
 /// `Clone`:主机密钥确认也走这个口子,而握手回调拿不到线程里的那个实例。
 #[derive(Clone)]
-pub(crate) struct EventSink(UnboundedSender<SshEvent>, Arc<tokio::sync::Semaphore>);
+pub(crate) struct EventSink {
+    sender: UnboundedSender<SshEvent>,
+    budget: Arc<tokio::sync::Semaphore>,
+    interactive: bool,
+}
 
 impl EventSink {
     pub(crate) fn new(sender: UnboundedSender<SshEvent>) -> Self {
-        Self(sender, Arc::new(tokio::sync::Semaphore::new(OUTPUT_BUDGET)))
+        Self::with_interactive(sender, true)
+    }
+
+    pub(crate) fn non_interactive(sender: UnboundedSender<SshEvent>) -> Self {
+        Self::with_interactive(sender, false)
+    }
+
+    fn with_interactive(sender: UnboundedSender<SshEvent>, interactive: bool) -> Self {
+        Self {
+            sender,
+            budget: Arc::new(tokio::sync::Semaphore::new(OUTPUT_BUDGET)),
+            interactive,
+        }
+    }
+
+    pub(crate) fn is_interactive(&self) -> bool {
+        self.interactive
+    }
+
+    pub(crate) fn as_non_interactive(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            budget: self.budget.clone(),
+            interactive: false,
+        }
     }
 
     pub(crate) fn status(&self, text: impl Into<String>) {
-        let _ = self.0.unbounded_send(SshEvent::Status(text.into()));
+        let _ = self.sender.unbounded_send(SshEvent::Status(text.into()));
     }
 
     /// 把主机密钥确认请求交给宿主(见 [`SshEvent::HostKeyPrompt`])。
     pub(crate) fn host_key_prompt(&self, prompt: HostKeyPrompt) {
-        let _ = self.0.unbounded_send(SshEvent::HostKeyPrompt(prompt));
+        let _ = self.sender.unbounded_send(SshEvent::HostKeyPrompt(prompt));
+    }
+
+    /// 把交互式认证请求交给宿主(见 [`SshEvent::AuthPrompt`])。
+    pub(crate) fn auth_prompt(&self, prompt: AuthPrompt) {
+        let _ = self.sender.unbounded_send(SshEvent::AuthPrompt(prompt));
     }
 
     /// 会话已经可以用了(见 [`SshEvent::Connected`])。
     fn connected(&self) {
-        let _ = self.0.unbounded_send(SshEvent::Connected);
+        let _ = self.sender.unbounded_send(SshEvent::Connected);
     }
 
     pub(crate) async fn data(&self, bytes: &[u8]) {
         for chunk in bytes.chunks(OUTPUT_CHUNK) {
-            let Ok(permit) = self.1.clone().acquire_many_owned(chunk.len() as u32).await else {
+            let Ok(permit) = self
+                .budget
+                .clone()
+                .acquire_many_owned(chunk.len() as u32)
+                .await
+            else {
                 return;
             };
             let output = SshOutput {
                 bytes: Arc::from(chunk),
                 _permit: Arc::new(permit),
             };
-            if self.0.unbounded_send(SshEvent::Data(output)).is_err() {
+            if self.sender.unbounded_send(SshEvent::Data(output)).is_err() {
                 return;
             }
         }
     }
 
     fn closed(&self, exit_status: Option<u32>, reason: Option<String>) {
-        let _ = self.0.unbounded_send(SshEvent::Closed {
+        let _ = self.sender.unbounded_send(SshEvent::Closed {
             exit_status,
             reason,
         });
@@ -246,9 +289,10 @@ impl SshSession {
     ) -> std::io::Result<Self> {
         let (commands, receiver) = unbounded_channel();
         let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
-        let fs = SshFs::new(params.clone());
+        let unlocked_keys: UnlockedKeys = Arc::default();
+        let fs = SshFs::new_with_unlocked_keys(params.clone(), unlocked_keys.clone());
         let sink = EventSink::new(events);
-        let output_budget = sink.1.clone();
+        let output_budget = sink.budget.clone();
         let endpoint = params.endpoint();
         std::thread::Builder::new()
             .name(format!("ssh {endpoint}"))
@@ -268,7 +312,7 @@ impl SshSession {
                     tokio::select! {
                         biased;
                         _ = cancelled.changed() => sink.closed(None, None),
-                        _ = run(params, launch, sink.clone(), receiver) => {}
+                        _ = run(params, launch, sink.clone(), receiver, unlocked_keys) => {}
                     }
                 });
             })?;
@@ -328,8 +372,9 @@ async fn run(
     launch: Launch,
     sink: EventSink,
     mut commands: UnboundedReceiver<Command>,
+    unlocked_keys: UnlockedKeys,
 ) {
-    match run_session(&params, &launch, &sink, &mut commands).await {
+    match run_session(&params, &launch, &sink, &mut commands, &unlocked_keys).await {
         Ok(exit_status) => sink.closed(exit_status, None),
         Err(error) => {
             // 失败原因既写进事件流(界面显示),也留一份日志。
@@ -345,6 +390,7 @@ async fn run_session(
     launch: &Launch,
     sink: &EventSink,
     commands: &mut UnboundedReceiver<Command>,
+    unlocked_keys: &UnlockedKeys,
 ) -> Result<Option<u32>, SshError> {
     let x11 = match launch {
         Launch::Shell(_, options) => options.x11.clone().map(crate::x11::Forwarder::session),
@@ -380,7 +426,7 @@ async fn run_session(
     handler.x11 = x11.clone();
     let mut handle = client::connect_stream(config, socket, handler).await?;
 
-    auth::authenticate(&mut handle, params, sink).await?;
+    auth::authenticate(&mut handle, params, sink, Some(unlocked_keys)).await?;
 
     let mut channel = handle
         .channel_open_session()
@@ -419,7 +465,12 @@ async fn run_session(
     ) = launch
     {
         setup
-            .prepare(crate::SessionContext::new(params, &mut channel, sink))
+            .prepare(crate::SessionContext::new(
+                params,
+                &mut channel,
+                sink,
+                unlocked_keys,
+            ))
             .await;
     }
     let interactive = match launch {
@@ -590,13 +641,17 @@ mod output_tests {
             actual.extend_from_slice(&chunk);
         }
         assert_eq!(actual, expected);
-        assert_eq!(sink.1.available_permits(), OUTPUT_BUDGET);
+        assert_eq!(sink.budget.available_permits(), OUTPUT_BUDGET);
     }
 
     #[tokio::test]
     async fn output_budget_waits_for_last_clone_and_close_cancels_waiters() {
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        let sink = EventSink(tx, Arc::new(tokio::sync::Semaphore::new(4)));
+        let sink = EventSink {
+            sender: tx,
+            budget: Arc::new(tokio::sync::Semaphore::new(4)),
+            interactive: true,
+        };
         sink.data(b"abcd").await;
         let SshEvent::Data(first) = rx.next().await.unwrap() else {
             panic!("expected data");
@@ -615,7 +670,7 @@ mod output_tests {
         let blocked = sink.data(b"ijkl");
         futures::pin_mut!(blocked);
         assert!(blocked.as_mut().now_or_never().is_none());
-        sink.1.close();
+        sink.budget.close();
         tokio::time::timeout(Duration::from_secs(1), blocked)
             .await
             .unwrap();

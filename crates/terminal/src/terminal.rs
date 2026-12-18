@@ -63,8 +63,10 @@ pub use crate::backend::TerminalTarget;
 /// 远端会话用的类型（连接参数、主机密钥确认、远端文件系统）从 [`ssh`] crate 透出 ——
 /// 视图层与应用层不必自己依赖 `ssh`。
 pub use ssh::{
-    CancelToken, HostKeyDecision, HostKeyPrompt, RemoteEntry, RemoteMeta, SessionId, SshAuth,
-    SshError, SshExec, SshFs, SshParams, Transfer, TransferEvent, TransferProgress,
+    AUTH_PROMPT_TIMEOUT, AuthPrompt, AuthPromptKind, AuthPromptResponse, CancelToken,
+    HostKeyDecision, HostKeyPrompt, KeyboardInteractiveChallenge, RemoteEntry, RemoteMeta,
+    SessionId, SshAuth, SshError, SshExec, SshFs, SshParams, Transfer, TransferEvent,
+    TransferProgress,
 };
 
 use gpui::{
@@ -482,6 +484,8 @@ pub enum Event {
     /// 握手线程在等 [`HostKeyPrompt::respond`]，不回答就超时放弃连接 ——
     /// 宿主拿到这个事件要在 [`HOST_KEY_TIMEOUT`](ssh::HOST_KEY_TIMEOUT) 内弹窗。
     HostKeyPrompt(HostKeyPrompt),
+    /// 认证阶段需要宿主交互输入（加密私钥口令或 `keyboard-interactive` 质询）。
+    AuthPrompt(AuthPrompt),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -902,6 +906,11 @@ impl Terminal {
             // 首次连接某台主机：交给界面弹窗问用户（握手线程在等回答）。
             SshEvent::HostKeyPrompt(prompt) => {
                 cx.emit(Event::HostKeyPrompt(prompt));
+                return;
+            }
+            // 认证交互：加密私钥口令或 keyboard-interactive 质询（认证线程在等回答）。
+            SshEvent::AuthPrompt(prompt) => {
+                cx.emit(Event::AuthPrompt(prompt));
                 return;
             }
             SshEvent::Closed {
@@ -1362,6 +1371,23 @@ impl Terminal {
     //To test:
     //- Activate match on terminal (scrolling and selection)
     //- Editor search snapping behavior
+
+    pub fn set_matches(&mut self, matches: Vec<Range>, cx: &mut Context<Self>) {
+        self.matches = matches;
+        cx.notify();
+    }
+
+    pub fn clear_matches(&mut self, cx: &mut Context<Self>) {
+        if !self.matches.is_empty() {
+            self.matches.clear();
+        }
+        self.set_selection(None);
+        cx.notify();
+    }
+
+    pub fn selected_text(&self) -> Option<&str> {
+        self.last_content.selection_text.as_deref()
+    }
 
     pub fn activate_match(&mut self, index: usize) {
         if let Some(search_match) = self.matches.get(index).cloned() {

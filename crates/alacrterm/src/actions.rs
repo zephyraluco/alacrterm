@@ -396,16 +396,18 @@ impl AppRoot {
             });
         });
 
-        let font_reset_root = root;
+        let font_reset_root = root.clone();
         cx.on_action(move |_: &ResetFontSize, cx: &mut App| {
             crate::settings_window::update_render(&font_reset_root, cx, |settings| {
                 settings.font_size = RenderSettings::default().font_size;
             });
         });
 
-        // 预留动作：注册了但默认不绑定，只为让用户能在 keymap 里占位。
-        cx.on_action(move |_: &SearchTerminal, _cx: &mut App| {
-            eprintln!("[keymap] 终端内查找尚未实现（alacrterm::SearchTerminal）");
+        let search_root = root;
+        cx.on_action(move |_: &SearchTerminal, cx: &mut App| {
+            AppRoot::defer_after_update(search_root.clone(), cx, |this, window, cx| {
+                this.open_search_in_active_terminal(window, cx);
+            });
         });
     }
 }

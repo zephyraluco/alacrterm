@@ -57,6 +57,15 @@ impl SshParams {
         self.auth = SshAuth::Password(password.into());
         self
     }
+
+    /// 追加一把显式指定的私钥文件（优先于 `~/.ssh/id_*` 尝试）。
+    pub fn with_key_file(mut self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        if !self.key_files.contains(&path) {
+            self.key_files.push(path);
+        }
+        self
+    }
 }
 
 /// 认证方式。

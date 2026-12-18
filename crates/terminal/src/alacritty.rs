@@ -333,10 +333,33 @@ impl ViMotion {
 
 impl Search {
     pub fn new(search: &str) -> Option<Self> {
-        Some(Self {
-            search: AlacrittySearch {
-                search: RegexSearch::new(search).ok()?,
-            },
+        Self::with_options(search, true, true).ok()
+    }
+
+    /// 构造终端搜索器。
+    ///
+    /// - `use_regex == false` 时按字面量转义（`regex::escape`）。
+    /// - `case_sensitive == false` 时忽略大小写（`(?i:...)`）。
+    pub fn with_options(
+        query: &str,
+        use_regex: bool,
+        case_sensitive: bool,
+    ) -> Result<Self, String> {
+        let base = if use_regex {
+            Cow::Borrowed(query)
+        } else {
+            Cow::Owned(regex::escape(query))
+        };
+        // `alacritty_terminal::RegexSearch::new` 默认启用 smart-case（全小写自动忽略大小写），
+        // 因此显式使用 `(?-i:...)` / `(?i:...)` 锁定大小写语义。
+        let pattern = if case_sensitive {
+            format!("(?-i:{base})")
+        } else {
+            format!("(?i:{base})")
+        };
+        let search = RegexSearch::new(&pattern).map_err(|err| err.to_string())?;
+        Ok(Self {
+            search: AlacrittySearch { search },
         })
     }
 
@@ -1073,5 +1096,39 @@ mod tests {
         assert_eq!(term.grid().display_offset(), 0);
         parser.advance(&mut *term, b"\x1b[?1049h");
         assert!(history_scroll(&term, 0).is_none());
+    }
+
+    #[test]
+    fn search_with_options_supports_literal_case_sensitivity_and_regex() {
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+        let (sender, _receiver) = futures::channel::mpsc::unbounded();
+        let term = new_term(
+            &AlacrittyTermConfig::default(),
+            TerminalBounds::default(),
+            sender,
+        );
+        let mut term = term.lock();
+        let mut parser = Processor::<StdSyncHandler>::new();
+        parser.advance(&mut *term, b"Hello [foo] world\r\nhello [FOO] 123\r\n");
+
+        // Literal, case-insensitive matches both `[foo]` and `[FOO]`.
+        let literal_ci = Search::with_options("[foo]", false, false).unwrap();
+        let matches = search_matches(&term, literal_ci);
+        assert_eq!(matches.len(), 2);
+
+        // Literal, case-sensitive matches only `[foo]`.
+        let literal_cs = Search::with_options("[foo]", false, true).unwrap();
+        let matches = search_matches(&term, literal_cs);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].start().line, 0);
+
+        // Regex, case-sensitive matches `123`.
+        let regex_cs = Search::with_options(r"\d{3}", true, true).unwrap();
+        let matches = search_matches(&term, regex_cs);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].start().line, 1);
+
+        // Invalid regex returns an error instead of panicking.
+        assert!(Search::with_options("(unclosed", true, false).is_err());
     }
 }
