@@ -20,6 +20,7 @@
 //! - APCA 对比度移植到 `crate::contrast`（仅依赖 gpui `Hsla`）
 //! - 主题色使用 `terminal::TerminalColors`（本地定义）
 
+mod block_chars;
 mod cursor;
 mod input_handler;
 mod layout;
@@ -34,14 +35,12 @@ use gpui::{
     Font, FontFeatures, FontStyle, FontWeight, GlobalElementId, HighlightStyle, Hitbox, Hsla,
     InspectorElementId, InteractiveElement, Interactivity, LayoutId, Length, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point as GpuiPoint,
-    SharedString, StatefulInteractiveElement, StrikethroughStyle, TextRun, TextStyle,
+    ShapedLine, SharedString, StatefulInteractiveElement, StrikethroughStyle, TextRun, TextStyle,
     UnderlineStyle, WhiteSpace, Window, fill, hsla, point, px, relative, size,
 };
 use input_handler::TerminalInputHandler;
-use itertools::Itertools;
 use layout::{
-    BLOCK_SUBCELL_COLUMNS, BLOCK_SUBCELL_LINES, BackgroundRegion, BatchedTextRun,
-    BlockElementLayoutRect, LayoutPoint, LayoutRect, merge_background_regions,
+    BatchedTextRun, BlockElementLayoutRect, LayoutPoint, LayoutRect, ShapedTextRun,
     paint_highlighted_ranges,
 };
 pub use layout::{convert_color, is_blank};
@@ -96,7 +95,7 @@ impl Default for TerminalRenderSettings {
 
 type GridLayout = (
     Vec<LayoutRect>,
-    Vec<BatchedTextRun>,
+    Vec<ShapedTextRun>,
     Vec<BlockElementLayoutRect>,
 );
 
@@ -107,13 +106,22 @@ pub(crate) struct GridCache {
     link: Option<Range>,
     clip: Option<Bounds<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
-    rows: Vec<CachedRow>,
+    cell_width: Option<Pixels>,
+    rem_size: Option<Pixels>,
+    scale_factor: Option<f32>,
+    rows: Vec<Option<CachedRow>>,
+    cursor: Option<CachedCursorText>,
 }
 struct CachedRow {
     cells: Vec<IndexedCell>,
-    line: i32,
     link: Option<Range>,
     layout: Rc<GridLayout>,
+}
+struct CachedCursorText {
+    ch: char,
+    font_size: Pixels,
+    color: Hsla,
+    line: Rc<ShapedLine>,
 }
 
 /// The information generated during layout that is necessary for painting.
@@ -170,185 +178,131 @@ impl TerminalElement {
         .track_focus(&focus)
     }
 
-    /// 把网格 cell 转换为三类图元：背景矩形、批量文本 run、块字符矩形。
-    fn layout_grid<'a>(
-        grid: impl Iterator<Item = &'a IndexedCell>,
-        start_line_offset: i32,
+    /// 把单行网格 cell 转换为三类图元：背景矩形、预整形文本 run、块字符矩形。
+    #[allow(clippy::too_many_arguments)]
+    fn layout_row(
+        cells: &[IndexedCell],
+        display_line: i32,
         text_style: &TextStyle,
+        font_size_px: Pixels,
+        cell_width: Pixels,
         hyperlink: Option<(HighlightStyle, &Range)>,
         minimum_contrast: f32,
         colors: &TerminalColors,
-        cx: &App,
-    ) -> (
-        Vec<LayoutRect>,
-        Vec<BatchedTextRun>,
-        Vec<BlockElementLayoutRect>,
-    ) {
-        // Pre-allocate with estimated capacity to reduce reallocations
-        let estimated_cells = grid.size_hint().0;
-        let estimated_runs = estimated_cells / 10; // Estimate ~10 cells per run
-        let estimated_regions = estimated_cells / 20; // Estimate ~20 cells per background region
-
-        let mut batched_runs = Vec::with_capacity(estimated_runs);
+        window: &mut Window,
+    ) -> GridLayout {
+        let estimated_runs = (cells.len() / 10).max(1);
+        let mut shaped_runs = Vec::with_capacity(estimated_runs);
+        let mut rects: Vec<LayoutRect> = Vec::new();
         let mut block_element_regions = Vec::new();
-        let mut cell_count = 0;
-
-        // Collect background regions for efficient merging
-        let mut background_regions: Vec<BackgroundRegion> = Vec::with_capacity(estimated_regions);
         let mut current_batch: Option<BatchedTextRun> = None;
+        let mut previous_cell_had_extras = false;
 
-        // First pass: collect all cells and their backgrounds
-        let linegroups = grid.chunk_by(|cell| cell.point.line);
-        for (line_index, (_, line)) in linegroups.into_iter().enumerate() {
-            let display_line = start_line_offset + line_index as i32;
-
-            // Flush any existing batch at line boundaries
-            if let Some(batch) = current_batch.take() {
-                batched_runs.push(batch);
+        for ic in cells {
+            let point = ic.point;
+            let cell = &ic.cell;
+            let mut fg = cell.foreground();
+            let mut bg = cell.background();
+            if cell.is_inverse() {
+                mem::swap(&mut fg, &mut bg);
             }
 
-            let mut previous_cell_had_extras = false;
+            // Collect non-default background rects in a single O(N) pass.
+            if !is_default_background_color(bg) {
+                let color = convert_color(&bg, colors);
+                let col = point.column as i32;
 
-            for ic in line {
-                let point = ic.point;
-                let cell = &ic.cell;
-                let mut fg = cell.foreground();
-                let mut bg = cell.background();
-                if cell.is_inverse() {
-                    mem::swap(&mut fg, &mut bg);
-                }
-
-                // Collect background regions (skip default background)
-                if !is_default_background_color(bg) {
-                    let color = convert_color(&bg, colors);
-                    let col = point.column as i32;
-
-                    // Try to extend the last region if it's on the same line with the same color
-                    if let Some(last_region) = background_regions.last_mut()
-                        && last_region.color == color
-                        && last_region.start_line == display_line
-                        && last_region.end_line == display_line
-                        && last_region.end_col + 1 == col
-                    {
-                        last_region.end_col = col;
-                    } else {
-                        background_regions.push(BackgroundRegion::new(display_line, col, color));
-                    }
-                }
-                // Skip wide character spacers - they're just placeholders for the second cell of wide characters
-                if cell.is_wide_char_spacer() {
-                    continue;
-                }
-
-                // Skip spaces that follow cells with extras (emoji variation sequences)
-                if cell.character() == ' ' && previous_cell_had_extras {
-                    previous_cell_had_extras = false;
-                    continue;
-                }
-                // Update tracking for next iteration
-                previous_cell_had_extras =
-                    matches!(cell.zerowidth(), Some(chars) if !chars.is_empty());
-
-                //Layout current cell text
+                if let Some(last_rect) = rects.last_mut()
+                    && last_rect.color == color
+                    && last_rect.point.line == display_line
+                    && last_rect.point.column + last_rect.num_of_cells as i32 == col
                 {
-                    if !is_blank(cell) {
-                        cell_count += 1;
-                        let cell_style = TerminalElement::cell_style(
-                            point,
-                            cell,
-                            (fg, bg),
-                            colors,
-                            text_style,
-                            hyperlink,
-                            minimum_contrast,
-                        );
+                    last_rect.num_of_cells += 1;
+                } else {
+                    rects.push(LayoutRect::new(
+                        LayoutPoint::new(display_line, col),
+                        1,
+                        color,
+                    ));
+                }
+            }
 
-                        let cell_point = LayoutPoint::new(display_line, point.column as i32);
-                        if Self::collect_block_element_regions(
-                            cell_point,
-                            cell.character(),
-                            cell_style.color,
-                            &mut block_element_regions,
-                        ) {
-                            if let Some(batch) = current_batch.take() {
-                                batched_runs.push(batch);
-                            }
-                            continue;
+            // Skip wide character spacers - they're just placeholders for the second cell of wide characters
+            if cell.is_wide_char_spacer() {
+                continue;
+            }
+
+            // Skip spaces that follow cells with extras (emoji variation sequences)
+            if cell.character() == ' ' && previous_cell_had_extras {
+                previous_cell_had_extras = false;
+                continue;
+            }
+            previous_cell_had_extras = matches!(cell.zerowidth(), Some(chars) if !chars.is_empty());
+
+            if !is_blank(cell) {
+                let cell_style = TerminalElement::cell_style(
+                    point,
+                    cell,
+                    (fg, bg),
+                    colors,
+                    text_style,
+                    hyperlink,
+                    minimum_contrast,
+                );
+
+                let cell_point = LayoutPoint::new(display_line, point.column as i32);
+                if block_chars::collect_block_element_regions(
+                    cell_point,
+                    cell.character(),
+                    cell_style.color,
+                    &mut block_element_regions,
+                ) {
+                    if let Some(batch) = current_batch.take() {
+                        shaped_runs.push(batch.shape(font_size_px, cell_width, window));
+                    }
+                    continue;
+                }
+
+                let zero_width_chars = cell.zerowidth();
+
+                if let Some(ref mut batch) = current_batch {
+                    if batch.can_append(&cell_style)
+                        && batch.start_point.line == cell_point.line
+                        && batch.start_point.column + batch.cell_count as i32 == cell_point.column
+                    {
+                        batch.append_char(cell.character());
+                        if let Some(chars) = zero_width_chars {
+                            batch.append_zero_width_chars(chars);
                         }
-
-                        let zero_width_chars = cell.zerowidth();
-
-                        // Try to batch with existing run
-                        if let Some(ref mut batch) = current_batch {
-                            if batch.can_append(&cell_style)
-                                && batch.start_point.line == cell_point.line
-                                && batch.start_point.column + batch.cell_count as i32
-                                    == cell_point.column
-                            {
-                                batch.append_char(cell.character());
-                                if let Some(chars) = zero_width_chars {
-                                    batch.append_zero_width_chars(chars);
-                                }
-                            } else {
-                                // Flush current batch and start new one
-                                let old_batch = current_batch.take().unwrap();
-                                batched_runs.push(old_batch);
-                                let mut new_batch = BatchedTextRun::new_from_char(
-                                    cell_point,
-                                    cell.character(),
-                                    cell_style,
-                                    text_style.font_size,
-                                );
-                                if let Some(chars) = zero_width_chars {
-                                    new_batch.append_zero_width_chars(chars);
-                                }
-                                current_batch = Some(new_batch);
-                            }
-                        } else {
-                            // Start new batch
-                            let mut new_batch = BatchedTextRun::new_from_char(
-                                cell_point,
-                                cell.character(),
-                                cell_style,
-                                text_style.font_size,
-                            );
-                            if let Some(chars) = zero_width_chars {
-                                new_batch.append_zero_width_chars(chars);
-                            }
-                            current_batch = Some(new_batch);
+                    } else {
+                        let old_batch = current_batch.take().unwrap();
+                        shaped_runs.push(old_batch.shape(font_size_px, cell_width, window));
+                        let mut new_batch =
+                            BatchedTextRun::new_from_char(cell_point, cell.character(), cell_style);
+                        if let Some(chars) = zero_width_chars {
+                            new_batch.append_zero_width_chars(chars);
                         }
-                    };
+                        current_batch = Some(new_batch);
+                    }
+                } else {
+                    let mut new_batch =
+                        BatchedTextRun::new_from_char(cell_point, cell.character(), cell_style);
+                    if let Some(chars) = zero_width_chars {
+                        new_batch.append_zero_width_chars(chars);
+                    }
+                    current_batch = Some(new_batch);
                 }
             }
         }
 
-        // Flush any remaining batch
         if let Some(batch) = current_batch {
-            batched_runs.push(batch);
+            shaped_runs.push(batch.shape(font_size_px, cell_width, window));
         }
 
-        // Second pass: merge background regions and convert to layout rects
-        let merged_regions = merge_background_regions(background_regions);
-        let mut rects = Vec::with_capacity(merged_regions.len() * 2); // Estimate 2 rects per merged region
+        let block_element_rects =
+            block_chars::block_element_regions_to_rects(block_element_regions);
 
-        // Convert merged regions to layout rects
-        // Since LayoutRect only supports single-line rectangles, we need to split multi-line regions
-        for region in merged_regions {
-            for line in region.start_line..=region.end_line {
-                rects.push(LayoutRect::new(
-                    LayoutPoint::new(line, region.start_col),
-                    (region.end_col - region.start_col + 1) as usize,
-                    region.color,
-                ));
-            }
-        }
-
-        let block_element_rects = Self::block_element_regions_to_rects(block_element_regions);
-
-        let _ = cell_count;
-        let _ = cx;
-
-        (rects, batched_runs, block_element_rects)
+        (rects, shaped_runs, block_element_rects)
     }
 
     /// Computes the cursor position based on the cursor point and terminal dimensions.
@@ -367,211 +321,6 @@ impl TerminalElement {
         }
     }
 
-    /// Checks if a character is a decorative block/box-like character that should
-    /// preserve its exact colors without contrast adjustment.
-    ///
-    /// This specifically targets characters used as visual connectors, separators,
-    /// and borders where color matching with adjacent backgrounds is critical.
-    /// Regular icons (git, folders, etc.) are excluded as they need to remain readable.
-    fn is_decorative_character(ch: char) -> bool {
-        matches!(
-            ch as u32,
-            // Unicode Box Drawing and Block Elements
-            0x2500..=0x257F // Box Drawing (└ ┐ ─ │ etc.)
-            | 0x2580..=0x259F // Block Elements (▀ ▄ █ ░ ▒ ▓ etc.)
-            | 0x25A0..=0x25FF // Geometric Shapes (■ ▶ ● etc.)
-            | 0x1FB00..=0x1FB3B // Symbols for Legacy Computing sextants used by terminal QR renderers
-
-            // Private Use Area - Powerline separator symbols only
-            | 0xE0B0..=0xE0B7 // Powerline separators: triangles and half circles
-            | 0xE0B8..=0xE0BF // Powerline separators: corner triangles
-            | 0xE0C0..=0xE0CA // Powerline separators: flames, pixelated, ice
-            | 0xE0CC..=0xE0D1 // Powerline separators: honeycombs and lego
-            | 0xE0D2..=0xE0D7 // Powerline separators: trapezoid and inverted triangles
-        )
-    }
-
-    /// Returns the filled subcells of a sextant character as a bitmap, where
-    /// bit `row * 2 + column` is set when that 2x3 subcell is filled.
-    ///
-    /// U+1FB00..=U+1FB3B enumerate all 2x3 fill combinations except the four
-    /// that already exist as Block Elements (empty, `▌` = 0b010101,
-    /// `▐` = 0b101010, and `█` = 0b111111), hence the gap adjustments.
-    fn sextant_char_to_filled_bits(ch: char) -> Option<u8> {
-        let offset = (ch as u32).checked_sub(0x1FB00)?;
-        if offset > 0x3B {
-            return None;
-        }
-
-        Some((offset + 1 + u32::from(offset >= 20) + u32::from(offset >= 40)) as u8)
-    }
-
-    /// Returns the filled quadrants of a quadrant character as a bitmap, where
-    /// bit `row * 2 + column` is set when that 2x2 subcell is filled.
-    fn quadrant_char_to_filled_bits(ch: char) -> Option<u8> {
-        Some(match ch {
-            '▘' => 0b0001,
-            '▝' => 0b0010,
-            '▖' => 0b0100,
-            '▗' => 0b1000,
-            '▚' => 0b1001,
-            '▞' => 0b0110,
-            '▛' => 0b0111,
-            '▜' => 0b1011,
-            '▙' => 0b1101,
-            '▟' => 0b1110,
-            _ => return None,
-        })
-    }
-
-    /// Returns `(column, line, num_of_columns, num_of_lines)` in subcell units
-    /// for block element characters that consist of a single rectangle.
-    fn block_char_to_rect(ch: char) -> Option<(i32, i32, i32, i32)> {
-        let codepoint = ch as u32;
-        Some(match codepoint {
-            // ▀ upper half
-            0x2580 => (0, 0, 8, 12),
-            // ▁▂▃▄▅▆▇█ lower blocks of 1..=8 eighths
-            0x2581..=0x2588 => {
-                let eighths = (codepoint - 0x2580) as i32;
-                (0, 24 - eighths * 3, 8, eighths * 3)
-            }
-            // ▉▊▋▌▍▎▏ left blocks of 7..=1 eighths
-            0x2589..=0x258F => (0, 0, (0x2590 - codepoint) as i32, 24),
-            // ▐ right half
-            0x2590 => (4, 0, 4, 24),
-            // ▔ upper eighth
-            0x2594 => (0, 0, 8, 3),
-            // ▕ right eighth
-            0x2595 => (7, 0, 1, 24),
-            _ => return None,
-        })
-    }
-
-    /// Approximates the shade characters `░▒▓` with the foreground color at
-    /// reduced opacity instead of the stipple patterns fonts use, trading
-    /// pattern fidelity for seamless cell coverage.
-    fn shade_char_to_opacity(ch: char) -> Option<f32> {
-        match ch {
-            '░' => Some(0.25),
-            '▒' => Some(0.5),
-            '▓' => Some(0.75),
-            _ => None,
-        }
-    }
-
-    fn collect_block_element_regions(
-        point: LayoutPoint,
-        ch: char,
-        color: Hsla,
-        regions: &mut Vec<BackgroundRegion>,
-    ) -> bool {
-        if let Some((column, line, num_of_columns, num_of_lines)) = Self::block_char_to_rect(ch) {
-            Self::push_block_element_region(
-                point,
-                column,
-                line,
-                num_of_columns,
-                num_of_lines,
-                color,
-                regions,
-            );
-            return true;
-        }
-
-        if let Some(filled) = Self::quadrant_char_to_filled_bits(ch) {
-            for row in 0..2 {
-                for column in 0..2 {
-                    if filled & (1 << (row * 2 + column)) != 0 {
-                        Self::push_block_element_region(
-                            point,
-                            column * 4,
-                            row * 12,
-                            4,
-                            12,
-                            color,
-                            regions,
-                        );
-                    }
-                }
-            }
-            return true;
-        }
-
-        if let Some(filled) = Self::sextant_char_to_filled_bits(ch) {
-            for row in 0..3 {
-                for column in 0..2 {
-                    if filled & (1 << (row * 2 + column)) != 0 {
-                        Self::push_block_element_region(
-                            point,
-                            column * 4,
-                            row * 8,
-                            4,
-                            8,
-                            color,
-                            regions,
-                        );
-                    }
-                }
-            }
-            return true;
-        }
-
-        if let Some(opacity) = Self::shade_char_to_opacity(ch) {
-            Self::push_block_element_region(point, 0, 0, 8, 24, color.opacity(opacity), regions);
-            return true;
-        }
-
-        false
-    }
-
-    fn push_block_element_region(
-        point: LayoutPoint,
-        column: i32,
-        line: i32,
-        num_of_columns: i32,
-        num_of_lines: i32,
-        color: Hsla,
-        regions: &mut Vec<BackgroundRegion>,
-    ) {
-        let start_line = point.line * BLOCK_SUBCELL_LINES + line;
-        let start_col = point.column * BLOCK_SUBCELL_COLUMNS + column;
-        let end_line = start_line + num_of_lines - 1;
-        let end_col = start_col + num_of_columns - 1;
-
-        // Extend the previous region when possible (e.g. runs of `█` in a QR
-        // code) to keep the quadratic merge pass over a small input.
-        if let Some(last_region) = regions.last_mut()
-            && last_region.color == color
-            && last_region.start_line == start_line
-            && last_region.end_line == end_line
-            && last_region.end_col + 1 == start_col
-        {
-            last_region.end_col = end_col;
-            return;
-        }
-
-        regions.push(BackgroundRegion::with_extents(
-            start_line, start_col, end_line, end_col, color,
-        ));
-    }
-
-    fn block_element_regions_to_rects(
-        regions: Vec<BackgroundRegion>,
-    ) -> Vec<BlockElementLayoutRect> {
-        merge_background_regions(regions)
-            .into_iter()
-            .map(|region| {
-                BlockElementLayoutRect::new(
-                    LayoutPoint::new(region.start_line, region.start_col),
-                    (region.end_col - region.start_col + 1) as usize,
-                    (region.end_line - region.start_line + 1) as usize,
-                    region.color,
-                )
-            })
-            .collect()
-    }
-
     /// Converts the Alacritty cell styles to GPUI text styles.
     fn cell_style(
         point: Point,
@@ -586,7 +335,7 @@ impl TerminalElement {
         let mut fg = convert_color(&fg, colors);
         let bg = convert_color(&bg, colors);
 
-        if !skip_contrast && !Self::is_decorative_character(cell.character()) {
+        if !skip_contrast && !block_chars::is_decorative_character(cell.character()) {
             fg = ensure_minimum_contrast(fg, bg, minimum_contrast);
         }
 
@@ -924,8 +673,6 @@ impl Element for TerminalElement {
                     },
                 );
 
-                let search_matches = self.terminal.read(cx).matches.clone();
-
                 let background_color = colors.terminal_background;
 
                 self.terminal.update(cx, |terminal, cx| {
@@ -947,7 +694,9 @@ impl Element for TerminalElement {
                     fade_out: None,
                 };
 
-                let content = self.terminal.read(cx).last_content();
+                let terminal_ref = self.terminal.read(cx);
+                let generation = terminal_ref.content_generation();
+                let content = terminal_ref.last_content();
                 let mode = content.mode;
                 let display_offset = content.display_offset;
                 let cursor = content.cursor;
@@ -956,8 +705,10 @@ impl Element for TerminalElement {
                 let last_hovered_word = content.last_hovered_word.clone();
 
                 // searches, highlights to a single range representations
-                let mut relative_highlighted_ranges = Vec::new();
-                for search_match in &search_matches {
+                let mut relative_highlighted_ranges = Vec::with_capacity(
+                    terminal_ref.matches.len() + usize::from(selection.is_some()),
+                );
+                for search_match in &terminal_ref.matches {
                     relative_highlighted_ranges.push((*search_match, settings.search_match_color));
                 }
                 if let Some(selection) = selection {
@@ -971,28 +722,40 @@ impl Element for TerminalElement {
                 let content_bounds = dimensions.bounds;
                 let visible_bounds = window.content_mask().bounds;
                 let intersection = visible_bounds.intersect(&content_bounds);
+                let rem_size = window.rem_size();
+                let font_size_px = text_style.font_size.to_pixels(rem_size);
 
                 // If the terminal is entirely outside the viewport, skip all cell processing.
-                let generation = self.terminal.read(cx).content_generation();
                 let view = self.terminal_view.read(cx);
                 let mut cache = view.grid_cache.borrow_mut();
                 if !cache
                     .settings
                     .as_ref()
                     .is_some_and(|old| Arc::ptr_eq(old, &settings))
+                    || cache.cell_width != Some(cell_width)
+                    || cache.rem_size != Some(rem_size)
+                    || cache.scale_factor != Some(scale_factor)
                 {
                     *cache = GridCache {
                         settings: Some(settings.clone()),
+                        cell_width: Some(cell_width),
+                        rem_size: Some(rem_size),
+                        scale_factor: Some(scale_factor),
                         ..Default::default()
                     };
                 }
                 let hovered_link = last_hovered_word.as_ref().map(|word| word.word_match);
-                let grids = if cache.generation == Some(generation)
+                let grids: Vec<Rc<GridLayout>> = if cache.generation == Some(generation)
                     && cache.link == hovered_link
                     && cache.clip == Some(intersection)
                     && cache.bounds == Some(content_bounds)
                 {
-                    cache.rows.iter().map(|row| row.layout.clone()).collect()
+                    cache
+                        .rows
+                        .iter()
+                        .flatten()
+                        .map(|row| row.layout.clone())
+                        .collect()
                 } else {
                     let mut old_rows = std::mem::take(&mut cache.rows);
                     if intersection.size.height > px(0.) && intersection.size.width > px(0.) {
@@ -1005,60 +768,83 @@ impl Element for TerminalElement {
                             + 1;
                         let groups = content.cells.chunk_by(|a, b| a.point.line == b.point.line);
                         for (index, cells) in groups.enumerate().skip(first).take(count) {
-                            let link = last_hovered_word.as_ref().map(|word| word.word_match);
-                            let existing = old_rows.iter().position(|old| {
-                                old.line == index as i32
-                                    && old.link == link
-                                    && old.cells.as_slice() == cells
-                            });
-                            let row = if let Some(existing) = existing {
-                                old_rows.swap_remove(existing)
+                            let reused =
+                                old_rows
+                                    .get_mut(index)
+                                    .and_then(Option::take)
+                                    .filter(|old| {
+                                        old.link == hovered_link && old.cells.as_slice() == cells
+                                    });
+                            let row = if let Some(existing) = reused {
+                                existing
                             } else {
-                                let layout = Rc::new(Self::layout_grid(
-                                    cells.iter(),
+                                let layout = Rc::new(Self::layout_row(
+                                    cells,
                                     index as i32,
                                     &text_style,
-                                    link.as_ref().map(|range| (link_style, range)),
+                                    font_size_px,
+                                    cell_width,
+                                    hovered_link.as_ref().map(|range| (link_style, range)),
                                     settings.minimum_contrast,
                                     &colors,
-                                    cx,
+                                    window,
                                 ));
                                 CachedRow {
                                     cells: cells.to_vec(),
-                                    line: index as i32,
-                                    link,
+                                    link: hovered_link,
                                     layout,
                                 }
                             };
-                            cache.rows.push(row);
+                            if cache.rows.len() <= index {
+                                cache.rows.resize_with(index + 1, || None);
+                            }
+                            cache.rows[index] = Some(row);
                         }
                     }
                     cache.generation = Some(generation);
                     cache.link = hovered_link;
                     cache.clip = Some(intersection);
                     cache.bounds = Some(content_bounds);
-                    cache.rows.iter().map(|row| row.layout.clone()).collect()
+                    cache
+                        .rows
+                        .iter()
+                        .flatten()
+                        .map(|row| row.layout.clone())
+                        .collect()
                 };
-                drop(cache);
 
                 // Layout cursor. Rectangle is used for IME, so we should lay it out even
                 // if we don't end up showing it.
                 let cursor_point = DisplayCursor::from(cursor.point, display_offset);
-                let cursor_text = {
-                    let str_trxt = cursor_char.to_string();
-                    let len = str_trxt.len();
-                    window.text_system().shape_line(
-                        str_trxt.into(),
+                let cursor_text = if let Some(cached) = cache.cursor.as_ref().filter(|cached| {
+                    cached.ch == cursor_char
+                        && cached.font_size == font_size
+                        && cached.color == colors.terminal_background
+                }) {
+                    cached.line.clone()
+                } else {
+                    let mut buf = [0u8; 4];
+                    let text = cursor_char.encode_utf8(&mut buf);
+                    let line = Rc::new(window.text_system().shape_line(
+                        SharedString::from(text.to_owned()),
                         font_size,
                         &[TextRun {
-                            len,
+                            len: text.len(),
                             font: text_style.font(),
                             color: colors.terminal_background,
                             ..Default::default()
                         }],
                         None,
-                    )
+                    ));
+                    cache.cursor = Some(CachedCursorText {
+                        ch: cursor_char,
+                        font_size,
+                        color: colors.terminal_background,
+                        line: line.clone(),
+                    });
+                    line
                 };
+                drop(cache);
 
                 // For whitespace, use cell width to avoid cursor stretching.
                 // For other characters, use the larger of shaped width and cell width

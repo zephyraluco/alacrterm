@@ -1,4 +1,3 @@
-mod ansi_text;
 mod builder;
 mod colors;
 mod mappings;
@@ -6,7 +5,6 @@ mod process;
 
 mod alacritty;
 mod backend;
-pub use ansi_text::{AnsiSpans, ParsedAnsiText, parse_ansi_text, strip_ansi_text};
 pub use builder::{MAX_SCROLL_HISTORY_LINES, TerminalBuilder, insert_zed_terminal_env};
 pub use colors::{
     TerminalColors, get_color_at_index, is_app_chosen_exact_color, is_default_background_color,
@@ -26,7 +24,6 @@ mod directory;
 mod parser_events;
 mod pty_info;
 
-use alacritty_terminal::grid::Dimensions as _;
 use anyhow::Result;
 use log::trace;
 
@@ -79,9 +76,9 @@ use gpui::{
 use crate::alacritty::{
     AlacrittyCell, AlacrittyGridIterator, AlacrittyHyperlink, AlacrittySearch, AlacrittyTerm,
     AlacrittyTermConfig, AlacrittyTermLock, HyperlinkMatch, RegexSearches, apply_config,
-    clear_saved_screen, content_text, display_offset, find_from_terminal_point, full_content_range,
-    last_non_empty_lines, make_content, resize, screen_lines, scroll_display, scroll_to_point,
-    search_matches, selection_text, set_default_cursor_style, set_selection as set_term_selection,
+    clear_saved_screen, display_offset, find_from_terminal_point, full_content_range, make_content,
+    resize, screen_lines, scroll_display, scroll_to_point, search_matches, selection_text,
+    set_default_cursor_style, set_selection as set_term_selection,
     toggle_vi_mode as toggle_term_vi_mode, total_lines, update_selection as update_term_selection,
     update_selection_to_vi_cursor, update_vi_cursor_for_scroll, vi_goto_point, vi_motion,
 };
@@ -357,6 +354,7 @@ pub struct Content {
     pub cells: Vec<IndexedCell>,
     pub mode: Modes,
     pub display_offset: usize,
+    pub history_size: usize,
     pub selection_text: Option<String>,
     pub selection: Option<SelectionRange>,
     pub cursor: Cursor,
@@ -383,6 +381,7 @@ impl Default for Content {
             cells: Default::default(),
             mode: Default::default(),
             display_offset: Default::default(),
+            history_size: 0,
             selection_text: Default::default(),
             selection: Default::default(),
             cursor: Cursor {
@@ -931,8 +930,7 @@ impl Terminal {
 
     /// 把远端字节**原样**喂给终端模拟器。
     ///
-    /// ⚠️ 不比照 [`Terminal::write_output`] 做 LF→CRLF 改写：那份改写是给「非 PTY 的管道
-    /// 输出」兜底的，而远端的输出来自真 PTY，换行本来就带着 CR，再改写会把画面弄乱。
+    /// ⚠️ 不做 LF→CRLF 改写：远端的输出来自真 PTY，换行本来就带着 CR，再改写会把画面弄乱。
     ///
     /// ⚠️ 另一个坑：建会话时终端还只有一个**占位尺寸**（[`TerminalBounds::default`]，见
     /// [`TerminalBuilder::new`]），此时写进去的东西会被随后的第一次重排顶出可视区
@@ -1340,47 +1338,19 @@ impl Terminal {
         apply_config(&self.term, &self.term_config);
     }
 
-    pub fn write_output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        self.snapshot_dirty = true;
-        // Inject bytes directly into the terminal emulator and refresh the UI.
-        // This bypasses the PTY/event loop.
-        //
-        // We first convert LF to CRLF, to get the expected line wrapping in Alacritty.
-        // When output comes from piped commands (not a PTY) such as codex-acp, and that
-        // output only contains LF (\n) without a CR (\r) after it, such as the output
-        // of the `ls` command when running outside a PTY, Alacritty moves the cursor
-        // cursor down a line but does not move it back to the initial column. This makes
-        // the rendered output look ridiculous. To prevent this, we insert a CR (\r) before
-        // each LF that didn't already have one. (Alacritty doesn't have a setting for this.)
-        let mut converted = Vec::with_capacity(bytes.len());
-        let mut prev_byte = 0u8;
-        for &byte in bytes {
-            if byte == b'\n' && prev_byte != b'\r' {
-                converted.push(b'\r');
-            }
-            converted.push(byte);
-            prev_byte = byte;
-        }
-
-        let mut term = self.term.lock();
-        self.output_processor.advance(&mut *term, &converted);
-        cx.emit(Event::Wakeup);
-    }
-
     pub fn total_lines(&self) -> usize {
         total_lines(&self.term.lock_unfair())
     }
 
-    /// Live history size and distance from the bottom; alternate screens have no scrollback UI.
+    /// Snapshot history size and distance from the bottom; alternate screens have no scrollback UI.
     pub fn scrollback_state(&self) -> Option<(usize, usize)> {
-        let term = self.term.lock_unfair();
-        if term
-            .mode()
-            .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
-        {
+        if self.last_content.mode.contains(Modes::ALT_SCREEN) {
             return None;
         }
-        Some((term.grid().history_size(), term.grid().display_offset()))
+        Some((
+            self.last_content.history_size,
+            self.last_content.display_offset,
+        ))
     }
 
     /// Queue an absolute history position, evaluated after earlier scroll/resize events.
@@ -1702,16 +1672,6 @@ impl Terminal {
         let term = self.term.lock_unfair();
         let content = term.renderable_content();
         f(RenderableCells::new(content.display_iter))
-    }
-
-    pub fn get_content(&self) -> String {
-        let term = self.term.lock_unfair();
-        content_text(&term)
-    }
-
-    pub fn last_n_non_empty_lines(&self, n: usize) -> Vec<String> {
-        let terminal = self.term.lock_unfair();
-        last_non_empty_lines(&terminal, n)
     }
 
     pub fn focus_in(&self) {
