@@ -2,6 +2,7 @@
 pub mod color_schemes;
 pub mod document;
 pub mod keymap;
+pub mod secret_store;
 pub mod session;
 mod suggestions;
 mod watch;

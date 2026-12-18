@@ -13,6 +13,7 @@ serde_json.workspace = true
 util = { workspace = true, features = ["watch", "shell"] }
 anyhow.workspace = true
 dirs.workspace = true
+keyring.workspace = true
 notify.workspace = true
 async-channel.workspace = true
 

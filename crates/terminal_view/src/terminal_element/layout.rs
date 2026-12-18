@@ -1,6 +1,6 @@
 use gpui::{
-    AbsoluteLength, App, Bounds, Hsla, Pixels, Point as GpuiPoint, TextRun, Window, fill, point,
-    px, size,
+    App, Bounds, Hsla, Pixels, Point as GpuiPoint, ShapedLine, TextRun, Window, fill, point, px,
+    size,
 };
 use terminal::{
     Cell, Color, NamedColor, Range, TerminalBounds, TerminalColors, get_color_at_index,
@@ -27,31 +27,25 @@ impl LayoutPoint {
     }
 }
 
-/// A batched text run that combines multiple adjacent cells with the same style.
+/// A batched text run that combines multiple adjacent cells with the same style,
+/// then shapes once into a cached [`ShapedTextRun`].
 #[derive(Debug)]
 pub(super) struct BatchedTextRun {
     pub(super) start_point: LayoutPoint,
     pub(super) text: String,
     pub(super) cell_count: usize,
     pub(super) style: TextRun,
-    pub(super) font_size: AbsoluteLength,
 }
 
 impl BatchedTextRun {
-    pub(super) fn new_from_char(
-        start_point: LayoutPoint,
-        c: char,
-        style: TextRun,
-        font_size: AbsoluteLength,
-    ) -> Self {
-        let mut text = String::with_capacity(100);
+    pub(super) fn new_from_char(start_point: LayoutPoint, c: char, style: TextRun) -> Self {
+        let mut text = String::with_capacity(64);
         text.push(c);
         BatchedTextRun {
             start_point,
             text,
             cell_count: 1,
             style,
-            font_size,
         }
     }
 
@@ -81,6 +75,32 @@ impl BatchedTextRun {
         self.style.len += c.len_utf8();
     }
 
+    pub(super) fn shape(
+        self,
+        font_size: Pixels,
+        cell_width: Pixels,
+        window: &mut Window,
+    ) -> ShapedTextRun {
+        let line = window.text_system().shape_line(
+            self.text.into(),
+            font_size,
+            std::slice::from_ref(&self.style),
+            Some(cell_width),
+        );
+        ShapedTextRun {
+            start_point: self.start_point,
+            line,
+        }
+    }
+}
+
+/// 预先整形并缓存的文本 run，`paint` 阶段零分配直接绘制。
+pub(super) struct ShapedTextRun {
+    start_point: LayoutPoint,
+    line: ShapedLine,
+}
+
+impl ShapedTextRun {
     pub(super) fn paint(
         &self,
         origin: GpuiPoint<Pixels>,
@@ -93,23 +113,14 @@ impl BatchedTextRun {
             origin.y + self.start_point.line as f32 * dimensions.line_height,
         );
 
-        if let Err(error) = window
-            .text_system()
-            .shape_line(
-                self.text.clone().into(),
-                self.font_size.to_pixels(window.rem_size()),
-                std::slice::from_ref(&self.style),
-                Some(dimensions.cell_width),
-            )
-            .paint(
-                pos,
-                dimensions.line_height,
-                gpui::TextAlign::Left,
-                None,
-                window,
-                cx,
-            )
-        {
+        if let Err(error) = self.line.paint(
+            pos,
+            dimensions.line_height,
+            gpui::TextAlign::Left,
+            None,
+            window,
+            cx,
+        ) {
             log::error!("failed to paint text run: {error}");
         }
     }
@@ -215,16 +226,6 @@ pub(super) struct BackgroundRegion {
 }
 
 impl BackgroundRegion {
-    pub(super) fn new(line: i32, col: i32, color: Hsla) -> Self {
-        BackgroundRegion {
-            start_line: line,
-            start_col: col,
-            end_line: line,
-            end_col: col,
-            color,
-        }
-    }
-
     pub(super) fn with_extents(
         start_line: i32,
         start_col: i32,
@@ -240,56 +241,58 @@ impl BackgroundRegion {
             color,
         }
     }
-
-    fn can_merge_with(&self, other: &BackgroundRegion) -> bool {
-        if self.color != other.color {
-            return false;
-        }
-
-        if self.start_line == other.start_line && self.end_line == other.end_line {
-            return self.end_col + 1 == other.start_col || other.end_col + 1 == self.start_col;
-        }
-
-        if self.start_col == other.start_col && self.end_col == other.end_col {
-            return self.end_line + 1 == other.start_line || other.end_line + 1 == self.start_line;
-        }
-
-        false
-    }
-
-    fn merge_with(&mut self, other: &BackgroundRegion) {
-        self.start_line = self.start_line.min(other.start_line);
-        self.start_col = self.start_col.min(other.start_col);
-        self.end_line = self.end_line.max(other.end_line);
-        self.end_col = self.end_col.max(other.end_col);
-    }
 }
 
-/// Merge grid regions to minimize the number of rectangles.
-pub(super) fn merge_background_regions(regions: Vec<BackgroundRegion>) -> Vec<BackgroundRegion> {
-    if regions.is_empty() {
+fn hsla_key(color: Hsla) -> (u32, u32, u32, u32) {
+    (
+        color.h.to_bits(),
+        color.s.to_bits(),
+        color.l.to_bits(),
+        color.a.to_bits(),
+    )
+}
+
+/// Merge adjacent grid regions in O(N log N) using a horizontal sweep followed by a vertical sweep.
+pub(super) fn merge_background_regions(
+    mut regions: Vec<BackgroundRegion>,
+) -> Vec<BackgroundRegion> {
+    if regions.len() <= 1 {
         return regions;
     }
 
-    let mut merged = regions;
-    let mut changed = true;
+    // Pass 1: merge horizontally adjacent regions sharing the same row span and color.
+    regions.sort_unstable_by_key(|r| (hsla_key(r.color), r.start_line, r.end_line, r.start_col));
+    let mut horizontal: Vec<BackgroundRegion> = Vec::with_capacity(regions.len());
+    for region in regions {
+        if let Some(last) = horizontal.last_mut()
+            && last.color == region.color
+            && last.start_line == region.start_line
+            && last.end_line == region.end_line
+            && last.end_col + 1 == region.start_col
+        {
+            last.end_col = region.end_col;
+        } else {
+            horizontal.push(region);
+        }
+    }
 
-    while changed {
-        changed = false;
-        let mut i = 0;
+    if horizontal.len() <= 1 {
+        return horizontal;
+    }
 
-        while i < merged.len() {
-            let mut j = i + 1;
-            while j < merged.len() {
-                if merged[i].can_merge_with(&merged[j]) {
-                    let other = merged.remove(j);
-                    merged[i].merge_with(&other);
-                    changed = true;
-                } else {
-                    j += 1;
-                }
-            }
-            i += 1;
+    // Pass 2: merge vertically adjacent regions sharing the same column span and color.
+    horizontal.sort_unstable_by_key(|r| (hsla_key(r.color), r.start_col, r.end_col, r.start_line));
+    let mut merged: Vec<BackgroundRegion> = Vec::with_capacity(horizontal.len());
+    for region in horizontal {
+        if let Some(last) = merged.last_mut()
+            && last.color == region.color
+            && last.start_col == region.start_col
+            && last.end_col == region.end_col
+            && last.end_line + 1 == region.start_line
+        {
+            last.end_line = region.end_line;
+        } else {
+            merged.push(region);
         }
     }
 
@@ -336,12 +339,13 @@ fn to_highlighted_range_lines(
     let unclamped_end_line = range.end().line.saturating_add(display_offset);
     let unclamped_end_column = range.end().column;
 
-    if unclamped_end_line < 0 || unclamped_start_line > layout.dimensions.num_lines() as i32 {
+    let last_line = layout.dimensions.num_lines().saturating_sub(1) as i32;
+    if unclamped_end_line < 0 || unclamped_start_line > last_line {
         return None;
     }
 
     let clamped_start_line = unclamped_start_line.max(0) as usize;
-    let clamped_end_line = unclamped_end_line.min(layout.dimensions.num_lines() as i32) as usize;
+    let clamped_end_line = unclamped_end_line.min(last_line) as usize;
     let start_y = origin.y + clamped_start_line as f32 * layout.dimensions.line_height;
 
     let mut highlighted_range_lines = Vec::new();
@@ -352,7 +356,7 @@ fn to_highlighted_range_lines(
         if line == clamped_start_line && unclamped_start_line >= 0 {
             line_start = unclamped_start_column;
         }
-        if line == clamped_end_line && unclamped_end_line <= layout.dimensions.num_lines() as i32 {
+        if line == clamped_end_line && unclamped_end_line <= last_line {
             line_end = unclamped_end_column + 1;
         }
 
@@ -428,4 +432,42 @@ pub fn is_blank(cell: &Cell) -> bool {
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::hsla;
+
+    #[test]
+    fn merge_background_regions_merges_horizontal_then_vertical_in_two_passes() {
+        let red = hsla(0.0, 1.0, 0.5, 1.0);
+        let blue = hsla(0.6, 1.0, 0.5, 1.0);
+        let regions = vec![
+            // 2x2 block of red subcells (out of order)
+            BackgroundRegion::with_extents(1, 1, 1, 1, red),
+            BackgroundRegion::with_extents(0, 0, 0, 0, red),
+            BackgroundRegion::with_extents(0, 1, 0, 1, red),
+            BackgroundRegion::with_extents(1, 0, 1, 0, red),
+            // Separate blue cell adjacent to red must not merge
+            BackgroundRegion::with_extents(0, 2, 0, 2, blue),
+        ];
+
+        let merged = merge_background_regions(regions);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|r| {
+            r.color == red
+                && r.start_line == 0
+                && r.end_line == 1
+                && r.start_col == 0
+                && r.end_col == 1
+        }));
+        assert!(merged.iter().any(|r| {
+            r.color == blue
+                && r.start_line == 0
+                && r.end_line == 0
+                && r.start_col == 2
+                && r.end_col == 2
+        }));
+    }
 }

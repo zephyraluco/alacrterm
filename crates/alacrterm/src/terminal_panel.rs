@@ -34,7 +34,7 @@ use terminal_view::{RenderSettings, TerminalView};
 
 use crate::AppRoot;
 use crate::app_config;
-use crate::dialog::host_key;
+use crate::dialog::{auth_prompt, host_key};
 use crate::pane_layout::{Dir, Layout, ratio_at};
 use assets::IconName;
 
@@ -92,10 +92,14 @@ impl AppRoot {
                 port,
                 user,
                 password,
+                key_file,
             } => {
                 let mut params = ssh::SshParams::new(host, port, user);
                 if let Some(password) = password {
                     params = params.with_password(password);
+                }
+                if let Some(key_file) = key_file {
+                    params = params.with_key_file(key_file);
                 }
                 TerminalTarget::Ssh(params)
             }
@@ -169,10 +173,10 @@ impl AppRoot {
     ) -> Entity<TerminalView> {
         let settings = Arc::new(app_config::settings(cx).render.clone());
         let root = cx.weak_entity();
-        // 主机密钥确认弹窗（仅远端）。
-        let handler = target
-            .is_ssh()
-            .then(|| host_key::host_key_prompt_handler(root));
+        let is_ssh = target.is_ssh();
+        // 主机密钥确认弹窗与交互式认证弹窗（仅远端）。
+        let handler = is_ssh.then(|| host_key::host_key_prompt_handler(root.clone()));
+        let auth_handler = is_ssh.then(|| auth_prompt::auth_prompt_handler(root));
         let options = shell_integration::launch_options(
             settings.suggestions,
             Some(Arc::new(crate::x11::WayxTarget)),
@@ -187,6 +191,9 @@ impl AppRoot {
                 window,
                 cx,
             );
+            if let Some(auth_handler) = auth_handler {
+                view.set_auth_prompt_handler(auth_handler);
+            }
             view.set_completion_service(Arc::new(completion::CompletionEngine::default()));
             view
         });
@@ -309,6 +316,23 @@ impl AppRoot {
             return;
         };
         tab.read(cx).focused_view().update(cx, action);
+    }
+
+    /// 在当前标签页的聚焦终端中打开查找栏（`Ctrl+Shift+F` / `Cmd+F`）。
+    pub(crate) fn open_search_in_active_terminal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.active_tab_index(window, cx) else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        tab.read(cx)
+            .focused_view()
+            .update(cx, |view, cx| view.open_search(window, cx));
     }
 
     /// 关闭当前格子（`Ctrl+Shift+W`）；只剩一格时关掉整个标签页。

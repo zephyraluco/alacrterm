@@ -1,8 +1,8 @@
 //! 「新建会话」对话框：收集 SSH 连接参数，只往会话列表加一条记录、不开终端。
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _,
-    Styled as _, Window, div, px,
+    AnyElement, App, AppContext as _, AsyncApp, Context, Entity, IntoElement, ParentElement as _,
+    PathPromptOptions, Styled as _, Window, div, px,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, WindowExt as _,
@@ -26,6 +26,7 @@ pub(crate) struct ConnectionForm {
     name: Entity<InputState>,
     user: Entity<InputState>,
     password: Entity<InputState>,
+    key_file: Entity<InputState>,
 }
 
 impl ConnectionForm {
@@ -36,6 +37,9 @@ impl ConnectionForm {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("例如：生产服务器"));
         let user = cx.new(|cx| InputState::new(window, cx).placeholder("例如：root"));
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let key_file = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("可选，留空自动尝试 ssh-agent 与 ~/.ssh")
+        });
 
         Self {
             host,
@@ -43,6 +47,7 @@ impl ConnectionForm {
             name,
             user,
             password,
+            key_file,
         }
     }
 
@@ -54,6 +59,7 @@ impl ConnectionForm {
             (&form.name, record.name.to_string()),
             (&form.user, record.user.clone()),
             (&form.password, record.password.clone().unwrap_or_default()),
+            (&form.key_file, record.key_file.clone().unwrap_or_default()),
         ] {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
         }
@@ -88,6 +94,7 @@ impl ConnectionForm {
             return None;
         }
         let password = self.password.read(cx).value().to_string();
+        let key_file = self.trimmed(&self.key_file, cx);
         Some(SessionRecord {
             id: 0,
             name: self.trimmed(&self.name, cx),
@@ -95,6 +102,8 @@ impl ConnectionForm {
             host: self.trimmed(&self.host, cx),
             port: self.port(cx)?,
             password: (!password.is_empty()).then_some(password),
+            has_password: false,
+            key_file: (!key_file.is_empty()).then_some(key_file),
         })
     }
 
@@ -119,12 +128,51 @@ impl ConnectionForm {
                     .child(Input::new(&self.port)),
             );
 
+        let key_file_input = self.key_file.clone();
+        let key_file_row = v_flex()
+            .gap_1()
+            .child(field_label("私钥文件（可选）", cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.key_file)))
+                    .child(Button::new("browse-ssh-key").label("浏览…").on_click(
+                        move |_, window, cx| {
+                            let picked = cx.prompt_for_paths(PathPromptOptions {
+                                files: true,
+                                directories: false,
+                                multiple: false,
+                                prompt: Some("选择 SSH 私钥文件".into()),
+                            });
+                            let window_handle = window.window_handle();
+                            let input = key_file_input.clone();
+                            cx.spawn(async move |cx: &mut AsyncApp| {
+                                let Ok(Ok(Some(paths))) = picked.await else {
+                                    return;
+                                };
+                                let Some(path) = paths.into_iter().next() else {
+                                    return;
+                                };
+                                let text = path.to_string_lossy().into_owned();
+                                let _ = window_handle.update(cx, |_, window, cx| {
+                                    input.update(cx, |state, cx| {
+                                        state.set_value(text, window, cx);
+                                    });
+                                });
+                            })
+                            .detach();
+                        },
+                    )),
+            );
+
         v_flex()
             .gap_3()
             .child(host_port_row)
             .child(field("名称", &self.name, cx))
             .child(field("用户名", &self.user, cx))
             .child(field("密码", &self.password, cx))
+            .child(key_file_row)
             .child(field_hint(self, cx))
             .into_any_element()
     }
@@ -140,7 +188,7 @@ fn field_hint(form: &ConnectionForm, cx: &App) -> AnyElement {
         }
     } else {
         (
-            "密码会以明文保存在会话文件中；留空则用 ssh-agent 与 ~/.ssh 里的私钥认证",
+            "密码将保存在系统密钥链中；留空则使用 SSH 密钥或连接时交互认证",
             cx.theme().muted_foreground,
         )
     };

@@ -1,10 +1,13 @@
 //! 已保存会话记录的状态管理，入口 [`SessionsState`]，记录持久化到 `config/sessions.json`。
 
+use std::sync::Arc;
+
 use gpui::{Context, SharedString, Window};
 
 use crate::terminal_panel::SessionRequest;
 
-use config::session::{SessionEntry, SessionTree};
+use config::secret_store::{OsKeyringStore, SecretStore};
+use config::session::{SessionEntry, SessionTree, delete_entry_passwords, sync_record_password};
 pub(crate) use config::session::{SessionPath, SessionRecord};
 
 /// Command palette search metadata (intentionally excludes connection credentials).
@@ -55,11 +58,13 @@ pub(crate) struct SessionsState {
     tree: SessionTree,
     expanded: Vec<u64>,
     recent: Vec<u64>,
+    secrets: Arc<dyn SecretStore>,
 }
 
 impl SessionsState {
     pub(crate) fn new() -> Self {
-        let loaded = SessionTree::load();
+        let secrets: Arc<dyn SecretStore> = Arc::new(OsKeyringStore);
+        let loaded = SessionTree::load_with_store(secrets.as_ref());
         let tree = SessionTree::new(loaded.entries);
         let mut recent = Vec::new();
         for id in loaded.recent {
@@ -72,6 +77,7 @@ impl SessionsState {
             tree,
             expanded: loaded.expanded,
             recent,
+            secrets,
         }
     }
 
@@ -154,19 +160,29 @@ impl SessionsState {
     }
 
     pub(crate) fn request_by_id(&self, id: u64) -> Option<SessionRequest> {
-        fn find(entries: &[SessionEntry], id: u64) -> Option<SessionRequest> {
+        fn find(
+            entries: &[SessionEntry],
+            id: u64,
+            secrets: &dyn SecretStore,
+        ) -> Option<SessionRequest> {
             entries.iter().find_map(|entry| match entry {
-                SessionEntry::Session(record) if record.id == id => Some(record.request()),
-                SessionEntry::Folder(folder) => find(&folder.children, id),
+                SessionEntry::Session(record) if record.id == id => {
+                    Some(record.request_with_store(secrets))
+                }
+                SessionEntry::Folder(folder) => find(&folder.children, id, secrets),
                 _ => None,
             })
         }
-        find(self.tree.entries(), id)
+        find(self.tree.entries(), id, self.secrets.as_ref())
     }
 
     pub(crate) fn record(&self, path: &[usize]) -> Option<SessionRecord> {
         match self.entry(path)? {
-            SessionEntry::Session(record) => Some(record.clone()),
+            SessionEntry::Session(record) => {
+                let mut cloned = record.clone();
+                cloned.password = record.resolve_password(self.secrets.as_ref());
+                Some(cloned)
+            }
             SessionEntry::Folder(_) => None,
         }
     }
@@ -174,9 +190,14 @@ impl SessionsState {
     pub(crate) fn update_record(
         &mut self,
         id: u64,
-        record: SessionRecord,
+        mut record: SessionRecord,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !Self::has_session(self.tree.entries(), id) {
+            return false;
+        }
+        record.id = id;
+        sync_record_password(&mut record, self.secrets.as_ref());
         if !self.tree.update_record(id, &record) {
             return false;
         }
@@ -188,12 +209,18 @@ impl SessionsState {
     /// 往列表里加一条记录。
     pub(crate) fn add_record(
         &mut self,
-        record: SessionRecord,
+        mut record: SessionRecord,
         folder: Option<SessionPath>,
         cx: &mut Context<Self>,
     ) {
         let target = folder.unwrap_or_default();
-        if self.tree.add_record(record, &target) {
+        let password = record.password.take();
+        record.has_password = false;
+        if let Some(id) = self.tree.add_record(record.clone(), &target) {
+            record.id = id;
+            record.password = password;
+            sync_record_password(&mut record, self.secrets.as_ref());
+            let _ = self.tree.update_record(id, &record);
             self.expand_folder(&target);
             self.persist();
         }
@@ -214,9 +241,10 @@ impl SessionsState {
         cx.notify();
     }
 
-    /// 删除一个条目(文件夹连带内容)。
+    /// 删除一个条目(文件夹连带内容)，并同步清理系统密钥链中的关联密码。
     pub(crate) fn remove_entry(&mut self, path: &[usize], cx: &mut Context<Self>) {
-        if self.tree.remove(path) {
+        if let Some(removed) = self.tree.remove_entry(path) {
+            delete_entry_passwords(&removed, self.secrets.as_ref());
             self.prune_recent();
             self.persist();
         }
@@ -283,6 +311,7 @@ impl crate::AppRoot {
 #[cfg(test)]
 mod menu_tests {
     use super::*;
+    use config::secret_store::MemorySecretStore;
     use config::session::SessionFolder;
 
     fn record(id: u64, name: &str) -> SessionEntry {
@@ -293,6 +322,8 @@ mod menu_tests {
             host: "example.invalid".into(),
             port: 22,
             password: None,
+            has_password: false,
+            key_file: None,
         })
     }
 
@@ -304,6 +335,7 @@ mod menu_tests {
             tree: SessionTree::new(vec![SessionEntry::Folder(folder), record(3, "Root")]),
             expanded: vec![],
             recent: vec![],
+            secrets: Arc::new(MemorySecretStore::new()),
         };
         assert_eq!(
             state.summaries(),

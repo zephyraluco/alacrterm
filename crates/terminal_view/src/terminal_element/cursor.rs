@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use gpui::{
     App, Bounds, Hsla, Pixels, Point as GpuiPoint, ShapedLine, Window, fill, point, px, size,
 };
@@ -19,8 +21,8 @@ pub(super) struct CursorLayout {
     pub(super) height: Pixels,
     pub(super) color: Hsla,
     pub(super) kind: CursorKind,
-    /// Block 光标内显示的字符（整形后的行）
-    pub(super) text: Option<ShapedLine>,
+    /// Block 光标内显示的字符（缓存的整形行）
+    pub(super) text: Option<Rc<ShapedLine>>,
 }
 
 impl CursorLayout {
