@@ -99,6 +99,8 @@ pub struct LocalServer {
     integration_enabled: bool,
     integration_exec_count: usize,
     login_messages_consumed: bool,
+    accepted_pubkey: Option<russh::keys::PublicKey>,
+    keyboard_interactive_otp: Option<String>,
 }
 
 impl LocalServer {
@@ -115,6 +117,8 @@ impl LocalServer {
             integration_enabled: false,
             integration_exec_count: 0,
             login_messages_consumed: false,
+            accepted_pubkey: None,
+            keyboard_interactive_otp: None,
         }
     }
 
@@ -194,6 +198,8 @@ impl russh::server::Server for LocalServer {
             .connections
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         client.integration_home = self.integration_home.clone();
+        client.accepted_pubkey = self.accepted_pubkey.clone();
+        client.keyboard_interactive_otp = self.keyboard_interactive_otp.clone();
         client
     }
 
@@ -226,13 +232,55 @@ impl russh::server::Handler for LocalServer {
         })
     }
 
-    /// 不接受公钥:强制走密码分支,顺带证明 agent / 私钥缺失时不会卡住。
+    /// 默认拒绝公钥（走密码链）；若配置了 `accepted_pubkey`，仅接受该公钥。
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        _key: russh::server::VerifiedPublicKey<'_>,
+        key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        if self
+            .accepted_pubkey
+            .as_ref()
+            .is_some_and(|expected| expected.key_data() == key.public_key.key_data())
+        {
+            self.stats
+                .authentications
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(Auth::Accept);
+        }
         Ok(reject())
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _user: &str,
+        _submethods: &str,
+        response: Option<russh::server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        let Some(expected_otp) = self.keyboard_interactive_otp.as_deref() else {
+            return Ok(reject());
+        };
+        let Some(responses) = response else {
+            return Ok(Auth::Partial {
+                name: std::borrow::Cow::Borrowed("Bastion 2FA"),
+                instructions: std::borrow::Cow::Borrowed("Enter password and one-time code"),
+                prompts: std::borrow::Cow::Owned(vec![
+                    (std::borrow::Cow::Borrowed("Password: "), false),
+                    (std::borrow::Cow::Borrowed("OTP code: "), true),
+                ]),
+            });
+        };
+        let answers: Vec<String> = responses
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .collect();
+        if answers.len() == 2 && answers[0] == PASSWORD && answers[1] == expected_otp {
+            self.stats
+                .authentications
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Auth::Accept)
+        } else {
+            Ok(reject())
+        }
     }
 
     async fn channel_open_session(
@@ -555,7 +603,7 @@ pub async fn serve() -> std::io::Result<u16> {
 pub async fn serve_with_compression(
     compression: std::borrow::Cow<'static, [russh::compression::Name]>,
 ) -> std::io::Result<u16> {
-    serve_internal(compression, None, Arc::default()).await
+    serve_internal(compression, None, Arc::default(), None, None).await
 }
 
 pub async fn serve_with_integration_home(home: std::path::PathBuf) -> std::io::Result<u16> {
@@ -563,20 +611,53 @@ pub async fn serve_with_integration_home(home: std::path::PathBuf) -> std::io::R
         russh::Preferred::default().compression,
         Some(home),
         Arc::default(),
+        None,
+        None,
     )
     .await
 }
 
 pub async fn serve_counted() -> std::io::Result<(u16, Arc<ServerStats>)> {
     let stats = Arc::new(ServerStats::default());
-    let port = serve_internal(russh::Preferred::default().compression, None, stats.clone()).await?;
+    let port = serve_internal(
+        russh::Preferred::default().compression,
+        None,
+        stats.clone(),
+        None,
+        None,
+    )
+    .await?;
     Ok((port, stats))
+}
+
+pub async fn serve_with_pubkey(pubkey: russh::keys::PublicKey) -> std::io::Result<u16> {
+    serve_internal(
+        russh::Preferred::default().compression,
+        None,
+        Arc::default(),
+        Some(pubkey),
+        None,
+    )
+    .await
+}
+
+pub async fn serve_keyboard_interactive(otp: &'static str) -> std::io::Result<u16> {
+    serve_internal(
+        russh::Preferred::default().compression,
+        None,
+        Arc::default(),
+        None,
+        Some(otp.to_string()),
+    )
+    .await
 }
 
 async fn serve_internal(
     compression: std::borrow::Cow<'static, [russh::compression::Name]>,
     integration_home: Option<std::path::PathBuf>,
     stats: Arc<ServerStats>,
+    accepted_pubkey: Option<russh::keys::PublicKey>,
+    keyboard_interactive_otp: Option<String>,
 ) -> std::io::Result<u16> {
     let config = Arc::new(russh::server::Config {
         preferred: russh::Preferred {
@@ -596,6 +677,8 @@ async fn serve_internal(
         let mut server = LocalServer::new();
         server.stats = stats;
         server.integration_home = integration_home;
+        server.accepted_pubkey = accepted_pubkey;
+        server.keyboard_interactive_otp = keyboard_interactive_otp;
         if let Err(error) = server.run_on_socket(config, &listener).await {
             eprintln!("[local_server] 退出:{error}");
         }

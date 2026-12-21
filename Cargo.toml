@@ -63,7 +63,19 @@ libc = "0.2"
 log = "0.4"
 notify = "9"
 tracing = "0.1"
-russh = { version = "0.66", default-features = false, features = ["ring", "flate2"] }
+russh = { version = "0.66", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
 russh-sftp = "4"
 semver = "1"
 serde = { version = "1.0", features = ["derive"] }
@@ -79,9 +91,15 @@ url = "2.2"
 parking_lot = "0.13"
 percent-encoding = "2.3"
 futures = "0.3.32"
-itertools = "0.16"
 regex = "1.5"
 dirs = "7.0"
+keyring = { version = "3.6", default-features = false, features = [
+    "apple-native",
+    "windows-native",
+    "async-secret-service",
+    "async-io",
+    "crypto-rust",
+] }
 shlex = "2.0"
 which = "8.0"
 

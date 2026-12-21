@@ -18,7 +18,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use ssh::{HostKeyDecision, HostKeyPolicy, SshAuth, SshEvent, SshParams, SshSession, SshSize};
+use ssh::{
+    AuthPromptKind, AuthPromptResponse, HostKeyDecision, HostKeyPolicy, SshAuth, SshEvent,
+    SshParams, SshSession, SshSize,
+};
 
 /// `examples/local_server.rs` 作为模块包进来,直接用它的常量与 `serve()`。
 ///
@@ -109,6 +112,7 @@ async fn collect_until(
                 }
                 None => panic!("意外收到主机密钥确认请求:{prompt:?}"),
             },
+            SshEvent::AuthPrompt(prompt) => panic!("意外收到认证交互请求:{prompt:?}"),
             // 「已连上」只是通知,断言靠后面的实际字节。
             SshEvent::Connected => {}
         }
@@ -1469,5 +1473,185 @@ async fn failed_upload_commit_cleans_staging_without_removing_the_destination() 
         );
     }
     std::fs::remove_dir_all(root).unwrap();
+    let _ = std::fs::remove_file(known_hosts);
+}
+
+// 公开测试用加密 Ed25519 私钥（口令为 `test`），仅用于本地集成测试。
+const ENCRYPTED_ED25519_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABD1phlku5
+A2G7Q9iP+DcOc9AAAAEAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIHeLC1lWiCYrXsf/
+85O/pkbUFZ6OGIt49PX3nw8iRoXEAAAAkKRF0st5ZI7xxo9g6A4m4l6NarkQre3mycqNXQ
+dP3jryYgvsCIBAA5jMWSjrmnOTXhidqcOy4xYCrAttzSnZ/cUadfBenL+DQq6neffw7j8r
+0tbCxVGp6yCQlKrgSZf6c0Hy7dNEIU2bJFGxLe6/kWChcUAt/5Ll5rI7DVQPJdLgehLzvv
+sJWR7W+cGvJ/vLsw==
+-----END OPENSSH PRIVATE KEY-----";
+
+#[tokio::test]
+async fn encrypted_private_key_prompts_for_passphrase_retries_and_shares_key_with_sftp() {
+    let key = russh::keys::decode_secret_key(ENCRYPTED_ED25519_KEY, Some("test"))
+        .expect("测试加密私钥应当能用口令 test 解锁");
+    let pubkey = key.public_key().clone();
+    let port = local_server::serve_with_pubkey(pubkey).await.unwrap();
+    let known_hosts = temp_known_hosts("encrypted-key-passphrase");
+    let key_path = std::env::temp_dir().join(format!(
+        "alacrterm-test-encrypted-key-{}",
+        std::process::id()
+    ));
+    std::fs::write(&key_path, ENCRYPTED_ED25519_KEY).unwrap();
+
+    let mut params = SshParams::new("127.0.0.1", port, "tester").with_key_file(&key_path);
+    params.host_key = HostKeyPolicy::AcceptNew;
+    params.known_hosts = Some(known_hosts.clone());
+
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let session = SshSession::connect(params, SshSize::cells(80, 24), tx).unwrap();
+
+    let mut attempts = 0usize;
+    let mut text = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while let Ok(Some(event)) = tokio::time::timeout(
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+        rx.next(),
+    )
+    .await
+    {
+        match event {
+            SshEvent::AuthPrompt(prompt) => {
+                let AuthPromptKind::KeyPassphrase { error, .. } = &prompt.kind else {
+                    panic!("expected KeyPassphrase prompt, got {:?}", prompt.kind);
+                };
+                attempts += 1;
+                if attempts == 1 {
+                    assert!(error.is_none());
+                    prompt.respond(AuthPromptResponse::Submit(vec!["wrong-passphrase".into()]));
+                } else {
+                    assert!(error.is_some(), "retry should include an error hint");
+                    prompt.respond(AuthPromptResponse::Submit(vec!["test".into()]));
+                }
+            }
+            SshEvent::Data(bytes) => {
+                text.push_str(&String::from_utf8_lossy(&bytes));
+                if text.contains(PROMPT) {
+                    break;
+                }
+            }
+            SshEvent::Closed {
+                reason: Some(reason),
+                ..
+            } => panic!("会话异常结束:{reason}"),
+            _ => {}
+        }
+    }
+
+    assert_eq!(attempts, 2);
+    assert!(text.contains(PROMPT));
+
+    // SFTP 懒连接应直接复用同会话在内存中已解锁的私钥，不再弹窗也不失败。
+    let home = session
+        .fs()
+        .home_dir()
+        .await
+        .expect("SFTP 应复用已解锁私钥");
+    assert!(!home.is_empty());
+
+    session.disconnect();
+    let _ = std::fs::remove_file(key_path);
+    let _ = std::fs::remove_file(known_hosts);
+}
+
+#[tokio::test]
+async fn keyboard_interactive_handles_multi_prompt_and_cancel() {
+    let port = local_server::serve_keyboard_interactive("654321")
+        .await
+        .unwrap();
+    let known_hosts = temp_known_hosts("keyboard-interactive");
+
+    // 1. 成功提交多字段质询（密码隐藏 + OTP 明文）。
+    let mut params = SshParams::new("127.0.0.1", port, "tester");
+    params.host_key = HostKeyPolicy::AcceptNew;
+    params.known_hosts = Some(known_hosts.clone());
+
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let session = SshSession::connect(params.clone(), SshSize::cells(80, 24), tx).unwrap();
+
+    let mut saw_prompt = false;
+    let mut text = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while let Ok(Some(event)) = tokio::time::timeout(
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+        rx.next(),
+    )
+    .await
+    {
+        match event {
+            SshEvent::AuthPrompt(prompt) => {
+                let AuthPromptKind::KeyboardInteractive {
+                    name,
+                    instructions,
+                    prompts,
+                } = &prompt.kind
+                else {
+                    panic!("expected KeyboardInteractive prompt, got {:?}", prompt.kind);
+                };
+                assert_eq!(name, "Bastion 2FA");
+                assert!(instructions.contains("one-time code"));
+                assert_eq!(prompts.len(), 2);
+                assert!(!prompts[0].echo);
+                assert!(prompts[1].echo);
+                saw_prompt = true;
+                prompt.respond(AuthPromptResponse::Submit(vec![
+                    PASSWORD.to_string(),
+                    "654321".to_string(),
+                ]));
+            }
+            SshEvent::Data(bytes) => {
+                text.push_str(&String::from_utf8_lossy(&bytes));
+                if text.contains(PROMPT) {
+                    break;
+                }
+            }
+            SshEvent::Closed {
+                reason: Some(reason),
+                ..
+            } => panic!("会话异常结束:{reason}"),
+            _ => {}
+        }
+    }
+    assert!(saw_prompt);
+    assert!(text.contains(PROMPT));
+    session.disconnect();
+
+    // 2. 用户取消质询时应立刻干净失败。
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let session = SshSession::connect(params, SshSize::cells(80, 24), tx).unwrap();
+    let mut cancel_reason = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while let Ok(Some(event)) = tokio::time::timeout(
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+        rx.next(),
+    )
+    .await
+    {
+        match event {
+            SshEvent::AuthPrompt(prompt) => {
+                prompt.respond(AuthPromptResponse::Cancel);
+            }
+            SshEvent::Closed {
+                reason: Some(reason),
+                ..
+            } => {
+                cancel_reason = Some(reason);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        cancel_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("已取消")),
+        "expected cancellation reason, got {cancel_reason:?}"
+    );
+    session.disconnect();
     let _ = std::fs::remove_file(known_hosts);
 }

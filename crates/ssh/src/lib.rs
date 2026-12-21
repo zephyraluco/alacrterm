@@ -57,6 +57,10 @@ mod x11;
 mod x11_target;
 pub use x11_target::{SessionOptions, X11Lease, X11Stream, X11Target};
 
+pub use auth::{
+    AUTH_PROMPT_TIMEOUT, AuthPrompt, AuthPromptKind, AuthPromptResponse,
+    KeyboardInteractiveChallenge,
+};
 pub use error::SshError;
 pub use fs::{
     CancelToken, RemoteEntry, RemoteMeta, SessionId, SshFs, Transfer, TransferEvent,

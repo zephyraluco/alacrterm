@@ -37,9 +37,8 @@
       "ctrl-=": "alacrterm::IncreaseFontSize",
       "ctrl-shift-=": "alacrterm::IncreaseFontSize",
       "ctrl--": "alacrterm::DecreaseFontSize",
-      "ctrl-0": "alacrterm::ResetFontSize"
-      // 终端内查找（UI 未实现，先留占位）：
-      // "ctrl-shift-f": "alacrterm::SearchTerminal"
+      "ctrl-0": "alacrterm::ResetFontSize",
+      "ctrl-shift-f": "alacrterm::SearchTerminal"
     }
   },
   {

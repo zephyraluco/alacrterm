@@ -1,4 +1,3 @@
-mod ansi_text;
 mod builder;
 mod colors;
 mod mappings;
@@ -6,7 +5,6 @@ mod process;
 
 mod alacritty;
 mod backend;
-pub use ansi_text::{AnsiSpans, ParsedAnsiText, parse_ansi_text, strip_ansi_text};
 pub use builder::{MAX_SCROLL_HISTORY_LINES, TerminalBuilder, insert_zed_terminal_env};
 pub use colors::{
     TerminalColors, get_color_at_index, is_app_chosen_exact_color, is_default_background_color,
@@ -26,7 +24,6 @@ mod directory;
 mod parser_events;
 mod pty_info;
 
-use alacritty_terminal::grid::Dimensions as _;
 use anyhow::Result;
 use log::trace;
 
@@ -66,8 +63,10 @@ pub use crate::backend::TerminalTarget;
 /// 远端会话用的类型（连接参数、主机密钥确认、远端文件系统）从 [`ssh`] crate 透出 ——
 /// 视图层与应用层不必自己依赖 `ssh`。
 pub use ssh::{
-    CancelToken, HostKeyDecision, HostKeyPrompt, RemoteEntry, RemoteMeta, SessionId, SshAuth,
-    SshError, SshExec, SshFs, SshParams, Transfer, TransferEvent, TransferProgress,
+    AUTH_PROMPT_TIMEOUT, AuthPrompt, AuthPromptKind, AuthPromptResponse, CancelToken,
+    HostKeyDecision, HostKeyPrompt, KeyboardInteractiveChallenge, RemoteEntry, RemoteMeta,
+    SessionId, SshAuth, SshError, SshExec, SshFs, SshParams, Transfer, TransferEvent,
+    TransferProgress,
 };
 
 use gpui::{
@@ -77,11 +76,11 @@ use gpui::{
 };
 
 use crate::alacritty::{
-    AlacrittyCell, AlacrittyGridIterator, AlacrittyHyperlink, AlacrittySearch, AlacrittyTerm,
-    AlacrittyTermConfig, AlacrittyTermLock, HyperlinkMatch, RegexSearches, apply_config,
-    clear_saved_screen, content_text, display_offset, find_from_terminal_point, full_content_range,
-    last_non_empty_lines, make_content, resize, screen_lines, scroll_display, scroll_to_point,
-    search_matches, selection_text, set_default_cursor_style, set_selection as set_term_selection,
+    AlacrittyCell, AlacrittyHyperlink, AlacrittySearch, AlacrittyTerm, AlacrittyTermConfig,
+    AlacrittyTermLock, HyperlinkMatch, RegexSearches, apply_config, clear_saved_screen,
+    display_offset, find_from_terminal_point, full_content_range, make_content, resize,
+    screen_lines, scroll_display, scroll_to_point, search_matches, selection_text,
+    set_default_cursor_style, set_selection as set_term_selection,
     toggle_vi_mode as toggle_term_vi_mode, total_lines, update_selection as update_term_selection,
     update_selection_to_vi_cursor, update_vi_cursor_for_scroll, vi_goto_point, vi_motion,
 };
@@ -200,10 +199,6 @@ enum HyperlinkData {
 #[derive(Default, Debug, Clone, Eq, PartialEq)]
 pub struct Cell {
     cell: AlacrittyCell,
-}
-
-pub struct RenderableCells<'a> {
-    cells: AlacrittyGridIterator<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,6 +352,7 @@ pub struct Content {
     pub cells: Vec<IndexedCell>,
     pub mode: Modes,
     pub display_offset: usize,
+    pub history_size: usize,
     pub selection_text: Option<String>,
     pub selection: Option<SelectionRange>,
     pub cursor: Cursor,
@@ -383,6 +379,7 @@ impl Default for Content {
             cells: Default::default(),
             mode: Default::default(),
             display_offset: Default::default(),
+            history_size: 0,
             selection_text: Default::default(),
             selection: Default::default(),
             cursor: Cursor {
@@ -487,6 +484,8 @@ pub enum Event {
     /// 握手线程在等 [`HostKeyPrompt::respond`]，不回答就超时放弃连接 ——
     /// 宿主拿到这个事件要在 [`HOST_KEY_TIMEOUT`](ssh::HOST_KEY_TIMEOUT) 内弹窗。
     HostKeyPrompt(HostKeyPrompt),
+    /// 认证阶段需要宿主交互输入（加密私钥口令或 `keyboard-interactive` 质询）。
+    AuthPrompt(AuthPrompt),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -595,15 +594,15 @@ impl TerminalBounds {
 
     pub fn num_lines(&self) -> usize {
         // Tolerance to prevent f32 precision from losing a row:
-        // `N * line_height / line_height` can be N-epsilon, which floor()
-        // would round down, pushing the first line into invisible scrollback.
+        // `(rows * device_line_height / scale) / (device_line_height / scale)` can
+        // drift by up to ~2 ULPs below `rows` at non-power-of-two DPI scales (e.g. 1.5x).
         let raw = self.bounds.size.height / self.line_height;
-        raw.next_up().floor() as usize
+        (raw + 1e-4).floor() as usize
     }
 
     pub fn num_columns(&self) -> usize {
         let raw = self.bounds.size.width / self.cell_width;
-        raw.next_up().floor() as usize
+        (raw + 1e-4).floor() as usize
     }
 
     pub fn height(&self) -> Pixels {
@@ -909,6 +908,11 @@ impl Terminal {
                 cx.emit(Event::HostKeyPrompt(prompt));
                 return;
             }
+            // 认证交互：加密私钥口令或 keyboard-interactive 质询（认证线程在等回答）。
+            SshEvent::AuthPrompt(prompt) => {
+                cx.emit(Event::AuthPrompt(prompt));
+                return;
+            }
             SshEvent::Closed {
                 exit_status,
                 reason,
@@ -931,8 +935,7 @@ impl Terminal {
 
     /// 把远端字节**原样**喂给终端模拟器。
     ///
-    /// ⚠️ 不比照 [`Terminal::write_output`] 做 LF→CRLF 改写：那份改写是给「非 PTY 的管道
-    /// 输出」兜底的，而远端的输出来自真 PTY，换行本来就带着 CR，再改写会把画面弄乱。
+    /// ⚠️ 不做 LF→CRLF 改写：远端的输出来自真 PTY，换行本来就带着 CR，再改写会把画面弄乱。
     ///
     /// ⚠️ 另一个坑：建会话时终端还只有一个**占位尺寸**（[`TerminalBounds::default`]，见
     /// [`TerminalBuilder::new`]），此时写进去的东西会被随后的第一次重排顶出可视区
@@ -1340,47 +1343,19 @@ impl Terminal {
         apply_config(&self.term, &self.term_config);
     }
 
-    pub fn write_output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        self.snapshot_dirty = true;
-        // Inject bytes directly into the terminal emulator and refresh the UI.
-        // This bypasses the PTY/event loop.
-        //
-        // We first convert LF to CRLF, to get the expected line wrapping in Alacritty.
-        // When output comes from piped commands (not a PTY) such as codex-acp, and that
-        // output only contains LF (\n) without a CR (\r) after it, such as the output
-        // of the `ls` command when running outside a PTY, Alacritty moves the cursor
-        // cursor down a line but does not move it back to the initial column. This makes
-        // the rendered output look ridiculous. To prevent this, we insert a CR (\r) before
-        // each LF that didn't already have one. (Alacritty doesn't have a setting for this.)
-        let mut converted = Vec::with_capacity(bytes.len());
-        let mut prev_byte = 0u8;
-        for &byte in bytes {
-            if byte == b'\n' && prev_byte != b'\r' {
-                converted.push(b'\r');
-            }
-            converted.push(byte);
-            prev_byte = byte;
-        }
-
-        let mut term = self.term.lock();
-        self.output_processor.advance(&mut *term, &converted);
-        cx.emit(Event::Wakeup);
-    }
-
     pub fn total_lines(&self) -> usize {
         total_lines(&self.term.lock_unfair())
     }
 
-    /// Live history size and distance from the bottom; alternate screens have no scrollback UI.
+    /// Snapshot history size and distance from the bottom; alternate screens have no scrollback UI.
     pub fn scrollback_state(&self) -> Option<(usize, usize)> {
-        let term = self.term.lock_unfair();
-        if term
-            .mode()
-            .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
-        {
+        if self.last_content.mode.contains(Modes::ALT_SCREEN) {
             return None;
         }
-        Some((term.grid().history_size(), term.grid().display_offset()))
+        Some((
+            self.last_content.history_size,
+            self.last_content.display_offset,
+        ))
     }
 
     /// Queue an absolute history position, evaluated after earlier scroll/resize events.
@@ -1396,6 +1371,23 @@ impl Terminal {
     //To test:
     //- Activate match on terminal (scrolling and selection)
     //- Editor search snapping behavior
+
+    pub fn set_matches(&mut self, matches: Vec<Range>, cx: &mut Context<Self>) {
+        self.matches = matches;
+        cx.notify();
+    }
+
+    pub fn clear_matches(&mut self, cx: &mut Context<Self>) {
+        if !self.matches.is_empty() {
+            self.matches.clear();
+        }
+        self.set_selection(None);
+        cx.notify();
+    }
+
+    pub fn selected_text(&self) -> Option<&str> {
+        self.last_content.selection_text.as_deref()
+    }
 
     pub fn activate_match(&mut self, index: usize) {
         if let Some(search_match) = self.matches.get(index).cloned() {
@@ -1696,22 +1688,6 @@ impl Terminal {
     /// Changes only when the render snapshot is rebuilt.
     pub fn content_generation(&self) -> u64 {
         self.content_generation
-    }
-
-    pub fn with_renderable_cells<R>(&self, f: impl for<'a> FnOnce(RenderableCells<'a>) -> R) -> R {
-        let term = self.term.lock_unfair();
-        let content = term.renderable_content();
-        f(RenderableCells::new(content.display_iter))
-    }
-
-    pub fn get_content(&self) -> String {
-        let term = self.term.lock_unfair();
-        content_text(&term)
-    }
-
-    pub fn last_n_non_empty_lines(&self, n: usize) -> Vec<String> {
-        let terminal = self.term.lock_unfair();
-        last_non_empty_lines(&terminal, n)
     }
 
     pub fn focus_in(&self) {
@@ -2324,4 +2300,37 @@ fn content_index_for_mouse(pos: GpuiPoint<Pixels>, terminal_bounds: &TerminalBou
     let row = (pos.y / terminal_bounds.line_height()).round() as usize;
     let clamped_row = min(row, terminal_bounds.num_lines().saturating_sub(1));
     clamped_row * terminal_bounds.num_columns() + clamped_col
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    #[test]
+    fn num_lines_preserves_exact_snapped_rows_across_fractional_dpi_scales() {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            for device_line_height in [16_i32, 19, 20, 24, 29, 31] {
+                let line_height = px(device_line_height as f32 / scale);
+                for rows in [1_usize, 12, 29, 30, 31, 45, 80] {
+                    let height = px((rows as i32 * device_line_height) as f32 / scale);
+                    let bounds = TerminalBounds::new(
+                        line_height,
+                        px(9.0),
+                        Bounds {
+                            origin: GpuiPoint::default(),
+                            size: Size {
+                                width: px(720.0),
+                                height,
+                            },
+                        },
+                    );
+                    assert_eq!(
+                        bounds.num_lines(),
+                        rows,
+                        "scale={scale}, device_line_height={device_line_height}, rows={rows}"
+                    );
+                }
+            }
+        }
+    }
 }

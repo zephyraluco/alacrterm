@@ -9,9 +9,9 @@ license = "GPL-3.0-or-later"
 workspace = true
 
 [dependencies]
+assets.workspace = true
 gpui.workspace = true
 gpui-kit.workspace = true
-itertools.workspace = true
 log.workspace = true
 futures.workspace = true
 completion.workspace = true

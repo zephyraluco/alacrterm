@@ -10,7 +10,7 @@ use alacritty_terminal::vte::ansi::Handler;
 use alacritty_terminal::{
     event::{Event as AlacTermEvent, EventListener, Notify, WindowSize},
     event_loop::{EventLoop, Msg, Notifier},
-    grid::{Dimensions, Grid, GridIterator, Row, Scroll as AlacScroll},
+    grid::{Dimensions, Scroll as AlacScroll},
     index::{Boundary, Column, Direction as AlacDirection, Line, Point as AlacPoint},
     selection::{
         Selection as AlacSelection, SelectionRange as AlacSelectionRange,
@@ -34,8 +34,8 @@ use windows::Win32::{Foundation::HANDLE, System::Threading::GetProcessId};
 
 use crate::{
     Cell, Color, Content, Cursor, CursorShape, Hyperlink, HyperlinkData, IndexedCell, Modes, Point,
-    Range, RenderableCells, Scroll, Search, Selection, SelectionRange, SelectionSide,
-    SelectionType, TerminalBackendEvent, TerminalBounds, ViMotion, pty_info::ProcessIdGetter,
+    Range, Scroll, Search, Selection, SelectionRange, SelectionSide, SelectionType,
+    TerminalBackendEvent, TerminalBounds, ViMotion, pty_info::ProcessIdGetter,
 };
 
 pub(super) use hyperlinks::{HyperlinkMatch, RegexSearches};
@@ -45,7 +45,6 @@ pub(super) type AlacrittyTerm = Term<ZedListener>;
 pub(super) type AlacrittyTermConfig = Config;
 pub(super) type AlacrittyTermLock = FairMutex<AlacrittyTerm>;
 pub(super) type AlacrittyCell = AlacCell;
-pub(super) type AlacrittyGridIterator<'a> = GridIterator<'a, AlacCell>;
 pub(super) type AlacrittyHyperlink = AlacHyperlink;
 
 #[derive(Clone)]
@@ -334,10 +333,33 @@ impl ViMotion {
 
 impl Search {
     pub fn new(search: &str) -> Option<Self> {
-        Some(Self {
-            search: AlacrittySearch {
-                search: RegexSearch::new(search).ok()?,
-            },
+        Self::with_options(search, true, true).ok()
+    }
+
+    /// 构造终端搜索器。
+    ///
+    /// - `use_regex == false` 时按字面量转义（`regex::escape`）。
+    /// - `case_sensitive == false` 时忽略大小写（`(?i:...)`）。
+    pub fn with_options(
+        query: &str,
+        use_regex: bool,
+        case_sensitive: bool,
+    ) -> Result<Self, String> {
+        let base = if use_regex {
+            Cow::Borrowed(query)
+        } else {
+            Cow::Owned(regex::escape(query))
+        };
+        // `alacritty_terminal::RegexSearch::new` 默认启用 smart-case（全小写自动忽略大小写），
+        // 因此显式使用 `(?-i:...)` / `(?i:...)` 锁定大小写语义。
+        let pattern = if case_sensitive {
+            format!("(?-i:{base})")
+        } else {
+            format!("(?i:{base})")
+        };
+        let search = RegexSearch::new(&pattern).map_err(|err| err.to_string())?;
+        Ok(Self {
+            search: AlacrittySearch { search },
         })
     }
 
@@ -504,26 +526,37 @@ impl Cell {
             .flags
             .intersects(Flags::ALL_UNDERLINES | Flags::INVERSE | Flags::STRIKEOUT)
     }
-}
 
-impl<'a> RenderableCells<'a> {
-    pub(super) fn new(cells: GridIterator<'a, AlacCell>) -> Self {
-        Self { cells }
+    /// Hash all visually significant attributes of the cell so row caches can
+    /// reuse shifted rows across scrolling and streaming output.
+    #[inline]
+    pub fn hash_visual<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash as _;
+        self.cell.c.hash(state);
+        hash_color(self.cell.fg, state);
+        hash_color(self.cell.bg, state);
+        self.cell.flags.bits().hash(state);
+        self.cell.zerowidth().hash(state);
+        self.cell.hyperlink().is_some().hash(state);
     }
 }
 
-impl Iterator for RenderableCells<'_> {
-    type Item = IndexedCell;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.cells.next().map(|cell| IndexedCell {
-            point: terminal_point_from_alacritty(cell.point),
-            cell: terminal_cell_from_alacritty(cell.cell),
-        })
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.cells.size_hint()
+#[inline]
+fn hash_color<H: std::hash::Hasher>(color: Color, state: &mut H) {
+    use std::hash::Hash as _;
+    match color {
+        Color::Named(named) => {
+            0u8.hash(state);
+            (named as u8).hash(state);
+        }
+        Color::Spec(rgb) => {
+            1u8.hash(state);
+            [rgb.r, rgb.g, rgb.b].hash(state);
+        }
+        Color::Indexed(index) => {
+            2u8.hash(state);
+            index.hash(state);
+        }
     }
 }
 
@@ -793,10 +826,12 @@ pub(super) fn make_content(term: &Term<ZedListener>, last_content: &mut Content)
             .take_while(|cell| cell.point.line >= bottom_line)
             .any(|cell| cell.cell.character() != ' ');
 
+    let history_size = term.history_size();
     Content {
         cells,
         mode: terminal_modes_from_alacritty(content.mode),
         display_offset: content.display_offset,
+        history_size,
         selection_text,
         selection: content
             .selection
@@ -805,16 +840,10 @@ pub(super) fn make_content(term: &Term<ZedListener>, last_content: &mut Content)
         cursor_char: term.grid()[content.cursor.point].c,
         terminal_bounds: last_content.terminal_bounds,
         last_hovered_word: last_content.last_hovered_word.clone(),
-        scrolled_to_top: content.display_offset == term.history_size(),
+        scrolled_to_top: content.display_offset == history_size,
         scrolled_to_bottom: content.display_offset == 0,
         bottom_row_occupied,
     }
-}
-
-pub(super) fn content_text(term: &Term<ZedListener>) -> String {
-    let start = AlacPoint::new(term.topmost_line(), Column(0));
-    let end = AlacPoint::new(term.bottommost_line(), term.last_column());
-    term.bounds_to_string(start, end)
 }
 
 /// Compute an absolute history scroll using the grid's current history and viewport.
@@ -840,28 +869,6 @@ pub(super) fn full_content_range(term: &Term<ZedListener>) -> Range {
     let start = AlacPoint::new(term.topmost_line(), Column(0));
     let end = AlacPoint::new(term.bottommost_line(), term.last_column());
     Range::from_alacritty(start..=end)
-}
-
-pub(super) fn last_non_empty_lines(term: &Term<ZedListener>, line_count: usize) -> Vec<String> {
-    let grid = term.grid();
-    let mut lines = Vec::new();
-
-    let mut current_line = grid.bottommost_line().0;
-    let topmost_line = grid.topmost_line().0;
-
-    while current_line >= topmost_line && lines.len() < line_count {
-        let (logical_line_start, logical_line) =
-            logical_line_for_row(grid, current_line, topmost_line);
-
-        if let Some(line) = process_line(logical_line) {
-            lines.push(line);
-        }
-
-        current_line = logical_line_start - 1;
-    }
-
-    lines.reverse();
-    lines
 }
 
 pub(super) fn update_vi_cursor_for_scroll(term: &mut Term<ZedListener>, scroll: Scroll) {
@@ -906,44 +913,6 @@ pub(super) fn find_from_terminal_point(
     hyperlinks::find_from_grid_point(term, point, regex_searches, path_style)
 }
 
-fn logical_line_for_row(grid: &Grid<AlacCell>, current: i32, topmost: i32) -> (i32, String) {
-    let start = find_logical_line_start(grid, current, topmost);
-    let mut line = String::new();
-    for row in start..=current {
-        line.push_str(&row_to_string(&grid[Line(row)]));
-    }
-    (start, line)
-}
-
-fn find_logical_line_start(grid: &Grid<AlacCell>, current: i32, topmost: i32) -> i32 {
-    let mut line_start = current;
-    while line_start > topmost {
-        let previous_line = Line(line_start - 1);
-        let last_cell = &grid[previous_line][Column(grid.columns() - 1)];
-        if !last_cell.flags.contains(Flags::WRAPLINE) {
-            break;
-        }
-        line_start -= 1;
-    }
-    line_start
-}
-
-fn row_to_string(row: &Row<AlacCell>) -> String {
-    row[..Column(row.len())]
-        .iter()
-        .map(|cell| cell.c)
-        .collect::<String>()
-}
-
-fn process_line(line: String) -> Option<String> {
-    let trimmed = line.trim_end().to_string();
-    if !trimmed.is_empty() {
-        Some(trimmed)
-    } else {
-        None
-    }
-}
-
 pub(super) fn search_matches(term: &AlacrittyTerm, searcher: Search) -> Vec<Range> {
     let mut searcher = searcher.into_alacritty();
     all_search_matches(term, &mut searcher)
@@ -965,6 +934,12 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    fn content_text(term: &Term<ZedListener>) -> String {
+        let start = AlacPoint::new(term.topmost_line(), Column(0));
+        let end = AlacPoint::new(term.bottommost_line(), term.last_column());
+        term.bounds_to_string(start, end)
+    }
 
     #[test]
     fn terminal_hyperlink_from_alacritty_keeps_alacritty_storage() {
@@ -1121,5 +1096,39 @@ mod tests {
         assert_eq!(term.grid().display_offset(), 0);
         parser.advance(&mut *term, b"\x1b[?1049h");
         assert!(history_scroll(&term, 0).is_none());
+    }
+
+    #[test]
+    fn search_with_options_supports_literal_case_sensitivity_and_regex() {
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+        let (sender, _receiver) = futures::channel::mpsc::unbounded();
+        let term = new_term(
+            &AlacrittyTermConfig::default(),
+            TerminalBounds::default(),
+            sender,
+        );
+        let mut term = term.lock();
+        let mut parser = Processor::<StdSyncHandler>::new();
+        parser.advance(&mut *term, b"Hello [foo] world\r\nhello [FOO] 123\r\n");
+
+        // Literal, case-insensitive matches both `[foo]` and `[FOO]`.
+        let literal_ci = Search::with_options("[foo]", false, false).unwrap();
+        let matches = search_matches(&term, literal_ci);
+        assert_eq!(matches.len(), 2);
+
+        // Literal, case-sensitive matches only `[foo]`.
+        let literal_cs = Search::with_options("[foo]", false, true).unwrap();
+        let matches = search_matches(&term, literal_cs);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].start().line, 0);
+
+        // Regex, case-sensitive matches `123`.
+        let regex_cs = Search::with_options(r"\d{3}", true, true).unwrap();
+        let matches = search_matches(&term, regex_cs);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].start().line, 1);
+
+        // Invalid regex returns an error instead of panicking.
+        assert!(Search::with_options("(unclosed", true, false).is_err());
     }
 }

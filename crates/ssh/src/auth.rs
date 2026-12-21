@@ -1,25 +1,36 @@
 //! 认证:按 OpenSSH 的习惯**依次尝试**,任一成功即停。
 //!
-//! 顺序 = ssh-agent → 私钥文件 → 密码。为什么是这个顺序:
-//! - agent 在前,因为它通常装着用户最好用的那把钥匙(也可能是硬件令牌,私钥根本拿不到);
-//! - 私钥文件次之,够用且不需要用户干预;
-//! - 密码最后,因为它必须由用户输入,是成本最高的一种。
+//! 顺序 = 已解锁私钥缓存 → ssh-agent → 私钥文件（支持加密私钥口令弹窗）→ 密码 →
+//! `keyboard-interactive`（PAM / 堡垒机 / 2FA OTP）。
 //!
-//! 每一步失败都**继续往下试**(SSH 的认证本身就是「多种方法来回试」的协议:
-//! 服务端会在失败回复里告诉客户端还允许哪些方法)。全部失败才报
-//! [`SshError::Auth`],并把「试过什么」带上 —— 这是用户排查的唯一线索。
+//! 每一步失败都**继续往下试**，全部失败才报 [`SshError::Auth`]，并把「试过什么」带上。
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use russh::client;
+use futures::channel::oneshot;
+use russh::client::{self, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::client::{AgentClient, AgentStream};
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, load_secret_key};
+use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, load_secret_key};
 
 use crate::error::SshError;
 use crate::handler::ClientHandler;
 use crate::params::{SshAuth, SshParams};
 use crate::session::EventSink;
+
+/// 等待用户完成认证交互（私钥口令 / keyboard-interactive）的超时上限。
+pub const AUTH_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 加密私钥允许连续输入错误口令的最大次数。
+const MAX_PASSPHRASE_ATTEMPTS: usize = 3;
+
+/// `keyboard-interactive` 最多交互轮数（防止异常服务端无限循环）。
+const MAX_KBD_INTERACTIVE_ROUNDS: usize = 16;
+
+/// 同一会话在内存中共享的已解锁私钥缓存（用于 SFTP 懒连接复用，不落盘）。
+pub(crate) type UnlockedKeys = Arc<Mutex<Vec<Arc<PrivateKey>>>>;
 
 /// agent 客户端擦掉具体传输类型后的形态(Unix 走 unix socket,Windows 走命名管道 / Pageant)。
 type Agent = AgentClient<Box<dyn AgentStream + Send + Unpin>>;
@@ -27,11 +38,135 @@ type Agent = AgentClient<Box<dyn AgentStream + Send + Unpin>>;
 /// 默认私钥文件名(按尝试顺序)。与 OpenSSH 一样只认这三种现代算法。
 const DEFAULT_KEY_NAMES: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
 
+/// `keyboard-interactive` 单条提示项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyboardInteractiveChallenge {
+    /// 服务端返回的提示文本（如 `Password:`、`Verification code:`）。
+    pub prompt: String,
+    /// `true` 明文回显，`false` 需遮罩输入（密码/一次性验证码）。
+    pub echo: bool,
+}
+
+/// 交互式认证请求类型。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthPromptKind {
+    /// 加密私钥需要输入口令解锁。
+    KeyPassphrase {
+        key_name: String,
+        key_path: PathBuf,
+        /// 上一次口令解锁失败时的错误提示。
+        error: Option<String>,
+    },
+    /// RFC 4256 `keyboard-interactive` 质询（堡垒机、PAM、2FA/OTP）。
+    KeyboardInteractive {
+        name: String,
+        instructions: String,
+        prompts: Vec<KeyboardInteractiveChallenge>,
+    },
+}
+
+/// 用户对 [`AuthPrompt`] 的响应。
+#[derive(Clone)]
+pub enum AuthPromptResponse {
+    /// 提交输入值（私钥口令为单元素 `vec![passphrase]`；keyboard-interactive 与 `prompts` 一一对应）。
+    Submit(Vec<String>),
+    /// 用户取消本次认证提示。
+    Cancel,
+}
+
+impl fmt::Debug for AuthPromptResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Submit(values) => f
+                .debug_tuple("Submit")
+                .field(&format!("[REDACTED x {}]", values.len()))
+                .finish(),
+            Self::Cancel => f.write_str("Cancel"),
+        }
+    }
+}
+
+/// 需要宿主弹窗处理的交互式认证请求。
+///
+/// 认证线程在等待回答（最多 [`AUTH_PROMPT_TIMEOUT`]），宿主弹窗收集输入后调用
+/// [`Self::respond`]。
+#[derive(Clone)]
+pub struct AuthPrompt {
+    pub user: String,
+    pub host: String,
+    pub port: u16,
+    pub kind: AuthPromptKind,
+    responses: Arc<AuthResponseSlot>,
+}
+
+struct AuthResponseSlot {
+    sender: Mutex<Option<oneshot::Sender<AuthPromptResponse>>>,
+}
+
+impl AuthPrompt {
+    pub(crate) fn new(
+        user: String,
+        host: String,
+        port: u16,
+        kind: AuthPromptKind,
+    ) -> (Self, oneshot::Receiver<AuthPromptResponse>) {
+        let (sender, receiver) = oneshot::channel();
+        let prompt = Self {
+            user,
+            host,
+            port,
+            kind,
+            responses: Arc::new(AuthResponseSlot {
+                sender: Mutex::new(Some(sender)),
+            }),
+        };
+        (prompt, receiver)
+    }
+
+    /// 回答本次认证请求。只有第一次调用生效。
+    pub fn respond(&self, response: AuthPromptResponse) {
+        let sender = self
+            .responses
+            .sender
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(sender) = sender {
+            let _ = sender.send(response);
+        }
+    }
+
+    /// 端点描述（`user@host:port`）。
+    pub fn endpoint(&self) -> String {
+        format!("{}@{}:{}", self.user, self.host, self.port)
+    }
+}
+
+impl fmt::Debug for AuthPrompt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthPrompt")
+            .field("user", &self.user)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+impl PartialEq for AuthPrompt {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.responses, &other.responses)
+    }
+}
+
+impl Eq for AuthPrompt {}
+
 /// 完成认证;失败时返回带上下文的 [`SshError::Auth`]。
 pub(crate) async fn authenticate(
     handle: &mut client::Handle<ClientHandler>,
     params: &SshParams,
     events: &EventSink,
+    unlocked_keys: Option<&UnlockedKeys>,
 ) -> Result<(), SshError> {
     // RSA 需要协商哈希算法(服务端可能只认 rsa-sha2-*);非 RSA 密钥会忽略它。
     let rsa_hash: Option<HashAlg> = handle.best_supported_rsa_hash().await?.flatten();
@@ -39,10 +174,25 @@ pub(crate) async fn authenticate(
     let mut tried: Vec<String> = Vec::new();
     let mut reason = String::new();
 
+    if let Some(cache) = unlocked_keys
+        && try_unlocked_keys(handle, params, rsa_hash, cache, &mut tried).await?
+    {
+        return Ok(());
+    }
     if try_agent(handle, params, rsa_hash, events, &mut tried, &mut reason).await? {
         return Ok(());
     }
-    if try_key_files(handle, params, rsa_hash, events, &mut tried, &mut reason).await? {
+    if try_key_files(
+        handle,
+        params,
+        rsa_hash,
+        events,
+        unlocked_keys,
+        &mut tried,
+        &mut reason,
+    )
+    .await?
+    {
         return Ok(());
     }
     if let SshAuth::Password(password) = &params.auth {
@@ -57,6 +207,11 @@ pub(crate) async fn authenticate(
         }
         reason = "服务端拒绝了密码".to_string();
     }
+    if events.is_interactive()
+        && try_keyboard_interactive(handle, params, events, &mut tried, &mut reason).await?
+    {
+        return Ok(());
+    }
 
     if tried.is_empty() {
         reason = "没有可用的认证方式(没找到 ssh-agent、没找到私钥文件、也没提供密码)".to_string();
@@ -65,6 +220,30 @@ pub(crate) async fn authenticate(
         tried: tried.join("、"),
         reason,
     })
+}
+
+/// 尝试复用同会话在内存中已解锁的私钥（主要服务于懒连接的 SFTP 通道）。
+async fn try_unlocked_keys(
+    handle: &mut client::Handle<ClientHandler>,
+    params: &SshParams,
+    rsa_hash: Option<HashAlg>,
+    cache: &UnlockedKeys,
+    tried: &mut Vec<String>,
+) -> Result<bool, SshError> {
+    let keys: Vec<Arc<PrivateKey>> = cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    for key in keys {
+        tried.push("cached-key".to_string());
+        let result = handle
+            .authenticate_publickey(&params.user, PrivateKeyWithHashAlg::new(key, rsa_hash))
+            .await?;
+        if result.success() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// 用 ssh-agent 里的身份认证;成功返回 `true`。
@@ -123,40 +302,63 @@ async fn try_agent(
     Ok(false)
 }
 
-/// 用私钥文件认证;成功返回 `true`。
+/// 用私钥文件认证（支持无口令私钥与加密私钥弹窗解锁）；成功返回 `true`。
 ///
-/// `Err` 同上:只在传输层出问题时返回。
+/// `Err` 同上:只在传输层或交互中断/超时时返回。
 async fn try_key_files(
     handle: &mut client::Handle<ClientHandler>,
     params: &SshParams,
     rsa_hash: Option<HashAlg>,
     events: &EventSink,
+    unlocked_keys: Option<&UnlockedKeys>,
     tried: &mut Vec<String>,
     reason: &mut String,
 ) -> Result<bool, SshError> {
-    for path in key_paths(params) {
-        // 没有口令的密钥才直接可用;加密的私钥需要用户给 passphrase,留待以后支持。
+    for (path, is_explicit) in key_paths(params) {
+        let name = key_display_name(&path);
         let key = match load_secret_key(&path, None) {
-            Ok(key) => key,
+            Ok(key) => Arc::new(key),
+            Err(error) if is_encrypted_key_error(&error) => {
+                let should_prompt = events.is_interactive()
+                    && (is_explicit || matches!(params.auth, SshAuth::KeysOnly));
+                if !should_prompt {
+                    log::debug!("跳过需口令的默认私钥 {}", path.display());
+                    continue;
+                }
+                match prompt_and_unlock_key(params, &path, &name, events).await? {
+                    Some(key) => Arc::new(key),
+                    None => {
+                        tried.push(format!("key:{name}"));
+                        *reason = format!("未能解锁加密私钥 {name}");
+                        continue;
+                    }
+                }
+            }
             Err(error) => {
                 log::debug!("装载私钥 {} 失败:{error}", path.display());
+                if is_explicit {
+                    tried.push(format!("key:{name}"));
+                    *reason = format!("无法读取私钥文件 {name}（{error}）");
+                }
                 continue;
             }
         };
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
 
         events.status(format!("正在用私钥 {name} 认证 …"));
         tried.push(format!("key:{name}"));
         let result = handle
             .authenticate_publickey(
                 &params.user,
-                PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash),
+                PrivateKeyWithHashAlg::new(key.clone(), rsa_hash),
             )
             .await?;
         if result.success() {
+            if let Some(cache) = unlocked_keys {
+                cache
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(key);
+            }
             return Ok(true);
         }
         *reason = format!("私钥 {name} 被拒绝(对应的公钥可能没装到对端)");
@@ -164,18 +366,195 @@ async fn try_key_files(
     Ok(false)
 }
 
-/// 要尝试的私钥文件:先是用户显式给的,再是 `~/.ssh` 下的默认名(存在的才列)。
-fn key_paths(params: &SshParams) -> Vec<PathBuf> {
-    let mut paths = params.key_files.clone();
-    if let Some(ssh_dir) = dirs::home_dir().map(|home| home.join(".ssh")) {
+async fn prompt_and_unlock_key(
+    params: &SshParams,
+    path: &Path,
+    key_name: &str,
+    events: &EventSink,
+) -> Result<Option<PrivateKey>, SshError> {
+    let mut last_error: Option<String> = None;
+    for _ in 0..MAX_PASSPHRASE_ATTEMPTS {
+        events.status(format!("等待输入私钥 {key_name} 的口令 …"));
+        let response = ask_auth_prompt(
+            params,
+            AuthPromptKind::KeyPassphrase {
+                key_name: key_name.to_string(),
+                key_path: path.to_path_buf(),
+                error: last_error.clone(),
+            },
+            events,
+        )
+        .await?;
+        let AuthPromptResponse::Submit(values) = response else {
+            return Ok(None);
+        };
+        let passphrase = values.into_iter().next().unwrap_or_default();
+        match load_secret_key(path, Some(&passphrase)) {
+            Ok(key) => return Ok(Some(key)),
+            Err(error) => {
+                log::debug!("使用口令解锁私钥 {} 失败:{error}", path.display());
+                last_error = Some("口令不正确或私钥无法解密，请重试".to_string());
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// RFC 4256 `keyboard-interactive` 认证（PAM / 堡垒机 / 2FA OTP）。
+async fn try_keyboard_interactive(
+    handle: &mut client::Handle<ClientHandler>,
+    params: &SshParams,
+    events: &EventSink,
+    tried: &mut Vec<String>,
+    reason: &mut String,
+) -> Result<bool, SshError> {
+    let mut response = handle
+        .authenticate_keyboard_interactive_start(&params.user, None)
+        .await?;
+    let mut prompted = false;
+
+    for _ in 0..MAX_KBD_INTERACTIVE_ROUNDS {
+        match response {
+            KeyboardInteractiveAuthResponse::Success => return Ok(true),
+            KeyboardInteractiveAuthResponse::Failure { .. } => {
+                if prompted {
+                    *reason = "交互式认证未通过".to_string();
+                }
+                return Ok(false);
+            }
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => {
+                if !prompted {
+                    prompted = true;
+                    tried.push("keyboard-interactive".to_string());
+                }
+                if prompts.is_empty() {
+                    if !instructions.trim().is_empty() {
+                        events.status(instructions.trim().to_string());
+                    }
+                    response = handle
+                        .authenticate_keyboard_interactive_respond(Vec::new())
+                        .await?;
+                    continue;
+                }
+
+                events.status("正在等待交互式认证输入 …");
+                let prompt_count = prompts.len();
+                let challenges = prompts
+                    .into_iter()
+                    .map(|item| KeyboardInteractiveChallenge {
+                        prompt: item.prompt,
+                        echo: item.echo,
+                    })
+                    .collect();
+
+                let answer = ask_auth_prompt(
+                    params,
+                    AuthPromptKind::KeyboardInteractive {
+                        name,
+                        instructions,
+                        prompts: challenges,
+                    },
+                    events,
+                )
+                .await?;
+
+                match answer {
+                    AuthPromptResponse::Submit(mut values) => {
+                        values.resize_with(prompt_count, String::new);
+                        response = handle
+                            .authenticate_keyboard_interactive_respond(values)
+                            .await?;
+                    }
+                    AuthPromptResponse::Cancel => {
+                        *reason = "已取消交互式认证".to_string();
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+
+    *reason = "交互式认证轮数过多，已终止".to_string();
+    Ok(false)
+}
+
+async fn ask_auth_prompt(
+    params: &SshParams,
+    kind: AuthPromptKind,
+    events: &EventSink,
+) -> Result<AuthPromptResponse, SshError> {
+    let (prompt, receiver) =
+        AuthPrompt::new(params.user.clone(), params.host.clone(), params.port, kind);
+    events.auth_prompt(prompt);
+
+    match tokio::time::timeout(AUTH_PROMPT_TIMEOUT, receiver).await {
+        Ok(Ok(response)) => Ok(response),
+        Ok(Err(_)) => Ok(AuthPromptResponse::Cancel),
+        Err(_) => Err(SshError::Auth {
+            tried: "交互式认证".to_string(),
+            reason: format!(
+                "等待认证输入超过 {} 秒，已放弃连接",
+                AUTH_PROMPT_TIMEOUT.as_secs()
+            ),
+        }),
+    }
+}
+
+fn is_encrypted_key_error(error: &russh::keys::Error) -> bool {
+    matches!(
+        error,
+        russh::keys::Error::KeyIsEncrypted
+            | russh::keys::Error::SshKey(russh::keys::ssh_key::Error::Encrypted)
+    )
+}
+
+fn key_display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// 要尝试的私钥文件 `(路径, 是否由用户显式指定)`:
+/// 先是用户显式给的（自动展开前导 `~`）,再是 `~/.ssh` 下的默认名(存在的才列)。
+fn key_paths(params: &SshParams) -> Vec<(PathBuf, bool)> {
+    let home = dirs::home_dir();
+    let mut paths: Vec<(PathBuf, bool)> = params
+        .key_files
+        .iter()
+        .map(|path| (expand_tilde_path(path, home.as_deref()), true))
+        .collect();
+    if let Some(ssh_dir) = home.map(|home| home.join(".ssh")) {
         for name in DEFAULT_KEY_NAMES {
             let path = ssh_dir.join(name);
-            if path.is_file() && !paths.contains(&path) {
-                paths.push(path);
+            if path.is_file() && !paths.iter().any(|(existing, _)| existing == &path) {
+                paths.push((path, false));
             }
         }
     }
     paths
+}
+
+fn expand_tilde_path(path: &Path, home: Option<&Path>) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let trimmed = raw.trim();
+    if let Some(home) = home {
+        if trimmed == "~" {
+            return home.to_path_buf();
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix(r"~\"))
+        {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
 }
 
 /// 连接本机的 ssh-agent。

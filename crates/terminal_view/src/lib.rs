@@ -9,15 +9,18 @@
 //! - IME 组合文本状态
 //! - 高性能网格渲染（批量文本 / 背景矩形 / 块字符 / 光标 / 高亮）
 
+mod completion_bridge;
 mod contrast;
 mod scrollbar;
+mod search_bar;
 mod suggestion_popup;
 
 pub use completion::candidate as completion_types;
+use completion::controller as completion_controller;
 pub use completion::{
     SuggestionSettings, service as completion_service, suggestions::Suggestions as SuggestionModel,
 };
-use completion::{controller as completion_controller, prompt_input};
+use completion_bridge::{local_suggestions_supported, prompt_line_snapshot, suggestion_policy};
 pub mod terminal_element;
 
 use std::{cell::Cell, ops::Range as StdRange, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
@@ -28,8 +31,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, rgb,
 };
 use terminal::{
-    Event as TerminalEvent, HostKeyPrompt, LaunchOptions, Modes, SshFs, Terminal, TerminalBounds,
-    TerminalBuilder, TerminalTarget,
+    AuthPrompt, Event as TerminalEvent, HostKeyPrompt, LaunchOptions, Modes, SshFs, Terminal,
+    TerminalBounds, TerminalBuilder, TerminalTarget,
 };
 
 use crate::terminal_element::{TerminalElement, TerminalRenderSettings};
@@ -42,17 +45,8 @@ pub use crate::terminal_element::TerminalRenderSettings as RenderSettings;
 /// 不能在这里阻塞等待；也不能直接放弃 —— 不回答的话连接要等超时。
 pub type HostKeyPromptHandler = Arc<dyn Fn(&HostKeyPrompt, &mut App) + Send + Sync + 'static>;
 
-struct GpuiCompletionExecutor(gpui::BackgroundExecutor);
-
-impl completion_service::CompletionExecutor for GpuiCompletionExecutor {
-    fn spawn_blocking(&self, work: Box<dyn FnOnce() + Send + 'static>) {
-        self.0.spawn(async move { work() }).detach();
-    }
-
-    fn timer(&self, duration: Duration) -> futures::future::BoxFuture<'static, ()> {
-        Box::pin(self.0.timer(duration))
-    }
-}
+/// 交互式 SSH 认证（加密私钥口令 / `keyboard-interactive`）的回调。
+pub type AuthPromptHandler = Arc<dyn Fn(&AuthPrompt, &mut App) + Send + Sync + 'static>;
 
 /// 实现 [`gpui::Focusable`]：让应用层能直接聚焦 / 判断某个会话的焦点状态
 /// （焦点策略由应用层掌握，见 `AppRoot::on_background_mouse_down`）。
@@ -110,8 +104,11 @@ pub struct TerminalView {
     recovery_task: gpui::Task<()>,
     grid_cache: std::cell::RefCell<terminal_element::GridCache>,
     scrollbar_target: std::rc::Rc<std::cell::Cell<Option<usize>>>,
+    search: search_bar::TerminalSearch,
     /// 主机密钥确认的回调（仅远端会话有）。
     host_key_prompt: Option<HostKeyPromptHandler>,
+    /// 交互式认证（私钥口令 / keyboard-interactive）回调（仅远端会话有）。
+    auth_prompt: Option<AuthPromptHandler>,
     launch_options: LaunchOptions,
 }
 
@@ -259,7 +256,9 @@ impl TerminalView {
             recovery_task: gpui::Task::ready(()),
             grid_cache: Default::default(),
             scrollbar_target: Default::default(),
+            search: Default::default(),
             host_key_prompt: host_key,
+            auth_prompt: None,
             launch_options,
         }
     }
@@ -271,6 +270,11 @@ impl TerminalView {
     ) {
         self.completion.cancel();
         self.completion.model.service = Some(service);
+    }
+
+    /// 注册交互式认证（私钥口令 / `keyboard-interactive`）弹窗回调。
+    pub fn set_auth_prompt_handler(&mut self, handler: AuthPromptHandler) {
+        self.auth_prompt = Some(handler);
     }
 
     /// Reconnect an SSH pane while keeping the same view and scrollback.
@@ -372,7 +376,11 @@ impl TerminalView {
                 }
                 cx.notify();
             }
-            TerminalEvent::Wakeup | TerminalEvent::SelectionsChanged => cx.notify(),
+            TerminalEvent::Wakeup => {
+                self.refresh_search_on_wakeup(cx);
+                cx.notify();
+            }
+            TerminalEvent::SelectionsChanged => cx.notify(),
             TerminalEvent::TitleChanged | TerminalEvent::BreadcrumbsChanged => {
                 if let Some(terminal) = &self.terminal {
                     terminal.read_with(cx, |terminal, _| {
@@ -406,6 +414,14 @@ impl TerminalView {
                 // 首次连接某台主机：交给应用弹窗（握手线程在等回答）。
                 if let Some(handler) = &self.host_key_prompt {
                     handler(prompt, cx);
+                }
+            }
+            TerminalEvent::AuthPrompt(prompt) => {
+                // 加密私钥口令或 keyboard-interactive 质询：交给应用弹窗。
+                if let Some(handler) = &self.auth_prompt {
+                    handler(prompt, cx);
+                } else {
+                    prompt.respond(terminal::AuthPromptResponse::Cancel);
                 }
             }
             _ => {}
@@ -568,146 +584,8 @@ impl TerminalView {
         self.scroll_action(cx, b"\x1b[1;2B", |terminal| terminal.scroll_line_down());
     }
 
-    fn schedule_suggestions(&mut self, manual: bool, cx: &mut gpui::Context<Self>) {
-        if !self.completion.begin(manual) {
-            return;
-        }
-        self.suggestion_scroll.scroll_to_item(
-            self.completion.model.selected,
-            gpui::ScrollStrategy::Nearest,
-        );
-        cx.notify();
-        let generation = self.completion.generation();
-        self.completion.set_task(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(if manual {
-                    Duration::ZERO
-                } else {
-                    Duration::from_millis(100)
-                })
-                .await;
-            let Ok(request) = this.update(cx, |this, cx| {
-                if !this.focused
-                    || this.ime_state.is_some()
-                    || this.completion.generation() != generation
-                {
-                    return None;
-                }
-                cx.notify();
-                let backend = if this.remote {
-                    completion_service::Backend::Remote(this.remote_fs(cx)?)
-                } else {
-                    completion_service::Backend::Local
-                };
-                this.completion.request(manual, backend)
-            }) else {
-                return;
-            };
-            let Some(request) = request else {
-                let _ = this.update(cx, |this, cx| {
-                    this.completion.finish(generation);
-                    cx.notify();
-                });
-                return;
-            };
-            let executor: Arc<dyn completion_service::CompletionExecutor> =
-                Arc::new(GpuiCompletionExecutor(cx.background_executor().clone()));
-            let Some(response) = request.resolve(executor).await else {
-                let _ = this.update(cx, |this, cx| {
-                    this.completion.finish(generation);
-                    cx.notify();
-                });
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.focused && this.ime_state.is_none() && this.completion.apply(response) {
-                    this.suggestion_scroll.scroll_to_item(
-                        this.completion.model.selected,
-                        gpui::ScrollStrategy::Nearest,
-                    );
-                    cx.notify();
-                }
-            });
-        }));
-    }
-
-    fn request_input_recovery(&mut self, cx: &mut gpui::Context<Self>) {
-        let generation = self
-            .terminal
-            .as_ref()
-            .map_or(0, |terminal| terminal.read(cx).content_generation());
-        if self.completion.request_recovery(generation) {
-            self.wake_after_input_recovery(cx);
-        }
-    }
-    fn wake_after_input_recovery(&mut self, cx: &mut gpui::Context<Self>) {
-        self.recovery_task = cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(prompt_input::RECOVERY_DELAY)
-                .await;
-            let _ = this.update(cx, |_, cx| cx.notify());
-        });
-    }
-    fn recover_input(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
-        if !self.completion.recovery_due() || self.ime_state.is_some() {
-            return;
-        }
-        let Some(terminal) = &self.terminal else {
-            return;
-        };
-        terminal.update(cx, |terminal, cx| terminal.sync(window, cx));
-        let terminal = terminal.read(cx);
-        if terminal.vi_mode_enabled()
-            || terminal
-                .last_content()
-                .mode
-                .intersects(Modes::ALT_SCREEN | Modes::MOUSE_MODE)
-        {
-            return;
-        }
-        let snapshot = prompt_line_snapshot(terminal.last_content());
-        if self
-            .completion
-            .recover_input(&snapshot, terminal.content_generation())
-            && self.completion.take_recovery_trigger()
-        {
-            self.schedule_suggestions(false, cx);
-        }
-    }
-    fn accept_suggestion(&mut self, cx: &mut gpui::Context<Self>) {
-        self.accept_suggestion_for_key(false, cx);
-    }
-
-    /// False leaves Enter to the normal terminal key encoding and submission path.
-    fn accept_suggestion_for_key(&mut self, enter: bool, cx: &mut gpui::Context<Self>) -> bool {
-        let snapshot = self
-            .terminal
-            .as_ref()
-            .map(|terminal| prompt_line_snapshot(terminal.read(cx).last_content()));
-        let acceptance = if enter {
-            self.completion.accept_enter(snapshot.as_ref())
-        } else {
-            self.completion.accept(snapshot.as_ref())
-        };
-        match acceptance {
-            completion_controller::Acceptance::Submit => return false,
-            completion_controller::Acceptance::Refresh => self.schedule_suggestions(true, cx),
-            completion_controller::Acceptance::Insert { bytes, retrigger } => {
-                if let Some(terminal) = &self.terminal {
-                    terminal.update(cx, |terminal, _| terminal.input(bytes.into_bytes()));
-                }
-                if retrigger {
-                    self.schedule_suggestions(true, cx);
-                }
-            }
-            completion_controller::Acceptance::None => {}
-        }
-        cx.notify();
-        true
-    }
-
     fn on_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut gpui::Context<Self>) {
-        if self.ime_state.is_some() {
+        if !self.focus_handle.is_focused(window) || self.ime_state.is_some() {
             return;
         }
         let key = e.keystroke.key.as_str();
@@ -836,9 +714,9 @@ impl TerminalView {
         }
     }
 
-    /// 该终端当前是否持有焦点（供应用层判断点击是否落在终端之外）。
+    /// 该终端（或其内嵌查找栏）当前是否持有焦点（供应用层判断点击是否落在终端之外）。
     pub fn is_focused(&self, window: &Window) -> bool {
-        self.focus_handle.is_focused(window)
+        self.focus_handle.is_focused(window) || self.search.is_focused(window)
     }
 
     /// 左键点击终端区域：聚焦，并**停止冒泡**。
@@ -925,6 +803,7 @@ impl TerminalView {
         self.subscription = None;
         self.terminal = None;
         self.completion.dismiss();
+        self.search.cancel();
         cx.notify();
     }
 
@@ -990,10 +869,7 @@ impl Render for TerminalView {
         self.focused = focused;
         let cursor_visible = self.should_show_cursor(focused, cx);
 
-        let mut root = div()
-            // 一页里可能同时有好几格终端，id 必须逐台区分
-            // （`TerminalElement` 自己不贡献 element id）。
-            .id(("terminal-view", cx.entity_id()))
+        let mut terminal_surface = div()
             .size_full()
             .p(gpui::px(TERMINAL_VIEW_PADDING))
             .relative()
@@ -1001,11 +877,10 @@ impl Render for TerminalView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
-            .bg(self.settings.colors.terminal_background);
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down));
 
         if let Some(terminal) = &self.terminal {
-            root = root.child(TerminalElement::new(
+            terminal_surface = terminal_surface.child(TerminalElement::new(
                 terminal.clone(),
                 cx.entity(),
                 self.focus_handle.clone(),
@@ -1014,14 +889,14 @@ impl Render for TerminalView {
                 self.settings.clone(),
             ));
         } else if let Some(error) = &self.error {
-            root = root.child(
+            terminal_surface = terminal_surface.child(
                 div()
                     .text_color(rgb(0xff0000))
                     .child(error.clone())
                     .into_element(),
             );
         } else {
-            root = root.child(
+            terminal_surface = terminal_surface.child(
                 div()
                     .text_color(self.settings.colors.terminal_foreground)
                     .child("正在启动终端…"),
@@ -1047,7 +922,7 @@ impl Render for TerminalView {
                 self.scrollbar_target.clone(),
             );
             let geometry = handle.clone();
-            root = root.child(
+            terminal_surface = terminal_surface.child(
                 div()
                     .absolute()
                     .inset_0()
@@ -1069,11 +944,11 @@ impl Render for TerminalView {
         }
 
         if let Some(popup) = self.render_suggestions(cx) {
-            root = root.child(popup);
+            terminal_surface = terminal_surface.child(popup);
         }
 
-        if self.remote && self.has_exited(cx) {
-            root = root.child(
+        if self.remote && self.has_exited(cx) && !self.search.is_open() {
+            terminal_surface = terminal_surface.child(
                 div().absolute().top_0().right_0().p_2().child(
                     div()
                         .id("reconnect-ssh")
@@ -1091,81 +966,19 @@ impl Render for TerminalView {
                 ),
             );
         }
+
+        let mut root = div()
+            // 一页里可能同时有好几格终端，id 必须逐台区分
+            // （`TerminalElement` 自己不贡献 element id）。
+            .id(("terminal-view", cx.entity_id()))
+            .size_full()
+            .relative()
+            .bg(self.settings.colors.terminal_background)
+            .child(terminal_surface);
+
+        if let Some(search_bar) = self.render_search_bar(cx) {
+            root = root.child(search_bar);
+        }
         root
-    }
-}
-
-// Local Bash/zsh have no integration; keep their completion UI disabled even if
-// an inherited startup file emits OSC markers. Remote sessions retain policy.
-fn local_suggestions_supported(program: &str) -> bool {
-    let name = program
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(
-        name.as_str(),
-        "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe"
-    )
-}
-
-fn prompt_line_snapshot(content: &terminal::Content) -> prompt_input::PromptLineSnapshot {
-    let cursor_line = content.cursor.point.line;
-    let cells = content
-        .cells
-        .iter()
-        .filter(|cell| cell.point.line == cursor_line)
-        .map(|cell| {
-            let mut text = String::new();
-            if !cell.is_wide_char_spacer() {
-                text.push(cell.character());
-                if let Some(chars) = cell.zerowidth() {
-                    text.extend(chars);
-                }
-            }
-            prompt_input::PromptCell {
-                column: cell.point.column,
-                text,
-                is_wide_char_spacer: cell.is_wide_char_spacer(),
-            }
-        })
-        .collect();
-    prompt_input::PromptLineSnapshot {
-        display_offset: content.display_offset,
-        cursor_line,
-        cursor_column: content.cursor.point.column,
-        columns: content.terminal_bounds.num_columns(),
-        cells,
-    }
-}
-
-fn suggestion_policy(mut settings: SuggestionSettings, supported: bool) -> SuggestionSettings {
-    settings.enabled &= supported;
-    settings
-}
-
-#[cfg(test)]
-mod local_suggestion_policy_tests {
-    use super::*;
-    #[test]
-    fn only_local_powershell_supports_suggestions() {
-        for program in ["bash", "/bin/zsh", "bash.exe", "cmd.exe"] {
-            assert!(!local_suggestions_supported(program));
-            assert!(!suggestion_policy(SuggestionSettings::default(), false).enabled);
-        }
-        for program in [
-            "pwsh",
-            "powershell.exe",
-            r"C:\Program Files\PowerShell\7\pwsh.exe",
-        ] {
-            assert!(local_suggestions_supported(program));
-        }
-        let settings = SuggestionSettings::default();
-        assert_eq!(suggestion_policy(settings, true), settings);
-        let disabled = SuggestionSettings {
-            enabled: false,
-            ..settings
-        };
-        assert!(!suggestion_policy(disabled, true).enabled);
     }
 }

@@ -37,9 +37,8 @@
       "cmd-=": "alacrterm::IncreaseFontSize",
       "cmd-shift-=": "alacrterm::IncreaseFontSize",
       "cmd--": "alacrterm::DecreaseFontSize",
-      "cmd-0": "alacrterm::ResetFontSize"
-      // 终端内查找（UI 未实现，先留占位）：
-      // "cmd-f": "alacrterm::SearchTerminal"
+      "cmd-0": "alacrterm::ResetFontSize",
+      "cmd-f": "alacrterm::SearchTerminal"
     }
   },
   {

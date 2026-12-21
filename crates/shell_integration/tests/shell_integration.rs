@@ -66,6 +66,7 @@ async fn collect_until(
                 }
                 None => panic!("意外收到主机密钥确认请求:{prompt:?}"),
             },
+            SshEvent::AuthPrompt(prompt) => panic!("意外收到认证交互请求:{prompt:?}"),
             // 「已连上」只是通知,断言靠后面的实际字节。
             SshEvent::Connected => {}
         }
