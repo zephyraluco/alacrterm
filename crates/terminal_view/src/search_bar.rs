@@ -39,6 +39,8 @@ pub(crate) struct TerminalSearch {
     match_count: usize,
     active_index: Option<usize>,
     generation: u64,
+    refresh_pending: bool,
+    refresh_again: bool,
     task: Task<()>,
 }
 
@@ -56,12 +58,31 @@ impl Default for TerminalSearch {
             match_count: 0,
             active_index: None,
             generation: 0,
+            refresh_pending: false,
+            refresh_again: false,
             task: Task::ready(()),
         }
     }
 }
 
 impl TerminalSearch {
+    fn schedule_refresh(&mut self) -> bool {
+        if !self.has_active_query() {
+            return false;
+        }
+        if self.refresh_pending {
+            self.refresh_again = true;
+            return false;
+        }
+        self.refresh_pending = true;
+        true
+    }
+
+    fn finish_search(&mut self) -> bool {
+        self.refresh_pending = false;
+        std::mem::take(&mut self.refresh_again)
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.open
     }
@@ -81,6 +102,7 @@ impl TerminalSearch {
     pub(crate) fn cancel(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.task = Task::ready(());
+        self.finish_search();
         self.open = false;
         self.error = None;
         self.match_count = 0;
@@ -157,7 +179,7 @@ impl TerminalView {
 
     /// 终端内容变化（输出或缩放）时在后台温和刷新匹配结果，不抢占用户滚动位置。
     pub(crate) fn refresh_search_on_wakeup(&mut self, cx: &mut Context<Self>) {
-        if !self.search.has_active_query() {
+        if !self.search.schedule_refresh() {
             return;
         }
         self.run_search(false, Some(WAKEUP_REFRESH_DELAY), cx);
@@ -229,6 +251,7 @@ impl TerminalView {
     }
 
     fn run_search(&mut self, activate: bool, delay: Option<Duration>, cx: &mut Context<Self>) {
+        self.search.finish_search();
         self.search.generation = self.search.generation.wrapping_add(1);
         let generation = self.search.generation;
 
@@ -270,6 +293,7 @@ impl TerminalView {
             return;
         };
 
+        self.search.refresh_pending = true;
         self.search.task = cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut cx = cx.clone();
             async move {
@@ -283,6 +307,7 @@ impl TerminalView {
                     if !this.search.open || this.search.generation != generation {
                         return;
                     }
+                    let refresh_again = this.search.finish_search();
                     let count = matches.len();
                     this.search.match_count = count;
                     let next_active = if count == 0 {
@@ -309,6 +334,9 @@ impl TerminalView {
                                 }
                             }
                         });
+                    }
+                    if refresh_again {
+                        this.refresh_search_on_wakeup(cx);
                     }
                     cx.notify();
                 });
@@ -508,6 +536,25 @@ pub(crate) fn format_match_counter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_wakeups_keep_the_first_refresh_deadline() {
+        let mut search = TerminalSearch {
+            open: true,
+            query: "log".into(),
+            ..Default::default()
+        };
+        assert!(search.schedule_refresh());
+        for _ in 0..100 {
+            assert!(!search.schedule_refresh());
+        }
+        assert!(search.finish_search());
+        assert!(search.schedule_refresh());
+        assert!(!search.finish_search());
+        assert!(search.schedule_refresh());
+        search.cancel();
+        assert!(!search.schedule_refresh());
+    }
 
     #[test]
     fn step_match_wraps_in_both_directions() {
