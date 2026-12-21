@@ -61,6 +61,19 @@ pub(crate) struct SessionsState {
     secrets: Arc<dyn SecretStore>,
 }
 
+fn sync_edited_password(
+    record: &mut SessionRecord,
+    password_unavailable: bool,
+    store: &dyn SecretStore,
+) {
+    // 编辑时未能载入已保存的密码，且用户未输入替代值，保留密钥链条目。
+    if password_unavailable && record.password.is_none() {
+        record.has_password = true;
+        return;
+    }
+    sync_record_password(record, store);
+}
+
 impl SessionsState {
     pub(crate) fn new() -> Self {
         let secrets: Arc<dyn SecretStore> = Arc::new(OsKeyringStore);
@@ -191,13 +204,14 @@ impl SessionsState {
         &mut self,
         id: u64,
         mut record: SessionRecord,
+        password_unavailable: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         if !Self::has_session(self.tree.entries(), id) {
             return false;
         }
         record.id = id;
-        sync_record_password(&mut record, self.secrets.as_ref());
+        sync_edited_password(&mut record, password_unavailable, self.secrets.as_ref());
         if !self.tree.update_record(id, &record) {
             return false;
         }
@@ -325,6 +339,36 @@ mod menu_tests {
             has_password: false,
             key_file: None,
         })
+    }
+
+    #[test]
+    fn editing_with_an_unavailable_password_preserves_the_secret_until_replaced_or_cleared() {
+        let store = MemorySecretStore::new();
+        let SessionEntry::Session(mut session) = record(7, "Dev") else {
+            unreachable!()
+        };
+        session.password = Some("original".into());
+        sync_record_password(&mut session, &store);
+
+        session.name = "Renamed".into();
+        session.has_password = false;
+        sync_edited_password(&mut session, true, &store);
+        assert!(session.has_password);
+        assert_eq!(
+            session.resolve_password(&store).as_deref(),
+            Some("original")
+        );
+
+        session.password = Some("replacement".into());
+        sync_edited_password(&mut session, true, &store);
+        assert_eq!(
+            session.resolve_password(&store).as_deref(),
+            Some("replacement")
+        );
+
+        session.has_password = false;
+        sync_edited_password(&mut session, false, &store);
+        assert!(store.is_empty());
     }
 
     #[test]

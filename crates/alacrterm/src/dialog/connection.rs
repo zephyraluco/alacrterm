@@ -26,6 +26,7 @@ pub(crate) struct ConnectionForm {
     name: Entity<InputState>,
     user: Entity<InputState>,
     password: Entity<InputState>,
+    password_unavailable: bool,
     key_file: Entity<InputState>,
 }
 
@@ -47,12 +48,14 @@ impl ConnectionForm {
             name,
             user,
             password,
+            password_unavailable: false,
             key_file,
         }
     }
 
     fn from_record(record: &SessionRecord, window: &mut Window, cx: &mut Context<AppRoot>) -> Self {
-        let form = Self::new(window, cx);
+        let mut form = Self::new(window, cx);
+        form.password_unavailable = record.has_password && record.password.is_none();
         for (input, value) in [
             (&form.host, record.host.clone()),
             (&form.port, record.port.to_string()),
@@ -101,8 +104,8 @@ impl ConnectionForm {
             user: self.trimmed(&self.user, cx),
             host: self.trimmed(&self.host, cx),
             port: self.port(cx)?,
-            password: (!password.is_empty()).then_some(password),
             has_password: false,
+            password: (!password.is_empty()).then_some(password),
             key_file: (!key_file.is_empty()).then_some(key_file),
         })
     }
@@ -171,7 +174,15 @@ impl ConnectionForm {
             .child(host_port_row)
             .child(field("名称", &self.name, cx))
             .child(field("用户名", &self.user, cx))
-            .child(field("密码", &self.password, cx))
+            .child(field(
+                if self.password_unavailable {
+                    "密码（未能读取，留空保留原密码）"
+                } else {
+                    "密码"
+                },
+                &self.password,
+                cx,
+            ))
             .child(key_file_row)
             .child(field_hint(self, cx))
             .into_any_element()
@@ -251,7 +262,9 @@ impl AppRoot {
                     let Some(record) = form_for_ok.build(cx) else {
                         return false;
                     };
-                    sessions_for_ok.update(cx, |state, cx| state.update_record(id, record, cx))
+                    sessions_for_ok.update(cx, |state, cx| {
+                        state.update_record(id, record, form_for_ok.password_unavailable, cx)
+                    })
                 })
                 .child(form.render_fields(cx))
         });
