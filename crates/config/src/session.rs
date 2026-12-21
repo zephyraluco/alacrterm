@@ -4,6 +4,7 @@
 //! 存入操作系统密钥链（Windows Credential Manager / macOS Keychain / Linux Secret Service）。
 //! 读取旧版含明文 `password` 字段的文件时会自动迁移至密钥链并重写磁盘文件以抹除明文。
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 
@@ -484,7 +485,11 @@ impl SessionTree {
     ) -> std::io::Result<()> {
         match std::fs::read_to_string(path) {
             Ok(text) => {
-                serde_json::from_str::<PersistedSessions>(&text).map_err(std::io::Error::other)?;
+                let previous = serde_json::from_str::<PersistedSessions>(&text)
+                    .map_err(std::io::Error::other)?;
+                if has_pending_migration(&previous.entries, entries) {
+                    return Err(std::io::Error::other("密钥链迁移未完成，保留原会话文件"));
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -556,6 +561,36 @@ impl SessionTree {
         }
         path
     }
+}
+
+// 仅保护磁盘上仍待迁移的旧密码。新增的内存密码不应阻止其他会话保存。
+fn has_pending_migration(previous: &[PersistedEntry], entries: &[SessionEntry]) -> bool {
+    fn collect(entries: &[PersistedEntry], ids: &mut HashSet<u64>) {
+        for entry in entries {
+            match entry {
+                PersistedEntry::Folder { children, .. } => collect(children, ids),
+                PersistedEntry::Session {
+                    id,
+                    password: Some(password),
+                    ..
+                } if !password.is_empty() => {
+                    ids.insert(*id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn pending(entries: &[SessionEntry], ids: &HashSet<u64>) -> bool {
+        entries.iter().any(|entry| match entry {
+            SessionEntry::Folder(folder) => pending(&folder.children, ids),
+            SessionEntry::Session(record) => record.password.is_some() && ids.contains(&record.id),
+        })
+    }
+
+    let mut ids = HashSet::new();
+    collect(previous, &mut ids);
+    !ids.is_empty() && pending(entries, &ids)
 }
 
 fn migrate_legacy_passwords(
@@ -718,6 +753,41 @@ mod tests {
             record.key_file.as_deref(),
             Some("/home/admin/.ssh/id_ed25519_db")
         );
+    }
+
+    #[test]
+    fn failed_migration_keeps_original_file_until_keychain_recovers() {
+        struct Offline;
+        impl SecretStore for Offline {
+            fn get(&self, _: &str) -> Result<Option<String>, String> {
+                unreachable!()
+            }
+            fn set(&self, _: &str, _: &str) -> Result<(), String> {
+                Err("offline".into())
+            }
+            fn delete(&self, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let original = r#"{"entries":[{"type":"folder","id":1,"name":"Prod","children":[
+            {"type":"session","id":2,"name":"API","user":"dev","host":"localhost","port":22,"password":"legacy"}
+        ]}]}"#;
+        std::fs::write(&path, original).unwrap();
+        let loaded = SessionTree::load_from_path_with_store(&path, &Offline);
+        assert!(SessionTree::persist_to_path(&path, &loaded.entries, &[], &[2]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        let store = MemorySecretStore::new();
+        let recovered = SessionTree::load_from_path_with_store(&path, &store);
+        SessionTree::persist_to_path(&path, &recovered.entries, &[], &[2]).unwrap();
+        assert_eq!(
+            store.get(&session_password_account(2)).unwrap().as_deref(),
+            Some("legacy")
+        );
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("legacy"));
     }
 
     #[test]
