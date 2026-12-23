@@ -19,6 +19,7 @@ pub(crate) struct SessionSummary {
     pub(crate) user: String,
     pub(crate) host: String,
     pub(crate) port: u16,
+    pub(crate) system: Option<String>,
 }
 
 impl SessionSummary {
@@ -37,9 +38,16 @@ impl SessionSummary {
                     user: record.user.clone(),
                     host: record.host.clone(),
                     port: record.port,
+                    system: record.system.clone(),
                 }),
             }
         }
+    }
+
+    pub(crate) fn system_icon(&self) -> Option<assets::system_icons::SystemIcon> {
+        self.system
+            .as_deref()
+            .and_then(assets::system_icons::SystemIcon::from_id)
     }
 
     pub(crate) fn endpoint(&self) -> String {
@@ -207,8 +215,12 @@ impl SessionsState {
         password_unavailable: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !Self::has_session(self.tree.entries(), id) {
+        let Some(existing) = self.tree.record_by_id(id) else {
             return false;
+        };
+        // 编辑名称/凭据等字段时保留已识别的系统图标；若主机或端口变了则重置以便重新探测。
+        if record.system.is_none() && existing.host == record.host && existing.port == record.port {
+            record.system = existing.system.clone();
         }
         record.id = id;
         sync_edited_password(&mut record, password_unavailable, self.secrets.as_ref());
@@ -218,6 +230,14 @@ impl SessionsState {
         self.persist();
         cx.notify();
         true
+    }
+
+    /// 记录连接探测到的远端系统标识（仅在变更时落盘并刷新 UI）。
+    pub(crate) fn set_session_system(&mut self, id: u64, system: &str, cx: &mut Context<Self>) {
+        if self.tree.set_record_system(id, system) {
+            self.persist();
+            cx.notify();
+        }
     }
 
     /// 往列表里加一条记录。
@@ -338,6 +358,7 @@ mod menu_tests {
             password: None,
             has_password: false,
             key_file: None,
+            system: None,
         })
     }
 
@@ -391,6 +412,7 @@ mod menu_tests {
                     user: "test".into(),
                     host: "example.invalid".into(),
                     port: 22,
+                    system: None,
                 },
                 SessionSummary {
                     id: 3,
@@ -399,6 +421,7 @@ mod menu_tests {
                     user: "test".into(),
                     host: "example.invalid".into(),
                     port: 22,
+                    system: None,
                 },
             ]
         );
@@ -434,6 +457,7 @@ mod menu_tests {
                     user: "test".into(),
                     host: "example.invalid".into(),
                     port: 22,
+                    system: None,
                 },
                 SessionSummary {
                     id: 2,
@@ -442,6 +466,7 @@ mod menu_tests {
                     user: "test".into(),
                     host: "example.invalid".into(),
                     port: 22,
+                    system: None,
                 },
             ]
         );

@@ -49,6 +49,33 @@ impl SystemIcon {
             })
     }
 
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::PowerShell => "powershell",
+            Self::Linux => "linux",
+            Self::Ubuntu => "ubuntu",
+            Self::Debian => "debian",
+            Self::Fedora => "fedora",
+            Self::Arch => "arch",
+            Self::OpenSuse => "opensuse",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "bash" => Some(Self::Bash),
+            "powershell" | "pwsh" => Some(Self::PowerShell),
+            "linux" => Some(Self::Linux),
+            "ubuntu" => Some(Self::Ubuntu),
+            "debian" => Some(Self::Debian),
+            "fedora" => Some(Self::Fedora),
+            "arch" | "archlinux" => Some(Self::Arch),
+            "opensuse" | "suse" => Some(Self::OpenSuse),
+            _ => None,
+        }
+    }
+
     pub fn path(self) -> &'static str {
         match self {
             Self::Bash => "icons/systems/gnubash.svg",
@@ -121,6 +148,8 @@ mod tests {
             SystemIcon::OpenSuse,
         ] {
             assert!(crate::Assets::get(icon.path()).is_some(), "{}", icon.path());
+            assert_eq!(SystemIcon::from_id(icon.id()), Some(icon));
         }
+        assert_eq!(SystemIcon::from_id("unknown"), None);
     }
 }

@@ -271,9 +271,18 @@ impl AppRoot {
         let system_monitor_sub = cx.subscribe(
             &system_monitor,
             |root: &mut Self, _, event: &system_monitor::SystemIdentified, cx| {
+                let mut identified_session = None;
                 for tab in &root.tabs {
-                    tab.update(cx, |tab, cx| {
+                    let matched = tab.update(cx, |tab, cx| {
                         tab.set_system_icon(event.target, event.icon, cx)
+                    });
+                    if matched.is_some() {
+                        identified_session = matched;
+                    }
+                }
+                if let Some(session_id) = identified_session {
+                    root.sessions.update(cx, |sessions, cx| {
+                        sessions.set_session_system(session_id, event.icon.id(), cx);
                     });
                 }
                 cx.notify();

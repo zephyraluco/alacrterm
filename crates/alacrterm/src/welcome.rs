@@ -176,14 +176,16 @@ impl AppRoot {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_session_by_id(id, window, cx);
             }))
-            .child(
-                svg()
+            .child(match session.system_icon() {
+                Some(icon) => icon.element().into_any_element(),
+                None => svg()
                     .path(IconName::Globe.path())
                     .flex_none()
                     .w(ACTION_ICON_SIZE)
                     .h(ACTION_ICON_SIZE)
-                    .text_color(muted_foreground),
-            )
+                    .text_color(muted_foreground)
+                    .into_any_element(),
+            })
             .child(
                 h_flex()
                     .flex_1()

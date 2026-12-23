@@ -521,7 +521,10 @@ impl CommandPalette {
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .child(assets::ui_icon(IconName::Globe))
+                    .child(match session.system_icon() {
+                        Some(icon) => icon.element().into_any_element(),
+                        None => assets::ui_icon(IconName::Globe).into_any_element(),
+                    })
                     .child(
                         h_flex()
                             .flex_1()
@@ -879,6 +882,7 @@ mod tests {
                 user: "deploy".into(),
                 host: "10.0.1.20".into(),
                 port: 22,
+                system: Some("ubuntu".into()),
             },
             SessionSummary {
                 id: 2,
@@ -887,6 +891,7 @@ mod tests {
                 user: "root".into(),
                 host: "172.22.1.33".into(),
                 port: 2222,
+                system: None,
             },
         ]
     }

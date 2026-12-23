@@ -46,7 +46,9 @@ impl AppRoot {
     pub(crate) fn spawn_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.spawn_session(
             SessionRequest {
+                session_id: None,
                 name: None,
+                system: None,
                 target: SessionTarget::Local(util::shell::Shell::System),
             },
             window,
@@ -84,7 +86,12 @@ impl AppRoot {
         if self.closing {
             return;
         }
-        let SessionRequest { name, target } = request;
+        let SessionRequest {
+            session_id,
+            name,
+            system,
+            target,
+        } = request;
         let target = match target {
             SessionTarget::Local(shell) => TerminalTarget::Local(shell),
             SessionTarget::Ssh {
@@ -106,7 +113,14 @@ impl AppRoot {
         };
         let view = self.new_terminal(None, target.clone(), window, cx);
         let root = cx.weak_entity();
-        let pane = cx.new(|cx| TabPane::new(view, name.map(Into::into), target, root, window, cx));
+        let metadata = TabMetadata {
+            saved_session_id: session_id,
+            initial_system_icon: system
+                .as_deref()
+                .and_then(assets::system_icons::SystemIcon::from_id),
+            name: name.map(Into::into),
+        };
+        let pane = cx.new(|cx| TabPane::new(view, metadata, target, root, window, cx));
         let handle = panel_handle(pane.clone());
         self.dock.update(cx, |area, cx| {
             area.add_panel_view(handle, DockPlacement::Center, None, window, cx);
@@ -413,9 +427,17 @@ impl AppRoot {
     }
 }
 
+pub(crate) struct TabMetadata {
+    saved_session_id: Option<u64>,
+    initial_system_icon: Option<assets::system_icons::SystemIcon>,
+    name: Option<SharedString>,
+}
+
 /// 一个标签页：一棵分屏树 + 它在 dock 里的面板。
 pub(crate) struct TabPane {
     root: WeakEntity<AppRoot>,
+    /// 来源已保存会话的稳定 ID（用于把探测到的远端系统图标写回会话记录）。
+    saved_session_id: Option<u64>,
     /// 用户填的名字；`None` = 用当前聚焦格子的终端标题。
     name: Option<SharedString>,
     /// 本页所有格子的连接目标（分屏照它再建一台，见 [`Self::split_params`]）。
@@ -441,7 +463,7 @@ pub(crate) struct TabPane {
 impl TabPane {
     pub(crate) fn new(
         view: Entity<TerminalView>,
-        name: Option<SharedString>,
+        metadata: TabMetadata,
         target: TerminalTarget,
         root: WeakEntity<AppRoot>,
         window: &mut Window,
@@ -452,11 +474,12 @@ impl TabPane {
             TerminalTarget::Local(shell) => {
                 assets::system_icons::SystemIcon::shell(&shell.program())
             }
-            TerminalTarget::Ssh(_) => Default::default(),
+            TerminalTarget::Ssh(_) => metadata.initial_system_icon.unwrap_or_default(),
         };
         Self {
             root,
-            name,
+            saved_session_id: metadata.saved_session_id,
+            name: metadata.name,
             target,
             group: None,
             panes: vec![view],
@@ -523,7 +546,7 @@ impl TabPane {
                         .filter(|(stored, _)| *stored == session)
                 })
                 .map(|(_, icon)| *icon)
-                .unwrap_or_default(),
+                .unwrap_or(self.local_system_icon),
         }
     }
 
@@ -532,15 +555,15 @@ impl TabPane {
         target: (EntityId, SessionId),
         icon: assets::system_icons::SystemIcon,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<u64> {
         self.system_icons
             .retain(|id, _| self.panes.iter().any(|pane| pane.entity_id() == *id));
-        if self.panes.iter().any(|pane| pane.entity_id() == target.0)
-            && self.system_icons.get(&target.0) != Some(&(target.1, icon))
-        {
+        let owns_pane = self.panes.iter().any(|pane| pane.entity_id() == target.0);
+        if owns_pane && self.system_icons.get(&target.0) != Some(&(target.1, icon)) {
             self.system_icons.insert(target.0, (target.1, icon));
             cx.notify();
         }
+        owns_pane.then_some(self.saved_session_id).flatten()
     }
 
     pub(crate) fn is_remote(&self) -> bool {
