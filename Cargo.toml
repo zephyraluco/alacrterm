@@ -52,7 +52,7 @@ file_manager = { path = "crates/file_manager" }
 
 # gpui-kit 1.0 起默认后端已切换至官方 crates.io 的 gpui 0.3
 gpui = "0.3"
-gpui-kit = { version = "1.0", default-features = false, features = ["gpui-pre", "component", "x11"] }
+gpui-kit = { version = "1", default-features = false, features = ["gpui-pre", "component", "x11"] }
 
 alacritty_terminal = "0.26"
 anyhow = "1.0"
