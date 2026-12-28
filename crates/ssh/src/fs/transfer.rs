@@ -758,13 +758,34 @@ async fn download_file(
     let result = result.and(flushed).and_then(|()| reporter.check());
     drop(target);
     result?;
-    if job.size.is_some_and(|size| size != received) {
+    if !download_size_matches(&job.source, job.size, received) {
         return Err(TransferFailure::local(std::io::Error::other(
             "Download size changed",
         )));
     }
     reporter.check()?;
     commit_download(staged, local, replace).map_err(TransferFailure::local)
+}
+
+// SFTP has no flag for generated files. Linux pseudo-files commonly report
+// zero or a fixed page size, so EOF is authoritative for these streams.
+fn download_size_matches(path: &str, size: Option<u64>, received: u64) -> bool {
+    matches!(size, None | Some(0))
+        || path.starts_with("/proc/")
+        || path.starts_with("/sys/")
+        || size == Some(received)
+}
+
+#[test]
+fn download_accepts_generated_files_but_rejects_short_regular_reads() {
+    assert!(download_size_matches("/proc/version", Some(0), 123));
+    assert!(download_size_matches(
+        "/sys/kernel/uevent_seqnum",
+        Some(4096),
+        8
+    ));
+    assert!(download_size_matches("unknown", None, 8));
+    assert!(!download_size_matches("ordinary", Some(10), 8));
 }
 
 fn commit_download(
