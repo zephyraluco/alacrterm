@@ -10,7 +10,8 @@ use anyhow::{Context as _, Result, bail};
 use foundation::{paths::PathStyle, shell::Shell};
 use futures::{FutureExt, StreamExt, channel::mpsc::unbounded};
 use gpui::{App, AppContext as _, Context, Task, px};
-use ssh::{SshEvent, SshSession};
+use runtime::RemoteSession as SshSession;
+use ssh::SshEvent;
 
 use crate::model::{
     CopyTemplate, LaunchOptions, SelectionPhase, Terminal, TerminalBackendEvent, TerminalBounds,

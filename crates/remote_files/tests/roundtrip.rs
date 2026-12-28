@@ -26,7 +26,7 @@ use ssh::{
 /// `examples/local_server.rs` 作为模块包进来,直接用它的常量与 `serve()`。
 ///
 /// 这样「测试用的服务端」与「手工验证用的服务端」是**同一份代码**,不会各自漂移。
-#[path = "../examples/local_server.rs"]
+#[path = "../../ssh/examples/local_server.rs"]
 mod local_server;
 
 use local_server::{BANNER, EXIT_CODE, PASSWORD, PROMPT};
@@ -428,7 +428,7 @@ async fn ask_policy_rejects_when_the_user_declines() {
 /// 所以这里顺带验证了「列出来的条目确实来自远端」。
 #[tokio::test]
 async fn filesystem_lists_the_remote_directory() {
-    use ssh::SshFs;
+    use remote_files::SshFs;
 
     let port = local_server::serve().await.expect("起本地服务端");
     let known_hosts = temp_known_hosts("fs-list");
@@ -474,7 +474,7 @@ async fn filesystem_lists_the_remote_directory() {
 /// - 收尾用 `std::fs` 直接删 —— [`SshFs`] 不提供删除远端文件的接口(本次只做读 + 上传下载)。
 #[tokio::test]
 async fn filesystem_upload_download_round_trip() {
-    use ssh::{RemoteEntry, SshFs};
+    use remote_files::{RemoteEntry, SshFs};
 
     let port = local_server::serve().await.expect("起本地服务端");
     let known_hosts = temp_known_hosts("fs-transfer");
@@ -546,7 +546,7 @@ async fn filesystem_upload_download_round_trip() {
 /// 目录上传:整棵子树都要过去(远端该建的目录要建出来)。
 #[tokio::test]
 async fn filesystem_uploads_a_directory_recursively() {
-    use ssh::SshFs;
+    use remote_files::SshFs;
 
     let port = local_server::serve().await.expect("起本地服务端");
     let known_hosts = temp_known_hosts("fs-upload-dir");
@@ -601,7 +601,7 @@ async fn filesystem_uploads_a_directory_recursively() {
 /// 别的目录(那是 `upload` 的语义)。
 #[tokio::test]
 async fn filesystem_writes_back_a_single_file() {
-    use ssh::SshFs;
+    use remote_files::SshFs;
 
     let port = local_server::serve().await.expect("起本地服务端");
     let known_hosts = temp_known_hosts("fs-write-back");
@@ -678,7 +678,7 @@ fn temp_dir(name: &str) -> PathBuf {
 /// - `remove` 走**传输**那条通道(目录要递归、可能有进度与取消)。
 #[tokio::test]
 async fn filesystem_creates_renames_and_removes() {
-    use ssh::SshFs;
+    use remote_files::SshFs;
 
     let port = local_server::serve().await.expect("起本地服务端");
     let known_hosts = temp_known_hosts("fs-edit");
@@ -773,7 +773,7 @@ async fn filesystem_creates_renames_and_removes() {
 /// 取消:请求取消之后,`Done` 要给 [`SshError::Cancelled`],而不是装作成功。
 #[tokio::test]
 async fn cancelled_transfer_reports_cancelled() {
-    use ssh::{SshError, SshFs};
+    use remote_files::{SshError, SshFs};
 
     let port = local_server::serve().await.expect("起本地服务端");
     let known_hosts = temp_known_hosts("fs-cancel");
@@ -816,8 +816,8 @@ async fn cancelled_transfer_reports_cancelled() {
 ///
 /// 顺带断言:进度里的字节数是**单调不减**的、不超过总数,文件数也不超过总数 —— 界面上的
 /// 进度条与「第 n/m 个」就靠这几条不跳。
-async fn drive(transfer: &mut ssh::Transfer) -> Result<(), ssh::SshError> {
-    use ssh::TransferEvent;
+async fn drive(transfer: &mut remote_files::Transfer) -> Result<(), ssh::SshError> {
+    use remote_files::TransferEvent;
 
     let mut last_bytes = 0;
     while let Some(event) = transfer.events.next().await {
@@ -848,7 +848,7 @@ async fn drive(transfer: &mut ssh::Transfer) -> Result<(), ssh::SshError> {
 /// [`SshFs`] 那条连接没有确认通道:未知主机必须**直接失败并说清怎么办**,不能干等。
 #[tokio::test]
 async fn filesystem_reports_when_it_has_no_prompt_channel() {
-    use ssh::SshFs;
+    use remote_files::SshFs;
     let port = local_server::serve().await.expect("起本地服务端");
     let known_hosts = temp_known_hosts("fs-ask");
 
@@ -938,7 +938,7 @@ async fn compression_algorithms_round_trip_shell_and_sftp() {
             reply.contains(&expected),
             "payload round trip failed with {algorithm:?}"
         );
-        let fs = session.fs();
+        let fs = remote_files::SshFs::from_connector(session.subsystems());
         let home = fs.home_dir().await.unwrap();
         fs.list_dir(home).await.unwrap();
         session.disconnect();
@@ -953,7 +953,7 @@ async fn completion_metadata_reads_are_bounded_and_do_not_block_browsing() {
     let mut params = SshParams::new("127.0.0.1", port, "tester").with_password(PASSWORD);
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
-    let fs = ssh::SshFs::new(params);
+    let fs = remote_files::SshFs::new(params);
     let root = known_hosts.with_extension("metadata");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(
@@ -1117,7 +1117,7 @@ async fn file_transfer_survives_closing_its_terminal_connection() {
         text.contains(PROMPT)
     })
     .await;
-    let fs = session.fs();
+    let fs = remote_files::SshFs::from_connector(session.subsystems());
     let root = std::env::temp_dir().join(format!(
         "alacrterm-transfer-owner-{}-{port}",
         std::process::id()
@@ -1320,7 +1320,7 @@ async fn closing_a_session_cancels_pending_host_preparation() {
 /// Cancellation must finish deleting the partial destination before reporting Done.
 #[tokio::test]
 async fn cancelling_active_upload_and_download_removes_partial_destinations() {
-    use ssh::{SshError, SshFs, TransferEvent};
+    use remote_files::{SshError, SshFs, TransferEvent};
     let port = local_server::serve().await.unwrap();
     let known_hosts = temp_known_hosts("fs-cancel-cleanup");
     let mut params = SshParams::new("127.0.0.1", port, "tester");
@@ -1423,7 +1423,7 @@ async fn cancelling_active_upload_and_download_removes_partial_destinations() {
 
 #[tokio::test]
 async fn failed_upload_commit_cleans_staging_without_removing_the_destination() {
-    use ssh::SshFs;
+    use remote_files::SshFs;
     let port = local_server::serve().await.unwrap();
     let known_hosts = temp_known_hosts("fs-staged-commit");
     let mut params = SshParams::new("127.0.0.1", port, "tester").with_password(PASSWORD);
@@ -1547,8 +1547,7 @@ async fn encrypted_private_key_prompts_for_passphrase_retries_and_shares_key_wit
     assert!(text.contains(PROMPT));
 
     // SFTP 懒连接应直接复用同会话在内存中已解锁的私钥，不再弹窗也不失败。
-    let home = session
-        .fs()
+    let home = remote_files::SshFs::from_connector(session.subsystems())
         .home_dir()
         .await
         .expect("SFTP 应复用已解锁私钥");

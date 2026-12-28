@@ -36,16 +36,27 @@
 //!
 //! 宿主必须在 [`HOST_KEY_TIMEOUT`] 内回答 —— 这段等待发生在握手路径上,不回答就放弃连接。
 //!
-//! ## 远端文件系统
-//!
-//! [`SshFs`](crate::SshFs) 另开一条连接走 SFTP 子系统(见 [`fs`] 模块文档里的取舍),
-//! 由 [`SshSession::fs`] 取到,用于远端目录浏览与文件上传 / 下载,以及把预览窗口里改过的
-//! 文本写回远端(见 [`SshFs::upload_one`])。它是**懒连接**:不用就不连。
-
 mod auth;
 mod compression;
 mod error;
-mod fs;
+mod subsystem;
+pub use subsystem::{SubsystemConnector, SubsystemTransport};
+
+/// A process-wide I/O pool. Session teardown cancels its own tasks only.
+pub fn io_executor() -> std::io::Result<&'static tokio::runtime::Handle> {
+    static IO: std::sync::OnceLock<std::io::Result<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    IO.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("ssh-io")
+            .worker_threads(2)
+            .build()
+    })
+    .as_ref()
+    .map(|rt| rt.handle())
+    .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))
+}
 mod handler;
 mod params;
 mod session;
@@ -61,10 +72,6 @@ pub use auth::{
     KeyboardInteractiveChallenge,
 };
 pub use error::SshError;
-pub use fs::{
-    CancelToken, RemoteEntry, RemoteMeta, SessionId, SshFs, Transfer, TransferEvent,
-    TransferProgress,
-};
 pub use handler::{HOST_KEY_TIMEOUT, HostKeyDecision, HostKeyPrompt};
 pub use params::{DEFAULT_TERM, HostKeyPolicy, SshAuth, SshParams, SshSize};
 pub use session::{SshEvent, SshExec, SshExecChannel, SshOutput, SshSession};

@@ -10,8 +10,6 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 rand = "0.10"
-sha2.workspace = true
-tempfile.workspace = true
 dirs.workspace = true
 futures.workspace = true
 log.workspace = true
@@ -20,9 +18,6 @@ thiserror.workspace = true
 # russh：纯 Rust 的 SSH 客户端。默认后端是 aws-lc-rs（要 cmake + nasm），
 # 换成 ring（只要 cc / MSVC）—— Windows 上少一层工具链依赖。
 russh.workspace = true
-# SFTP 子系统（浏览远端目录用，见 src/fs.rs）。它**不依赖 russh**：只吃一个
-# AsyncRead + AsyncWrite，所以与 russh 的版本互不牵连。
-russh-sftp.workspace = true
 tokio = { workspace = true, features = [
     "rt",
     "rt-multi-thread",
@@ -36,5 +31,6 @@ tokio = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+russh-sftp.workspace = true
 anyhow.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }

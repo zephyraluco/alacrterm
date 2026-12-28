@@ -8,9 +8,8 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, StatusCode};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::auth::UnlockedKeys;
-use crate::error::SshError;
-use crate::params::SshParams;
+use ssh::SshError;
+use ssh::SubsystemConnector;
 
 use super::{
     CHUNK, CancelToken, FsConnection, PROGRESS_STEP, TransferEvent, TransferKind, TransferProgress,
@@ -80,8 +79,7 @@ impl TransferFailure {
 /// 一次只跑一个(天然排队,不至于把链路打满);取消靠共享的 [`CancelToken`],不需要这条
 /// 被占住的通道(见模块文档)。
 pub(super) async fn serve_transfers(
-    params: SshParams,
-    unlocked_keys: UnlockedKeys,
+    connector: SubsystemConnector,
     mut requests: UnboundedReceiver<TransferRequest>,
 ) {
     let mut sftp: Option<FsConnection> = None;
@@ -91,7 +89,7 @@ pub(super) async fn serve_transfers(
             let connection = tokio::select! {
                 biased;
                 _ = request.cancel.cancelled() => Err(SshError::Cancelled),
-                result = connect(&params, &unlocked_keys, true) => result,
+                result = connect(&connector, true) => result,
             };
             match connection {
                 Ok(session) => sftp = Some(session),

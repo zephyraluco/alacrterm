@@ -22,20 +22,20 @@ use host_info::{
 };
 
 pub struct MonitorTarget {
-    pub id: (EntityId, ssh::SessionId),
+    pub id: (EntityId, remote_files::SessionId),
     pub client: ssh::SshExec,
     pub endpoint: String,
     pub directory: Option<String>,
 }
 
 pub struct SystemIdentified {
-    pub target: (EntityId, ssh::SessionId),
+    pub target: (EntityId, remote_files::SessionId),
     pub icon: SystemIcon,
 }
 impl gpui::EventEmitter<SystemIdentified> for SystemMonitor {}
 
 pub struct SystemMonitor {
-    target: Option<(EntityId, ssh::SessionId)>,
+    target: Option<(EntityId, remote_files::SessionId)>,
     remote: bool,
     snapshot: Option<Snapshot>,
     error: Option<String>,

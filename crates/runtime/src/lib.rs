@@ -26,3 +26,6 @@ pub fn launch_options(
 
 pub mod completion_source;
 pub mod process;
+
+mod connection;
+pub use connection::RemoteSession;

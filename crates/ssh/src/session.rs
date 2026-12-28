@@ -19,9 +19,9 @@ use russh::client;
 use russh::{ChannelMsg, Disconnect};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender as TokioSender, unbounded_channel};
 
-use crate::auth::{self, AuthPrompt, UnlockedKeys};
+use crate::SubsystemConnector;
+use crate::auth::{self, AuthPrompt};
 use crate::error::SshError;
-use crate::fs::SshFs;
 use crate::handler::{ClientHandler, HostKeyPrompt};
 use crate::params::{SshParams, SshSize};
 
@@ -46,7 +46,7 @@ pub enum SshEvent {
     /// 会话可用了(握手 / 认证 / 申请 PTY 与 shell 全部成功)。
     ///
     /// 只有交互式 shell 会话会发它。宿主可以放心地把同一份参数交给别的用途
-    /// (如 [`SshFs`] —— 那时主机密钥已经落地,不会卡在「没人确认」上)。
+    /// (如 SFTP —— 那时主机密钥已经落地,不会卡在「没人确认」上)。
     Connected,
     /// 会话结束。`exit_status` 是远端 shell 的退出码(拿不到就是 `None`);
     /// `reason` 只在**异常**结束时才有(连接失败 / 传输中断),正常退出为 `None`。
@@ -179,7 +179,7 @@ enum Command {
 /// 都会调,不能卡住渲染线程。
 pub struct SshSession {
     commands: TokioSender<Command>,
-    fs: SshFs,
+    connector: SubsystemConnector,
     output_budget: Arc<tokio::sync::Semaphore>,
     cancel: tokio::sync::watch::Sender<bool>,
 }
@@ -289,37 +289,20 @@ impl SshSession {
     ) -> std::io::Result<Self> {
         let (commands, receiver) = unbounded_channel();
         let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
-        let unlocked_keys: UnlockedKeys = Arc::default();
-        let fs = SshFs::new_with_unlocked_keys(params.clone(), unlocked_keys.clone());
+        let connector = SubsystemConnector::new(params.clone());
+        let channels = connector.clone();
         let sink = EventSink::new(events);
         let output_budget = sink.budget.clone();
-        let endpoint = params.endpoint();
-        std::thread::Builder::new()
-            .name(format!("ssh {endpoint}"))
-            .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => runtime,
-                    Err(error) => {
-                        sink.status(format!("无法启动 SSH 运行时:{error}"));
-                        sink.closed(None, Some(error.to_string()));
-                        return;
-                    }
-                };
-                runtime.block_on(async move {
-                    tokio::select! {
-                        biased;
-                        _ = cancelled.changed() => sink.closed(None, None),
-                        _ = run(params, launch, sink.clone(), receiver, unlocked_keys) => {}
-                    }
-                });
-            })?;
-
+        crate::io_executor()?.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancelled.changed() => sink.closed(None,None),
+                _ = run(params,launch,sink.clone(),receiver,channels)=>{}
+            }
+        });
         Ok(Self {
             commands,
-            fs,
+            connector,
             output_budget,
             cancel,
         })
@@ -350,12 +333,8 @@ impl SshSession {
         let _ = self.commands.send(Command::Disconnect);
     }
 
-    /// 这台主机上的**远端文件系统**(SFTP),给「文件管理器」浏览远端目录用。
-    ///
-    /// 返回的是同一个句柄([`SshFs`] 是 `Arc` 包着的),可以反复取、也可以长期存着;
-    /// 真正的连接要到第一次列目录时才建(见 [`crate::fs`] 模块文档)。
-    pub fn fs(&self) -> SshFs {
-        self.fs.clone()
+    pub fn subsystems(&self) -> SubsystemConnector {
+        self.connector.clone()
     }
 }
 
@@ -372,9 +351,9 @@ async fn run(
     launch: Launch,
     sink: EventSink,
     mut commands: UnboundedReceiver<Command>,
-    unlocked_keys: UnlockedKeys,
+    connector: SubsystemConnector,
 ) {
-    match run_session(&params, &launch, &sink, &mut commands, &unlocked_keys).await {
+    match run_session(&params, &launch, &sink, &mut commands, &connector).await {
         Ok(exit_status) => sink.closed(exit_status, None),
         Err(error) => {
             // 失败原因既写进事件流(界面显示),也留一份日志。
@@ -390,8 +369,9 @@ async fn run_session(
     launch: &Launch,
     sink: &EventSink,
     commands: &mut UnboundedReceiver<Command>,
-    unlocked_keys: &UnlockedKeys,
+    connector: &SubsystemConnector,
 ) -> Result<Option<u32>, SshError> {
+    let unlocked_keys = &connector.keys;
     let x11 = match launch {
         Launch::Shell(_, options) => options.x11.clone().map(crate::x11::Forwarder::session),
         Launch::Exec(_) => None,
@@ -506,11 +486,11 @@ async fn run_session(
     // 握手 / 认证 / 开通道都成功了:告诉宿主「可以用了」。
     // 宿主据此才能安全地复用这份参数去做别的事(如 SFTP 浏览 —— 那时主机密钥已经记下,
     // 否则那条连接没有确认通道、只会失败)。
+    let handle = Arc::new(handle);
+    connector.attach(&handle);
     if interactive {
         sink.connected();
     }
-
-    let handle = Arc::new(handle);
     let mut executions = tokio::task::JoinSet::new();
 
     loop {

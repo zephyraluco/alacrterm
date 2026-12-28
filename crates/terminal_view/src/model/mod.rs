@@ -37,8 +37,9 @@ use mappings::mouse::{
     scroll_report,
 };
 
+use runtime::RemoteSession as SshSession;
 use serde::{Deserialize, Serialize};
-use ssh::{SshEvent, SshSession};
+use ssh::SshEvent;
 use std::collections::{HashMap, VecDeque};
 
 use foundation::{paths::PathStyle, truncate_and_trailoff};
@@ -59,13 +60,15 @@ use thiserror::Error;
 use crate::model::backend::TerminalBackend;
 pub use crate::model::backend::TerminalTarget;
 
+pub use remote_files::{
+    CancelToken, RemoteEntry, RemoteMeta, SessionId, SshFs, Transfer, TransferEvent,
+    TransferProgress,
+};
 /// 远端会话用的类型（连接参数、主机密钥确认、远端文件系统）从 [`ssh`] crate 透出 ——
 /// 视图层与应用层不必自己依赖 `ssh`。
 pub use ssh::{
-    AUTH_PROMPT_TIMEOUT, AuthPrompt, AuthPromptKind, AuthPromptResponse, CancelToken,
-    HostKeyDecision, HostKeyPrompt, KeyboardInteractiveChallenge, RemoteEntry, RemoteMeta,
-    SessionId, SshAuth, SshError, SshExec, SshFs, SshParams, Transfer, TransferEvent,
-    TransferProgress,
+    AUTH_PROMPT_TIMEOUT, AuthPrompt, AuthPromptKind, AuthPromptResponse, HostKeyDecision,
+    HostKeyPrompt, KeyboardInteractiveChallenge, SshAuth, SshError, SshExec, SshParams,
 };
 
 use gpui::{

@@ -86,5 +86,3 @@ jobs:
         run: bash scripts/packaging/prepare_sparkle.sh
       - name: Test application and libraries
         run: cargo test --workspace --all-features --locked
-      - name: SSH unit and local-server integration tests
-        run: cargo test --locked -p ssh --lib --test roundtrip

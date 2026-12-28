@@ -16,7 +16,9 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use foundation::shell::Shell;
-use ssh::{SshFs, SshParams, SshSession, SshSize};
+use remote_files::SshFs;
+use runtime::RemoteSession as SshSession;
+use ssh::{SshParams, SshSize};
 
 use crate::model::TerminalBounds;
 use crate::model::alacritty::PtySender;

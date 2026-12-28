@@ -1,5 +1,5 @@
 //! UI-independent active transfer tracking and cancellation.
-use ssh::{CancelToken, SshFs, TransferProgress};
+use crate::{CancelToken, SshFs, TransferProgress};
 
 #[derive(Clone)]
 pub struct TransferState {

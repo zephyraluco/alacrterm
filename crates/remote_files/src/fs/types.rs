@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use futures::channel::mpsc as futures_mpsc;
 
-use crate::error::SshError;
+use ssh::SshError;
 
 /// 远端目录里的一项。
 #[derive(Debug, Clone, PartialEq, Eq)]

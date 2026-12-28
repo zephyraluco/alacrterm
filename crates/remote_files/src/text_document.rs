@@ -226,6 +226,11 @@ impl Saving {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SaveOperationId(pub u64);
 
+impl Default for SaveOperationId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl SaveOperationId {
     pub fn new() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

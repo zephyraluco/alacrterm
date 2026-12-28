@@ -1,6 +1,6 @@
 //! Optimistic conflict detection before remote write-back.
 use super::text_document::RemoteVersion;
-use ssh::SshFs;
+use crate::SshFs;
 
 pub async fn remote_matches(
     fs: SshFs,

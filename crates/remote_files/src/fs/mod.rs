@@ -1,34 +1,6 @@
-//! 远端文件系统:走 SFTP 子系统,给「文件管理器」浏览、下载、上传远端文件,也给预览窗口
-//! 「保存」把改过的文本写回远端(见 [`SshFs::upload_one`])。
-//!
-//! ## 为什么另开一条连接
-//!
-//! 不复用终端那条 SSH 连接。russh 开新通道要 `&mut Handle`,而终端那条连接一直在自己的
-//! 线程里 `select!` 搬字节 —— 把 SFTP 塞进去,要么让每次列目录都卡住键盘输入(远端慢时
-//! 能卡好几秒),要么给那条线程加一层互斥与任务调度。
-//!
-//! 单独一条把两件事彻底解耦,代价是**多一次认证**(密码会在加密信道里再送一遍)。为了不
-//! 让这个代价落到「根本没打开文件管理器」的会话上,连接是**懒的**:第一次真正要列目录时
-//! 才建,失败也只影响文件管理器,碰不到终端。
-//!
-//! ## 传输走**第二条**连接(与浏览分开)
-//!
-//! 上传 / 下载可能要跑几分钟,而浏览(列目录 / 看元数据)必须一直是即时的。两者塞进同一个
-//! worker 就意味着「传一个 2 GiB 的文件时展开任何目录都得等它传完」。所以:
-//!
-//! - **浏览 worker**(`worker`):家目录 / 列目录 / 元数据,一条一条快速伺候。
-//! - **传输 worker**(`transfer`):上传 / 下载,自己一条连接、一次跑一个传输(天然排队,
-//!   不至于把链路打满)。cancel 是**共享的原子标志**(见 [`CancelToken`])而不是消息 ⇒
-//!   取消正在跑的传输不需要那条被占住的通道。
-//!
-//! 代价是每条会话最多**两次**认证,而且两次都是懒的:只用文件管理器不传文件,就只有一条。
-//!
-//! ## 线程模型
-//!
-//! 与 [`session`](crate::session) 同一套:自带一个 OS 线程 + current-thread 运行时,线程里
-//! 长期持有一个 [`SftpSession`];跨边界只用**执行器无关**的通道 —— 浏览用 `tokio::mpsc`
-//! (请求)与 `futures::oneshot`(应答),传输用 `futures::mpsc`(请求 + 进度/结果)。
-//! 宿主不需要引入 tokio,也不需要知道 SFTP 的存在。
+//! SFTP browsing and completion use independent channels on the authenticated
+//! session when available. Transfers own their connection to survive tab closure.
+//! All three queues run independently on the shared SSH I/O executor.
 
 mod transfer;
 mod types;
@@ -46,24 +18,17 @@ use futures::channel::mpsc as futures_mpsc;
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use futures::stream::FuturesOrdered;
-use russh::client;
+
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{RawSftpSession, SftpSession};
 use russh_sftp::protocol::{File, FileAttributes, Name, OpenFlags, SftpHandle, StatusCode};
-use tokio::net::TcpStream;
+
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender as TokioSender, unbounded_channel};
 
-use crate::auth::{self, UnlockedKeys};
-use crate::error::SshError;
-use crate::handler::ClientHandler;
-use crate::params::SshParams;
-use crate::session::EventSink;
+use ssh::{SshError, SshParams, SubsystemConnector};
 
 use transfer::serve_transfers;
 use types::TransferKind;
-
-/// 空闲保活间隔(与终端那条连接同一套理由:中间设备会静默掐断空闲连接)。
-const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// 传输时的读 / 写分块大小。SFTP 的 `READ` / `WRITE` 本来就是按请求走的,64 KiB 是常见的
 /// 折中(再大也只省一点点往返,再小则把往返次数翻上去)。
@@ -85,10 +50,7 @@ pub struct SshFs(Arc<Inner>);
 struct Inner {
     /// 这条连接实例的身份（见 [`SessionId`]）。
     id: SessionId,
-    /// 建连要用的参数(与终端会话同一份)。
-    params: SshParams,
-    /// 与同会话终端共享的已解锁私钥缓存（不落盘）。
-    unlocked_keys: UnlockedKeys,
+    connector: SubsystemConnector,
     /// **浏览** worker 的入口;`None` = 还没连过,或上一条已经不可用(下次调用会重连)。
     worker: Mutex<Option<TokioSender<Request>>>,
     /// **传输** worker 的入口(另一条连接,见模块文档);同样是懒的。
@@ -106,17 +68,14 @@ impl PartialEq for SshFs {
 impl SshFs {
     /// 建一个句柄(**不连网**,第一次请求时才连)。
     ///
-    /// 通常不直接调它:终端那边用 [`SshSession::fs`](crate::SshSession::fs) 拿到与那条会话
-    /// 同参数的句柄。单独构造的场合是「只要远端文件、不开终端」。
     pub fn new(params: SshParams) -> Self {
-        Self::new_with_unlocked_keys(params, Arc::default())
+        Self::from_connector(SubsystemConnector::new(params))
     }
 
-    pub(crate) fn new_with_unlocked_keys(params: SshParams, unlocked_keys: UnlockedKeys) -> Self {
+    pub fn from_connector(connector: SubsystemConnector) -> Self {
         Self(Arc::new(Inner {
             id: SessionId::next(),
-            params,
-            unlocked_keys,
+            connector,
             worker: Mutex::new(None),
             transfer: Mutex::new(None),
             completion: Mutex::new(None),
@@ -150,7 +109,7 @@ impl SshFs {
     /// ⚠️ **不要**改成把 [`SshParams`] 整个透出去 —— 那里面带着密码,给了调用方就难免被顺手
     /// 打日志 / 打界面。
     pub fn host(&self) -> &str {
-        &self.0.params.host
+        self.0.connector.host()
     }
 
     /// 远端家目录(绝对路径),用作文件管理器的起始根目录。
@@ -365,7 +324,7 @@ impl SshFs {
             let sender = match slot.as_ref() {
                 Some(sender) if !sender.is_closed() => sender.clone(),
                 _ => {
-                    let sender = spawn_worker(self.0.params.clone(), self.0.unlocked_keys.clone());
+                    let sender = spawn_worker(self.0.connector.clone());
                     *slot = Some(sender.clone());
                     sender
                 }
@@ -407,8 +366,7 @@ impl SshFs {
             let sender = match slot.as_ref() {
                 Some(sender) if !sender.is_closed() => sender.clone(),
                 _ => {
-                    let sender =
-                        spawn_transfer_worker(self.0.params.clone(), self.0.unlocked_keys.clone());
+                    let sender = spawn_transfer_worker(self.0.connector.clone());
                     *slot = Some(sender.clone());
                     sender
                 }
@@ -517,58 +475,26 @@ impl Drop for TransferRequest {
 }
 
 /// 起**浏览** worker(线程 + 运行时 + 一条连接),返回它的入口。
-fn spawn_worker(params: SshParams, unlocked_keys: UnlockedKeys) -> TokioSender<Request> {
-    let name = format!("ssh-fs {}", params.endpoint());
-    spawn_thread(name, move |requests| {
-        Box::pin(serve(params, unlocked_keys, requests))
-    })
+fn spawn_worker(connector: SubsystemConnector) -> TokioSender<Request> {
+    spawn_queue(move |requests| Box::pin(serve(connector, requests)))
 }
-
-/// 起**传输** worker(另一条连接,见模块文档),返回它的入口。
-fn spawn_transfer_worker(
-    params: SshParams,
-    unlocked_keys: UnlockedKeys,
-) -> TokioSender<TransferRequest> {
-    let name = format!("ssh-fs transfer {}", params.endpoint());
-    spawn_thread(name, move |requests| {
-        Box::pin(serve_transfers(params, unlocked_keys, requests))
-    })
+fn spawn_transfer_worker(connector: SubsystemConnector) -> TokioSender<TransferRequest> {
+    spawn_queue(move |requests| Box::pin(serve_transfers(connector, requests)))
 }
-
-/// 起一个后台线程:自带 current-thread 运行时,在里面把 `serve` 跑完,返回它的入口。
-///
-/// 调用方的互斥量保证同一类 worker 不会并发起多个。
-fn spawn_thread<T: Send + 'static>(
-    name: String,
-    serve: impl FnOnce(UnboundedReceiver<T>) -> BoxFuture<'static, ()> + Send + 'static,
+fn spawn_queue<T: Send + 'static>(
+    serve: impl FnOnce(UnboundedReceiver<T>) -> BoxFuture<'static, ()>,
 ) -> TokioSender<T> {
     let (sender, receiver) = unbounded_channel();
-    let spawned = std::thread::Builder::new().name(name).spawn(move || {
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                log::warn!("无法启动远端文件系统运行时:{error}");
-                return;
-            }
-        };
-        runtime.block_on(serve(receiver));
-    });
-    if let Err(error) = spawned {
-        // 线程起不来 ⇒ 接收端已经没了,后续 `send` 一律失败,调用方会看到「线程已退出」。
-        log::warn!("无法启动远端文件系统线程:{error}");
+    match ssh::io_executor() {
+        Ok(executor) => {
+            executor.spawn(serve(receiver));
+        }
+        Err(e) => log::warn!("Unable to start SFTP worker: {e}"),
     }
     sender
 }
 
-/// 线程主循环:按需建 SFTP 连接,然后一条条伺候请求。
-async fn serve(
-    params: SshParams,
-    unlocked_keys: UnlockedKeys,
-    mut requests: UnboundedReceiver<Request>,
-) {
+async fn serve(connector: SubsystemConnector, mut requests: UnboundedReceiver<Request>) {
     let mut sftp: Option<Arc<RawSftpSession>> = None;
 
     while let Some(request) = requests.recv().await {
@@ -582,12 +508,12 @@ async fn serve(
             ) {
                 tokio::time::timeout(
                     std::time::Duration::from_secs(5),
-                    connect_browse(&params, &unlocked_keys),
+                    connect_browse(&connector),
                 )
                 .await
                 .unwrap_or_else(|_| Err(SshError::Sftp("补全连接超时".into())))
             } else {
-                connect_browse(&params, &unlocked_keys).await
+                connect_browse(&connector).await
             };
             match connection {
                 Ok(session) => sftp = Some(session),
@@ -693,93 +619,31 @@ impl std::ops::Deref for FsConnection {
     }
 }
 
-async fn connect_ssh_handle(
-    params: &SshParams,
-    unlocked_keys: &UnlockedKeys,
-) -> Result<client::Handle<ClientHandler>, SshError> {
-    let socket = TcpStream::connect((params.host.as_str(), params.port))
-        .await
-        .map_err(|source| SshError::Connect {
-            host: params.host.clone(),
-            port: params.port,
-            source,
-        })?;
-
-    let config = Arc::new(client::Config {
-        preferred: crate::compression::preferred(),
-        nodelay: true,
-        keepalive_interval: Some(KEEPALIVE),
-        ..Default::default()
-    });
-    let handler = ClientHandler::new(
-        params.user.clone(),
-        params.host.clone(),
-        params.port,
-        params.host_key,
-        params.known_hosts.clone(),
-        // 这条连接没人在旁边弹窗 ⇒ 未知主机密钥直接失败(见 `HostKeyPolicy::Ask`)。
-        // 实际到不了这里:句柄来自已经建好的终端会话,那时主机密钥已经记进 known_hosts。
-        None,
-    );
-    let mut handle = client::connect_stream(config, socket, handler).await?;
-
-    // 认证进度不进终端(那条连接有自己的进度行):丢掉接收端,发送失败会被静默忽略。
-    let (events, _) = futures::channel::mpsc::unbounded();
-    let sink = EventSink::non_interactive(events);
-    auth::authenticate(&mut handle, params, &sink, Some(unlocked_keys)).await?;
-    Ok(handle)
-}
-
-async fn connect_browse(
-    params: &SshParams,
-    unlocked_keys: &UnlockedKeys,
-) -> Result<Arc<RawSftpSession>, SshError> {
-    let handle = connect_ssh_handle(params, unlocked_keys).await?;
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|error| SshError::ChannelOpen(error.to_string()))?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|error| SshError::Sftp(format!("服务端没有提供 sftp 子系统:{error}")))?;
-    let raw = RawSftpSession::new(channel.into_stream());
+async fn browse_on(transport: ssh::SubsystemTransport) -> Result<Arc<RawSftpSession>, SshError> {
+    let raw = RawSftpSession::new(transport.open("sftp").await?);
     raw.init()
         .await
-        .map_err(|error| SshError::Sftp(error.to_string()))?;
+        .map_err(|e| SshError::Sftp(e.to_string()))?;
     Ok(Arc::new(raw))
 }
+async fn connect_browse(connector: &SubsystemConnector) -> Result<Arc<RawSftpSession>, SshError> {
+    if let Some(active) = connector.active() {
+        match browse_on(active).await {
+            Ok(session) => return Ok(session),
+            Err(error) => log::debug!("Shared SFTP unavailable: {error}"),
+        }
+    }
+    browse_on(connector.dedicated().await?).await
+}
 
-async fn connect(
-    params: &SshParams,
-    unlocked_keys: &UnlockedKeys,
-    transfer: bool,
-) -> Result<FsConnection, SshError> {
-    let handle = connect_ssh_handle(params, unlocked_keys).await?;
-    let channel = handle
-        .channel_open_session()
+async fn connect(connector: &SubsystemConnector, transfer: bool) -> Result<FsConnection, SshError> {
+    // Transfer jobs can outlive a terminal tab, including during editor saves.
+    let handle = connector.dedicated().await?;
+    let session = SftpSession::new(handle.open("sftp").await?)
         .await
-        .map_err(|error| SshError::ChannelOpen(error.to_string()))?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|error| SshError::Sftp(format!("服务端没有提供 sftp 子系统:{error}")))?;
-
-    let session = SftpSession::new(channel.into_stream())
-        .await
-        .map_err(|error| SshError::Sftp(error.to_string()))?;
-    // russh-sftp's high-level API does not expose posix-rename. Use a second
-    // SFTP channel on the same authenticated transport for the commit only.
+        .map_err(|e| SshError::Sftp(e.to_string()))?;
     let (commit, posix_rename) = if transfer {
-        let channel = handle
-            .channel_open_session()
-            .await
-            .map_err(|error| SshError::ChannelOpen(error.to_string()))?;
-        channel
-            .request_subsystem(true, "sftp")
-            .await
-            .map_err(|error| SshError::Sftp(error.to_string()))?;
-        let raw = RawSftpSession::new(channel.into_stream());
+        let raw = RawSftpSession::new(handle.open("sftp").await?);
         let version = raw
             .init()
             .await

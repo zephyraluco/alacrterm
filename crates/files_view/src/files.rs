@@ -1214,9 +1214,9 @@ mod tests {
     #[test]
     fn remote_filesystem_identity_follows_connection_instance() {
         let params = ssh::SshParams::new("example.test", 22, "user");
-        let first = ssh::SshFs::new(params.clone());
+        let first = remote_files::SshFs::new(params.clone());
         let same_connection = first.clone();
-        let next_connection = ssh::SshFs::new(params);
+        let next_connection = remote_files::SshFs::new(params);
         assert_eq!(first.session_id(), same_connection.session_id());
         assert_ne!(first.session_id(), next_connection.session_id());
     }
@@ -1224,8 +1224,8 @@ mod tests {
     #[test]
     fn operations_require_the_active_connection() {
         let params = ssh::SshParams::new("example.test", 22, "user");
-        let displayed = ssh::SshFs::new(params.clone());
-        let next = ssh::SshFs::new(params);
+        let displayed = remote_files::SshFs::new(params.clone());
+        let next = remote_files::SshFs::new(params);
         assert!(super::active_fs(Some(&displayed), Some(&next)).is_none());
         assert!(super::active_fs(Some(&displayed), None).is_none());
         assert!(super::active_fs(Some(&displayed), Some(&displayed.clone())).is_some());

@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! $env:SSH_TEST_HOST='172.19.9.66'; $env:SSH_TEST_USER='jz'; $env:SSH_TEST_PASSWORD='...'
-//! cargo test -p ssh --test remote_fs -- --ignored --nocapture
+//! cargo test -p remote_files --test remote_fs -- --ignored --nocapture
 //! ```
 //!
 //! 凭据从环境变量读,**不落盘、不进仓库**;`tests/roundtrip.rs` 那套本地服务端覆盖不了
@@ -11,7 +11,8 @@
 
 use std::time::Duration;
 
-use ssh::{SshAuth, SshFs, SshParams};
+use remote_files::SshFs;
+use ssh::{SshAuth, SshParams};
 
 /// 从环境变量取参数;缺任何一项就跳过(返回 `None`)。
 ///
