@@ -1,3 +1,4 @@
+pub mod identity;
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -382,6 +383,26 @@ pub fn monitor_command(directory: Option<&str>) -> String {
 }
 
 impl Snapshot {
+    /// Select the most specific POSIX mount without restarting the sampler.
+    pub fn select_directory(&mut self, directory: &str) {
+        if !directory.starts_with('/') || self.partitions.is_empty() {
+            return;
+        }
+        self.disk = self
+            .partitions
+            .iter()
+            .filter(|partition| {
+                let mount = &partition.mount;
+                mount == "/"
+                    || directory == mount
+                    || directory
+                        .strip_prefix(mount)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+            })
+            .max_by_key(|partition| partition.mount.len())
+            .cloned();
+    }
+
     pub fn is_initialized(&self) -> bool {
         !self.host.is_empty()
             && !self.user.is_empty()
@@ -580,6 +601,15 @@ mod tests {
     fn configured_cpu_topology_overrides_a_partial_online_view() {
         let data = RemoteSampler::default().parse("host server\nthreads 4\nphysical_cores 2\nconfigured_threads 8\nconfigured_cores 4\ncpu 1 0 1 8\nmem MemTotal: 1000 kB\nuptime 60 0\n").unwrap();
         assert_eq!((data.cores, data.threads, data.online_threads), (4, 8, 4));
+    }
+
+    #[test]
+    fn directory_changes_select_complete_mount_segments() {
+        let mut data=RemoteSampler::default().parse("host server\nthreads 8\nmem MemTotal: 1000 kB\nuptime 60 0\ncpu 1 0 1 8\nfilesystem root\text4\t100000\t31000\t64000\t33%\t/\nfilesystem data\text4\t10000\t48\t9952\t1%\t/data\n").unwrap();
+        data.select_directory("/data/work");
+        assert_eq!(data.disk.as_ref().unwrap().device, "data");
+        data.select_directory("/database");
+        assert_eq!(data.disk.as_ref().unwrap().device, "root");
     }
 
     #[test]

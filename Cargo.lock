@@ -7301,6 +7301,7 @@ dependencies = [
  "anyhow",
  "completion",
  "futures",
+ "host_info",
  "log",
  "remote_files",
  "russh",

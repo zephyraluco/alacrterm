@@ -68,7 +68,14 @@ impl SystemMonitor {
     ) {
         let id = target.as_ref().map(|target| target.id);
         let directory = target.as_ref().and_then(|target| target.directory.clone());
-        if self.target == id && self.remote == remote && self.directory == directory {
+        if self.target == id && self.remote == remote {
+            if self.directory != directory {
+                self.directory = directory;
+                if let Some(snapshot) = self.snapshot.as_mut() {
+                    snapshot.select_directory(self.directory.as_deref().unwrap_or("/"));
+                }
+                cx.notify();
+            }
             return;
         }
         self.target = id;
@@ -89,7 +96,7 @@ impl SystemMonitor {
     }
 
     fn start_remote(&mut self, client: ssh::SshExec, cx: &mut Context<Self>) {
-        let command = monitor_command(self.directory.as_deref());
+        let command = monitor_command(None);
         self.task = Some(cx.spawn(async move |this, cx| {
             // Coalesce connection/focus/initial-directory updates before opening
             // a channel; dropping a superseded task prevents a redundant probe.
@@ -137,7 +144,10 @@ impl SystemMonitor {
                             deadline = Instant::now() + REMOTE_TIMEOUT;
                             if this
                                 .update(cx, |this, cx| match result {
-                                    Ok(snapshot) => {
+                                    Ok(mut snapshot) => {
+                                        snapshot.select_directory(
+                                            this.directory.as_deref().unwrap_or("/"),
+                                        );
                                         if this.snapshot.as_ref().map(|old| old.system)
                                             != Some(snapshot.system)
                                             && let Some(target) = this.target

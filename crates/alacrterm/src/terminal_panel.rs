@@ -444,6 +444,7 @@ pub(crate) struct TabPane {
     group: Option<WeakEntity<TabGroup>>,
     /// 每格一台终端。
     panes: Vec<Entity<TerminalView>>,
+    identity_tasks: HashMap<EntityId, (SessionId, gpui::Task<()>)>,
     system_icons: HashMap<EntityId, (SessionId, ui::system_icons::SystemIcon)>,
     local_system_icon: ui::system_icons::SystemIcon,
     /// 与 `panes` 一一对应的订阅（终端标题 / 焦点变化时要重绘标签栏）。
@@ -479,6 +480,7 @@ impl TabPane {
             target,
             group: None,
             panes: vec![view],
+            identity_tasks: HashMap::new(),
             system_icons: HashMap::new(),
             local_system_icon,
             subs: vec![sub],
@@ -494,7 +496,8 @@ impl TabPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Subscription {
-        cx.observe_in(view, window, |this, _view, window, cx| {
+        cx.observe_in(view, window, |this, view, window, cx| {
+            this.detect_system(&view, cx);
             this.sync_focus(window, cx);
             cx.notify();
             // 标题 / 焦点 / 连接状态 / 远端目录都可能刚变过：让根视图在下一帧重算上下文。
@@ -544,6 +547,59 @@ impl TabPane {
                 .map(|(_, icon)| *icon)
                 .unwrap_or(self.local_system_icon),
         }
+    }
+
+    fn detect_system(&mut self, view: &Entity<TerminalView>, cx: &mut Context<Self>) {
+        let id = view.entity_id();
+        let pane = view.read(cx);
+        if !pane.is_connected(cx) {
+            self.identity_tasks.remove(&id);
+            return;
+        }
+        let Some(fs) = pane.remote_fs(cx) else { return };
+        let session = fs.session_id();
+        if self
+            .identity_tasks
+            .get(&id)
+            .is_some_and(|(current, _)| *current == session)
+        {
+            return;
+        }
+        let Some(client) = pane.remote_exec(cx) else {
+            return;
+        };
+        let task = cx.spawn(async move |tab, cx| {
+            let timeout = cx
+                .background_executor()
+                .timer(std::time::Duration::from_secs(8));
+            let futures::future::Either::Left((Some(system), _)) =
+                futures::future::select(Box::pin(runtime::identity::identify(client)), timeout)
+                    .await
+            else {
+                return;
+            };
+            let Some(icon) = ui::system_icons::SystemIcon::from_id(system.id()) else {
+                return;
+            };
+            let _ = tab.update(cx, |this, cx| {
+                if this
+                    .identity_tasks
+                    .get(&id)
+                    .is_none_or(|(current, _)| *current != session)
+                {
+                    return;
+                }
+                if let Some((profile, host, port)) = this.set_system_icon((id, session), icon, cx)
+                    && let Some(root) = this.root.upgrade()
+                {
+                    let sessions = root.read(cx).sessions.clone();
+                    sessions.update(cx, |state, cx| {
+                        state.set_session_system(profile, &host, port, icon.id(), cx)
+                    });
+                }
+            });
+        });
+        self.identity_tasks.insert(id, (session, task));
     }
 
     pub(crate) fn set_system_icon(
@@ -699,7 +755,9 @@ impl TabPane {
         if self.panes.len() <= 1 || ix >= self.panes.len() {
             return false;
         }
-        self.panes.remove(ix);
+        let removed = self.panes.remove(ix).entity_id();
+        self.identity_tasks.remove(&removed);
+        self.system_icons.remove(&removed);
         let _dropped_sub = self.subs.remove(ix);
         self.layout.remove(ix);
         // 焦点跟着让位后的下标走（被关掉那格的位置由它的邻居顶上）。

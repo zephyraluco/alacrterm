@@ -29,3 +29,4 @@ pub mod process;
 
 mod connection;
 pub use connection::RemoteSession;
+pub mod identity;
