@@ -154,7 +154,7 @@ async fn run_transfer(
             vec![Job {
                 source: remote.clone(),
                 target: local_file.clone(),
-                size: meta.len(),
+                size: meta.size,
                 is_dir: false,
             }]
         }
@@ -167,7 +167,7 @@ async fn run_transfer(
             vec![Job {
                 source: local_file.to_string_lossy().into_owned(),
                 target: PathBuf::from(remote_file),
-                size: meta.len(),
+                size: Some(meta.len()),
                 is_dir: false,
             }]
         }
@@ -191,7 +191,13 @@ async fn run_transfer(
         } else if uploading {
             upload_file(session, Path::new(&job.source), &job.target, &mut reporter).await?;
         } else {
-            download_file(session, &job.source, &job.target, &mut reporter).await?;
+            download_file(
+                session,
+                job,
+                matches!(kind, TransferKind::DownloadOne { .. }),
+                &mut reporter,
+            )
+            .await?;
         }
         reporter.finish(job.is_dir)?;
     }
@@ -208,7 +214,7 @@ struct Job {
     source: String,
     target: PathBuf,
     /// 字节数;目录为 0。
-    size: u64,
+    size: Option<u64>,
     is_dir: bool,
 }
 
@@ -255,7 +261,7 @@ fn collect_uploads(locals: &[PathBuf], remote_dir: &str) -> Result<Vec<Job>, Tra
             jobs.push(Job {
                 source: local.to_string_lossy().into_owned(),
                 target: PathBuf::from(&remote),
-                size: 0,
+                size: Some(0),
                 is_dir: true,
             });
             let mut nested: Vec<(PathBuf, String)> = Vec::new();
@@ -271,7 +277,7 @@ fn collect_uploads(locals: &[PathBuf], remote_dir: &str) -> Result<Vec<Job>, Tra
             jobs.push(Job {
                 source: local.to_string_lossy().into_owned(),
                 target: PathBuf::from(&remote),
-                size: meta.len(),
+                size: Some(meta.len()),
                 is_dir: false,
             });
         }
@@ -305,7 +311,7 @@ async fn collect_downloads(
             jobs.push(Job {
                 source: remote.clone(),
                 target: local.clone(),
-                size: 0,
+                size: Some(0),
                 is_dir: true,
             });
             let mut nested: Vec<(String, PathBuf)> = Vec::new();
@@ -326,7 +332,7 @@ async fn collect_downloads(
             jobs.push(Job {
                 source: remote.clone(),
                 target: local,
-                size: meta.len(),
+                size: meta.size,
                 is_dir: false,
             });
         }
@@ -357,7 +363,7 @@ impl<'a> Reporter<'a> {
             events,
             cancel,
             files_total: jobs.iter().filter(|job| !job.is_dir).count() as u64,
-            bytes_total: jobs.iter().map(|job| job.size).sum(),
+            bytes_total: jobs.iter().filter_map(|job| job.size).sum(),
             files_done: 0,
             bytes_done: 0,
             reported: 0,
@@ -699,26 +705,29 @@ async fn commit_upload(
 /// 远端路径 → 本地文件,分块搬,每块都查一次取消。
 async fn download_file(
     session: &SftpSession,
-    remote: &str,
-    local: &Path,
+    job: &Job,
+    replace: bool,
     reporter: &mut Reporter<'_>,
 ) -> Result<(), TransferFailure> {
+    let local = &job.target;
     let mut source = session
-        .open(remote)
+        .open(job.source.as_str())
         .await
         .map_err(TransferFailure::from_sftp)?;
-    // 目标目录在清单阶段可能还没建(单文件下载没有目录项),这里补一次。
-    if let Some(parent) = local.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(TransferFailure::local)?;
-    }
-    let mut target = tokio::fs::File::create(local)
+    let parent = local
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    tokio::fs::create_dir_all(parent)
         .await
         .map_err(TransferFailure::local)?;
-
+    let (file, staged) = tempfile::Builder::new()
+        .prefix(".alacrterm-download-")
+        .tempfile_in(parent)
+        .map_err(TransferFailure::local)?
+        .into_parts();
+    let mut target = tokio::fs::File::from_std(file);
+    let mut received = 0;
     let cancel = reporter.cancel.clone();
     let result = tokio::select! {
         biased;
@@ -737,6 +746,7 @@ async fn download_file(
             .write_all(&buffer[..read])
             .await
             .map_err(TransferFailure::local)?;
+        received += read as u64;
         reporter.advance(read as u64)?;
     }
             reporter.check()
@@ -747,12 +757,54 @@ async fn download_file(
     let flushed = target.flush().await.map_err(TransferFailure::local);
     let result = result.and(flushed).and_then(|()| reporter.check());
     drop(target);
-    if result.is_err() {
-        tokio::fs::remove_file(local)
-            .await
-            .map_err(TransferFailure::local)?;
+    result?;
+    if job.size.is_some_and(|size| size != received) {
+        return Err(TransferFailure::local(std::io::Error::other(
+            "Download size changed",
+        )));
     }
-    result
+    reporter.check()?;
+    commit_download(staged, local, replace).map_err(TransferFailure::local)
+}
+
+fn commit_download(
+    mut staged: tempfile::TempPath,
+    local: &Path,
+    replace: bool,
+) -> std::io::Result<()> {
+    if replace {
+        return staged.persist(local).map_err(|e| e.error);
+    }
+    let mut candidate = local.to_owned();
+    for n in 1..=1000 {
+        match staged.persist_noclobber(&candidate) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => {
+                staged = e.path
+            }
+            Err(e) => return Err(e.error),
+        }
+        let mut name = local.file_stem().unwrap_or_default().to_owned();
+        name.push(format!(" ({n})"));
+        if let Some(ext) = local.extension() {
+            name.push(".");
+            name.push(ext);
+        }
+        candidate = local.with_file_name(name);
+    }
+    unreachable!()
+}
+
+#[test]
+fn download_collision_preserves_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, b"old").unwrap();
+    let temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    std::fs::write(temp.path(), b"new").unwrap();
+    commit_download(temp.into_temp_path(), &path, false).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"old");
+    assert_eq!(std::fs::read(dir.path().join("a (1).txt")).unwrap(), b"new");
 }
 
 #[cfg(all(test, unix))]
