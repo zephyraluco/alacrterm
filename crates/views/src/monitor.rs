@@ -37,6 +37,7 @@ impl gpui::EventEmitter<SystemIdentified> for SystemMonitor {}
 pub struct SystemMonitor {
     target: Option<(EntityId, remote_files::SessionId)>,
     remote: bool,
+    sampler: RemoteSampler,
     snapshot: Option<Snapshot>,
     error: Option<String>,
     task: Option<Task<()>>,
@@ -50,6 +51,7 @@ impl SystemMonitor {
         Self {
             target: None,
             remote: false,
+            sampler: RemoteSampler::default(),
             snapshot: None,
             error: None,
             task: None,
@@ -71,8 +73,10 @@ impl SystemMonitor {
         if self.target == id && self.remote == remote {
             if self.directory != directory {
                 self.directory = directory;
-                if let Some(snapshot) = self.snapshot.as_mut() {
-                    snapshot.select_directory(self.directory.as_deref().unwrap_or("/"));
+                // Only the host can resolve logical $PWD across symlinked mounts.
+                // Refresh the channel but keep rate baselines and CPU history.
+                if let Some(target) = target {
+                    self.start_remote(target.client, cx);
                 }
                 cx.notify();
             }
@@ -82,6 +86,7 @@ impl SystemMonitor {
         self.remote = remote;
         self.task = None;
         self.snapshot = None;
+        self.sampler = RemoteSampler::default();
         self.history.clear();
         self.error = None;
         self.client = None;
@@ -96,7 +101,7 @@ impl SystemMonitor {
     }
 
     fn start_remote(&mut self, client: ssh::SshExec, cx: &mut Context<Self>) {
-        let command = monitor_command(None);
+        let command = monitor_command(self.directory.as_deref());
         self.task = Some(cx.spawn(async move |this, cx| {
             // Coalesce connection/focus/initial-directory updates before opening
             // a channel; dropping a superseded task prevents a redundant probe.
@@ -112,7 +117,6 @@ impl SystemMonitor {
                     return;
                 }
             };
-            let mut sampler = RemoteSampler::default();
             let mut pending = Vec::new();
             let mut deadline = Instant::now() + REMOTE_TIMEOUT;
             loop {
@@ -139,15 +143,10 @@ impl SystemMonitor {
                             .position(|part| part == FRAME_END.as_bytes())
                         {
                             let frame = String::from_utf8_lossy(&pending[..end]);
-                            let result = sampler.parse(&frame);
-                            pending.drain(..end + FRAME_END.len());
                             deadline = Instant::now() + REMOTE_TIMEOUT;
                             if this
-                                .update(cx, |this, cx| match result {
-                                    Ok(mut snapshot) => {
-                                        snapshot.select_directory(
-                                            this.directory.as_deref().unwrap_or("/"),
-                                        );
+                                .update(cx, |this, cx| match this.sampler.parse(&frame) {
+                                    Ok(snapshot) => {
                                         if this.snapshot.as_ref().map(|old| old.system)
                                             != Some(snapshot.system)
                                             && let Some(target) = this.target
@@ -174,6 +173,7 @@ impl SystemMonitor {
                             {
                                 return;
                             }
+                            pending.drain(..end + FRAME_END.len());
                         }
                     }
                     Some(ssh::SshEvent::Closed {

@@ -383,26 +383,6 @@ pub fn monitor_command(directory: Option<&str>) -> String {
 }
 
 impl Snapshot {
-    /// Select the most specific POSIX mount without restarting the sampler.
-    pub fn select_directory(&mut self, directory: &str) {
-        if !directory.starts_with('/') || self.partitions.is_empty() {
-            return;
-        }
-        self.disk = self
-            .partitions
-            .iter()
-            .filter(|partition| {
-                let mount = &partition.mount;
-                mount == "/"
-                    || directory == mount
-                    || directory
-                        .strip_prefix(mount)
-                        .is_some_and(|suffix| suffix.starts_with('/'))
-            })
-            .max_by_key(|partition| partition.mount.len())
-            .cloned();
-    }
-
     pub fn is_initialized(&self) -> bool {
         !self.host.is_empty()
             && !self.user.is_empty()
@@ -604,12 +584,9 @@ mod tests {
     }
 
     #[test]
-    fn directory_changes_select_complete_mount_segments() {
-        let mut data=RemoteSampler::default().parse("host server\nthreads 8\nmem MemTotal: 1000 kB\nuptime 60 0\ncpu 1 0 1 8\nfilesystem root\text4\t100000\t31000\t64000\t33%\t/\nfilesystem data\text4\t10000\t48\t9952\t1%\t/data\n").unwrap();
-        data.select_directory("/data/work");
+    fn logical_directory_preserves_remote_physical_mount() {
+        let data=RemoteSampler::default().parse("host server\nthreads 8\nmem MemTotal: 1000 kB\nuptime 60 0\ncpu 1 0 1 8\nfilesystem root\text4\t100000\t31000\t64000\t33%\t/\nfilesystem data\text4\t10000\t48\t9952\t1%\t/data\ndisk data\t10000\t48\t9952\t1%\t/data\n").unwrap();
         assert_eq!(data.disk.as_ref().unwrap().device, "data");
-        data.select_directory("/database");
-        assert_eq!(data.disk.as_ref().unwrap().device, "root");
     }
 
     #[test]
@@ -652,7 +629,7 @@ mod tests {
         };
         let fixture = tempfile::tempdir().unwrap();
         let directory = fixture.path().join("work ' directory");
-        std::fs::create_dir(&directory).unwrap();
+        std::os::unix::fs::symlink("/proc/self", &directory).unwrap();
         let calls = fixture.path().join("calls");
         let sleeps = fixture.path().join("sleeps");
         let release = fixture.path().join("os-release");
@@ -678,7 +655,7 @@ mod tests {
             ),
             (
                 "df",
-                "echo df >> \"$MONITOR_TEST_CALLS\"; printf 'Filesystem Type 1K-blocks Used Available Use%% Mounted\\n/dev/root ext4 1000 400 600 40%% /\\ntmpfs tmpfs 500 100 400 20%% /tmp\\ntmpfs tmpfs 600 200 400 33%% /tmp/not-a-prefix\\n'",
+                "echo df >> \"$MONITOR_TEST_CALLS\"; printf 'Filesystem Type 1K-blocks Used Available Use%% Mounted\\n/dev/root ext4 1000 400 600 40%% /\\nproc proc 500 100 400 20%% /proc\\ntmpfs tmpfs 600 200 400 33%% /tmp/not-a-prefix\\n'",
             ),
             (
                 "sleep",
@@ -742,7 +719,7 @@ mod tests {
             assert_eq!(sample.sessions, Some(1));
             assert_eq!(sample.logins.len(), 1);
             assert_eq!(sample.partitions.len(), 3);
-            assert_eq!(sample.disk.unwrap().mount, "/tmp");
+            assert_eq!(sample.disk.unwrap().mount, "/proc");
         }
     }
 
