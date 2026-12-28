@@ -21,12 +21,20 @@ pub struct SettingsSnapshot {
 pub enum SettingsPatch {
     Application(Map<String, Value>),
     Terminal(Map<String, Value>),
+    Suggestion(&'static str, bool),
 }
 
 pub const FONT_SIZE: (f64, f64) = (6., 48.);
 pub const FONT_WEIGHT: (f64, f64) = (100., 900.);
 pub const LINE_HEIGHT: (f64, f64) = (0.8, 2.5);
 pub const CONTRAST: (f64, f64) = (0., 106.);
+
+fn terminal_section(root: &mut Map<String, Value>) -> Result<&mut Map<String, Value>> {
+    root.entry("terminal")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("terminal must be an object")
+}
 
 impl SettingsSnapshot {
     pub fn parse(document: Value) -> Result<Self> {
@@ -100,18 +108,23 @@ impl SettingsSnapshot {
 
     pub fn patched(&self, patch: SettingsPatch) -> Result<Self> {
         let mut document = self.document.clone();
+        let root = document
+            .as_object_mut()
+            .context("expected settings object")?;
         match patch {
-            SettingsPatch::Application(fields) => document.as_object_mut().unwrap().extend(fields),
-            SettingsPatch::Terminal(fields) => {
-                let terminal = document
+            SettingsPatch::Application(fields) => root.extend(fields),
+            SettingsPatch::Terminal(fields) => terminal_section(root)?.extend(fields),
+            SettingsPatch::Suggestion(key, enabled) => {
+                let suggestions = terminal_section(root)?
+                    .entry("suggestions")
+                    .or_insert(Value::Null);
+                if suggestions.is_null() {
+                    *suggestions = json!({});
+                }
+                suggestions
                     .as_object_mut()
-                    .unwrap()
-                    .entry("terminal")
-                    .or_insert_with(|| json!({}));
-                terminal
-                    .as_object_mut()
-                    .context("terminal must be an object")?
-                    .extend(fields);
+                    .context("suggestions must be an object")?
+                    .insert(key.into(), enabled.into());
             }
         }
         Self::parse(document)
@@ -124,7 +137,7 @@ pub fn load_snapshot() -> Result<SettingsSnapshot> {
 
 pub(super) fn commit_at(store: &SettingsStore, patch: SettingsPatch) -> Result<SettingsSnapshot> {
     let next = SettingsSnapshot::parse(store.read()?)?.patched(patch)?;
-    store.update(next.document.as_object().unwrap().clone())?;
+    store.write_document(&next.document)?;
     Ok(next)
 }
 
@@ -135,6 +148,37 @@ pub fn commit(patch: SettingsPatch) -> Result<SettingsSnapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn individual_suggestion_edits_preserve_external_changes() {
+        let (_cache, lease) = crate::tests::migration_fixture();
+        let store = SettingsStore::new(lease.path().to_owned());
+        std::fs::write(
+            lease.path(),
+            r#"{"terminal":{"font_size":17,"suggestions":{"future":12,"history":false}}}"#,
+        )
+        .unwrap();
+        let saved = commit_at(&store, SettingsPatch::Suggestion("automatic", false)).unwrap();
+        assert_eq!(
+            saved.document,
+            json!({"terminal":{"font_size":17,"suggestions":{"history":false,"automatic":false,"future":12}}})
+        );
+        assert_eq!(store.read().unwrap(), saved.document);
+    }
+
+    #[test]
+    fn first_suggestion_edit_does_not_materialize_defaults() {
+        for document in [json!({}), json!({"terminal":{"suggestions":null}})] {
+            let next = SettingsSnapshot::parse(document)
+                .unwrap()
+                .patched(SettingsPatch::Suggestion("history", false))
+                .unwrap();
+            assert_eq!(
+                next.document,
+                json!({"terminal":{"suggestions":{"history":false}}})
+            );
+        }
+    }
+
     #[test]
     fn default_snapshot_and_scoped_changes_preserve_unknown_fields() {
         assert_eq!(
