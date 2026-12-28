@@ -278,11 +278,13 @@ dependencies = [
 name = "alacrterm"
 version = "0.1.6"
 dependencies = [
+ "alacritty_terminal",
  "anyhow",
  "assets",
  "cc",
  "completion",
  "config",
+ "criterion",
  "embed-resource",
  "file_manager",
  "font-kit",
