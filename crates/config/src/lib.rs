@@ -169,7 +169,11 @@ impl SettingsStore {
             )
         })?;
         map.extend(preferences);
-        let mut text = serde_json::to_string_pretty(&document)?;
+        self.write_document(&document)
+    }
+
+    fn write_document(&self, document: &serde_json::Value) -> anyhow::Result<()> {
+        let mut text = serde_json::to_string_pretty(document)?;
         text.push('\n');
         util::atomic_file::write(&self.path, text.as_bytes())?;
         Ok(())

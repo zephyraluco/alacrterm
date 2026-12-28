@@ -1,7 +1,7 @@
 //! 独立窗口形式的「设置」界面：主题 / 终端 / 更新，入口 [`AppRoot::open_settings_window`]。
 
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FontWeight, IntoElement,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity, Window,
     WindowBounds, WindowKind, WindowOptions, div, px, size,
 };
@@ -20,7 +20,7 @@ use gpui_kit::component::{
 use terminal_view::RenderSettings;
 
 use crate::AppRoot;
-use crate::app_config;
+use crate::app_config::{self, Preference};
 use assets::IconName;
 
 /// 初始尺寸（宽, 高）。
@@ -58,14 +58,12 @@ impl SettingsWindow {
             )
             .searchable(true)
         });
-        let root = app_root.clone();
         let font_selection = cx.subscribe_in(
             &font_picker,
             window,
             move |_, picker, event: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
                 if let SelectEvent::Confirm(Some(family)) = event {
-                    let family = family.clone();
-                    update_render(&root, cx, |render| render.font_family = family);
+                    Preference::FontFamily(family.clone()).save(cx);
                     let saved = app_config::settings(cx).render.font_family.clone();
                     if picker.read(cx).selected_value() != Some(&saved) {
                         picker.update(cx, |picker, cx| {
@@ -194,7 +192,7 @@ impl SettingsWindow {
                     .item(render_item(
                         "终端配色",
                         "立即应用到所有终端并保存。默认／自定义使用 settings.json 的 terminal 子项中的颜色。",
-                        terminal_color_dropdown(self.app_root.clone(), cx),
+                        terminal_color_dropdown(cx),
                     ))
                     .item(render_item(
                         "字体",
@@ -204,210 +202,155 @@ impl SettingsWindow {
                     .item(render_item(
                         "字号",
                         "终端字体大小（逻辑像素），6 ~ 48。",
-                        {
-                            let root = self.app_root.clone();
-                            SettingField::number_input(
-                                NumberFieldOptions {
-                                    min: config::document::FONT_SIZE.0,
-                                    max: config::document::FONT_SIZE.1,
-                                    step: 1.0,
-                                },
-                                |cx: &App| {
-                                    app_config::as_number(
-                                        app_config::settings(cx).render.font_size.as_f32(),
-                                    )
-                                },
-                                move |value: f64, cx: &mut App| {
-                                    update_render(&root, cx, |render| {
-                                        render.font_size = px(value as f32)
-                                    });
-                                },
-                            )
-                        },
+                        number_field(
+                            config::document::FONT_SIZE,
+                            1.,
+                            |render| render.font_size.as_f32(),
+                            Preference::FontSize,
+                        ),
                     ))
                     .item(render_item(
                         "字重",
                         "100 ~ 900，常用 400（常规）/ 700（粗体）。",
-                        {
-                            let root = self.app_root.clone();
-                            SettingField::number_input(
-                                NumberFieldOptions {
-                                    min: config::document::FONT_WEIGHT.0,
-                                    max: config::document::FONT_WEIGHT.1,
-                                    step: 100.0,
-                                },
-                                |cx: &App| {
-                                    app_config::as_number(app_config::settings(cx).render.font_weight.0)
-                                },
-                                move |value: f64, cx: &mut App| {
-                                    update_render(&root, cx, |render| {
-                                        render.font_weight = FontWeight(value as f32)
-                                    });
-                                },
-                            )
-                        },
+                        number_field(
+                            config::document::FONT_WEIGHT,
+                            100.,
+                            |render| render.font_weight.0,
+                            Preference::FontWeight,
+                        ),
                     ))
                     .item(render_item(
                         "行高倍数",
                         "行高 = 字号 × 该倍数，0.8 ~ 2.5（小于 1.0 会重叠）。",
-                        {
-                            let root = self.app_root.clone();
-                            SettingField::number_input(
-                                NumberFieldOptions {
-                                    min: config::document::LINE_HEIGHT.0,
-                                    max: config::document::LINE_HEIGHT.1,
-                                    step: 0.05,
-                                },
-                                |cx: &App| {
-                                    app_config::as_number(
-                                        app_config::settings(cx).render.line_height_multiplier,
-                                    )
-                                },
-                                move |value: f64, cx: &mut App| {
-                                    update_render(&root, cx, |render| {
-                                        render.line_height_multiplier = value as f32
-                                    });
-                                },
-                            )
-                        },
+                        number_field(
+                            config::document::LINE_HEIGHT,
+                            0.05,
+                            |render| render.line_height_multiplier,
+                            Preference::LineHeight,
+                        ),
                     ))
                     .item(render_item(
                         "最小对比度",
                         "APCA 最小对比度 Lc（0 = 关闭），0 ~ 106；过低的前景色会被抬亮。",
-                        {
-                            let root = self.app_root.clone();
-                            SettingField::number_input(
-                                NumberFieldOptions {
-                                    min: config::document::CONTRAST.0,
-                                    max: config::document::CONTRAST.1,
-                                    step: 5.0,
-                                },
-                                |cx: &App| {
-                                    app_config::as_number(app_config::settings(cx).render.minimum_contrast)
-                                },
-                                move |value: f64, cx: &mut App| {
-                                    update_render(&root, cx, |render| {
-                                        render.minimum_contrast = value as f32
-                                    });
-                                },
-                            )
-                        },
+                        number_field(
+                            config::document::CONTRAST,
+                            5.,
+                            |render| render.minimum_contrast,
+                            Preference::Contrast,
+                        ),
                     ))
                     .item(render_item(
                         "光标形状",
                         "终端应用没有用 DECSCUSR 指定形状时用这个。",
-                        {
-                            let root = self.app_root.clone();
-                            SettingField::dropdown(
-                                cursor_shape_options(),
-                                |cx: &App| {
-                                    app_config::cursor_shape_name(
-                                        app_config::settings(cx).render.cursor_shape,
-                                    )
-                                    .into()
-                                },
-                                move |value: SharedString, cx: &mut App| {
-                                    let Some(shape) = app_config::parse_cursor_shape(&value) else {
-                                        return;
-                                    };
-                                    update_render(&root, cx, |render| render.cursor_shape = shape);
-                                },
-                            )
-                        },
+                        SettingField::dropdown(
+                            cursor_shape_options(),
+                            |cx: &App| app_config::cursor_shape_name(app_config::settings(cx).render.cursor_shape).into(),
+                            |value: SharedString, cx: &mut App| {
+                                if let Some(shape) = app_config::parse_cursor_shape(&value) {
+                                    Preference::CursorShape(shape).save(cx);
+                                }
+                            },
+                        ),
                     ))
                     .item(render_item(
                         "光标闪烁",
                         "关闭后光标常亮（终端应用自己控制光标时不受影响）。",
-                        {
-                            let root = self.app_root.clone();
-                            SettingField::switch(
-                                |cx: &App| app_config::settings(cx).render.cursor_blinks,
-                                move |value: bool, cx: &mut App| {
-                                    update_render(&root, cx, |render| render.cursor_blinks = value);
-                                },
-                            )
-                        },
+                        SettingField::switch(
+                            |cx: &App| app_config::settings(cx).render.cursor_blinks,
+                            |value, cx| Preference::CursorBlinks(value).save(cx),
+                        ),
                     )),
             )
-            .group(suggestion_group(self.app_root.clone()))
+            .group(suggestion_group())
     }
 }
 
-fn suggestion_group(root: WeakEntity<AppRoot>) -> SettingGroup {
+fn number_field(
+    (min, max): (f64, f64),
+    step: f64,
+    read: fn(&RenderSettings) -> f32,
+    edit: fn(f64) -> Preference,
+) -> SettingField<f64> {
+    SettingField::number_input(
+        NumberFieldOptions { min, max, step },
+        move |cx| app_config::as_number(read(&app_config::settings(cx).render)),
+        move |value, cx| edit(value).save(cx),
+    )
+}
+
+fn suggestion_group() -> SettingGroup {
     type Read = fn(&terminal_view::SuggestionSettings) -> bool;
-    type Write = fn(&mut terminal_view::SuggestionSettings, bool);
-    let fields: &[(&str, &str, Read, Write)] = &[
+    let fields: &[(&str, &str, Read, &str)] = &[
         (
             "命令建议",
             "显示终端补全候选列表。",
             |s| s.enabled,
-            |s, v| s.enabled = v,
+            "enabled",
         ),
         (
             "自动显示建议",
             "关闭后使用 Ctrl+Space 手动查询。",
             |s| s.automatic,
-            |s, v| s.automatic = v,
+            "automatic",
         ),
         (
             "历史候选",
             "仅保存当前分屏内存中的历史；关闭时清除。",
             |s| s.history,
-            |s, v| s.history = v,
+            "history",
         ),
         (
             "Shell 命令候选",
             "使用当前 shell 的命令、别名和函数。",
             |s| s.commands,
-            |s, v| s.commands = v,
+            "commands",
         ),
         (
             "路径候选",
             "补全当前会话的文件和目录。",
             |s| s.paths,
-            |s, v| s.paths = v,
+            "paths",
         ),
         (
             "子命令和选项",
             "显示内置命令规格与说明。",
             |s| s.specifications,
-            |s, v| s.specifications = v,
+            "specifications",
         ),
         (
             "项目参数",
             "从当前项目提供脚本和分支等候选。",
             |s| s.dynamic,
-            |s, v| s.dynamic = v,
+            "dynamic",
         ),
         (
             "模糊匹配",
             "命令名允许子序列匹配，前缀匹配优先。",
             |s| s.fuzzy,
-            |s, v| s.fuzzy = v,
+            "fuzzy",
         ),
         (
             "接受后补空格",
             "文件和命令接受后追加空格；目录和历史除外。",
             |s| s.insert_trailing_space,
-            |s, v| s.insert_trailing_space = v,
+            "insert_trailing_space",
         ),
         (
             "SSH 自动集成",
             "为 Bash/Zsh 安装或复用启动入口，仅对 Alacrterm 会话启用。",
             |s| s.remote_integration,
-            |s, v| s.remote_integration = v,
+            "remote_integration",
         ),
     ];
     let mut group = SettingGroup::new();
-    for &(title, description, read, write) in fields {
-        let root = root.clone();
+    for &(title, description, read, key) in fields {
         group = group.item(render_item(
             title,
             description,
             SettingField::switch(
                 move |cx: &App| read(&app_config::settings(cx).render.suggestions),
                 move |value, cx: &mut App| {
-                    update_render(&root, cx, |render| write(&mut render.suggestions, value))
+                    Preference::Suggestion(key, value).save(cx);
                 },
             ),
         ));
@@ -429,7 +372,7 @@ fn theme_mode_switch() -> SettingField<SharedString> {
                 } else {
                     ThemeMode::Light
                 };
-                app_config::set_theme_mode(mode, cx);
+                Preference::ThemeMode(mode).save(cx);
                 cx.refresh_windows();
             })
             .into_any_element()
@@ -451,12 +394,12 @@ fn theme_dropdown(cx: &App, mode: ThemeMode) -> SettingField<SharedString> {
         },
         move |value: SharedString, cx: &mut App| {
             let name = (!value.is_empty()).then_some(value);
-            app_config::set_theme(name, mode, cx);
+            Preference::Theme(mode, name).save(cx);
         },
     )
 }
 
-fn terminal_color_dropdown(_root: WeakEntity<AppRoot>, cx: &App) -> SettingField<SharedString> {
+fn terminal_color_dropdown(cx: &App) -> SettingField<SharedString> {
     let mut options = vec![(SharedString::default(), "默认／自定义".into())];
     let mut entries: Vec<_> = app_config::ColorSchemeRegistry::global(cx)
         .entries()
@@ -484,14 +427,7 @@ fn terminal_color_dropdown(_root: WeakEntity<AppRoot>, cx: &App) -> SettingField
         },
         move |value: SharedString, cx: &mut App| {
             let id = (!value.is_empty()).then_some(value);
-            app_config::update(
-                config::SettingsPatch::Terminal(serde_json::Map::from_iter([(
-                    "color_scheme".into(),
-                    serde_json::json!(id),
-                )])),
-                cx,
-            );
-            cx.refresh_windows();
+            Preference::ColorScheme(id).save(cx);
         },
     )
 }
@@ -516,24 +452,6 @@ fn cursor_shape_options() -> Vec<(SharedString, SharedString)> {
     .into_iter()
     .map(|(value, label)| (value.into(), format!("{label}（{value}）").into()))
     .collect()
-}
-
-/// 改一项渲染参数：更新全局 → 落盘 → 推给会话。
-///
-/// 设置窗口与字号快捷键（`alacrterm::IncreaseFontSize` 等）共用这条路径。
-pub(crate) fn update_render(
-    root: &WeakEntity<AppRoot>,
-    cx: &mut App,
-    change: impl FnOnce(&mut RenderSettings),
-) {
-    let mut settings = app_config::settings(cx).render.clone();
-    change(&mut settings);
-    let patch = app_config::render_settings_patch(
-        &settings,
-        app_config::settings(cx).color_scheme.as_deref(),
-    );
-    app_config::update(patch, cx);
-    let _ = root; // Active roots subscribe to the shared runtime snapshot.
 }
 
 impl Render for SettingsWindow {

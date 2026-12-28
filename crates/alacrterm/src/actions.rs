@@ -8,13 +8,14 @@
 //! - 带数据的 action 手写并派生 `Deserialize` + `JsonSchema`，且**不能**加 `no_json`
 //!   （加了 `build` 恒失败），keymap 里写成 `["名字", 参数]`。
 
-use gpui::{Action, App, Axis, WeakEntity, actions, px};
+use gpui::{Action, App, Axis, WeakEntity, actions};
 use gpui_kit::component::WindowExt as _;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use terminal_view::RenderSettings;
 
 use crate::AppRoot;
+use crate::app_config::{self, Preference};
 use crate::pane_layout::Dir;
 use crate::sessions::SessionPath;
 
@@ -111,10 +112,6 @@ pub(crate) struct MoveEntry {
 pub(crate) struct RemoveEntry {
     pub(crate) path: SessionPath,
 }
-
-/// 字号上下界（`Ctrl+=` / `Ctrl+-`；设置窗口的数字输入另有自己的范围）。
-const MIN_FONT_SIZE: f32 = 6.0;
-const MAX_FONT_SIZE: f32 = 48.0;
 
 impl AppRoot {
     /// 注册全局 action 监听器。
@@ -382,25 +379,16 @@ impl AppRoot {
         });
 
         // 字号：与设置窗口同一条路径（落盘 + 改全局 + 推给会话）。
-        let font_up_root = root.clone();
-        cx.on_action(move |_: &IncreaseFontSize, cx: &mut App| {
-            crate::settings_window::update_render(&font_up_root, cx, |settings| {
-                settings.font_size = px((settings.font_size.as_f32() + 1.0).min(MAX_FONT_SIZE));
-            });
+        cx.on_action(|_: &IncreaseFontSize, cx: &mut App| {
+            let size = app_config::settings(cx).render.font_size.as_f32();
+            Preference::FontSize(f64::from(size) + 1.).save(cx);
         });
-
-        let font_down_root = root.clone();
-        cx.on_action(move |_: &DecreaseFontSize, cx: &mut App| {
-            crate::settings_window::update_render(&font_down_root, cx, |settings| {
-                settings.font_size = px((settings.font_size.as_f32() - 1.0).max(MIN_FONT_SIZE));
-            });
+        cx.on_action(|_: &DecreaseFontSize, cx: &mut App| {
+            let size = app_config::settings(cx).render.font_size.as_f32();
+            Preference::FontSize(f64::from(size) - 1.).save(cx);
         });
-
-        let font_reset_root = root.clone();
-        cx.on_action(move |_: &ResetFontSize, cx: &mut App| {
-            crate::settings_window::update_render(&font_reset_root, cx, |settings| {
-                settings.font_size = RenderSettings::default().font_size;
-            });
+        cx.on_action(|_: &ResetFontSize, cx: &mut App| {
+            Preference::FontSize(f64::from(RenderSettings::default().font_size.as_f32())).save(cx);
         });
 
         let search_root = root;
