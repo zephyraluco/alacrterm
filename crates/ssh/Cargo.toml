@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 rand = "0.10"
+tempfile.workspace = true
 dirs.workspace = true
 futures.workspace = true
 log.workspace = true

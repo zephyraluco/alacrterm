@@ -100,32 +100,6 @@ fn download_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// 目标路径已经被占了就在主名后面加 ` (1)` / ` (2)`…(不回问用户,也不覆盖)。
-fn unique_path(path: PathBuf) -> PathBuf {
-    if !path.exists() {
-        return path;
-    }
-    let parent = path.parent().map(PathBuf::from).unwrap_or_default();
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let extension = path
-        .extension()
-        .map(|ext| ext.to_string_lossy().into_owned());
-    for n in 1..1000 {
-        let name = match &extension {
-            Some(extension) => format!("{stem} ({n}).{extension}"),
-            None => format!("{stem} ({n})"),
-        };
-        let candidate = parent.join(name);
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    path
-}
-
 #[derive(Clone)]
 struct FileNode {
     name: SharedString,
@@ -848,12 +822,7 @@ impl FilesState {
             return;
         };
         let dir = download_dir();
-        let transfer = if node.is_dir {
-            fs.download(vec![node.path.clone()], dir)
-        } else {
-            // 先算一个不撞的名字,免得悄悄覆盖用户已有的文件。
-            fs.download_one(node.path.clone(), unique_path(dir.join(node.name.as_ref())))
-        };
+        let transfer = fs.download(vec![node.path.clone()], dir);
         self.spawn_transfer(
             fs,
             node.name.clone(),
