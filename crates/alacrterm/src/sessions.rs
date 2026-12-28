@@ -65,6 +65,7 @@ const RECENT_SESSION_LIMIT: usize = 10;
 #[derive(Clone)]
 pub(crate) struct SessionsState {
     tree: SessionTree,
+    revision: u64,
     expanded: Vec<u64>,
     recent: Vec<u64>,
     recent_pending: bool,
@@ -123,6 +124,7 @@ impl SessionsState {
         recent.truncate(RECENT_SESSION_LIMIT);
         Self {
             tree,
+            revision: loaded.revision,
             expanded: loaded.expanded,
             recent,
             recent_pending: false,
@@ -139,13 +141,17 @@ impl SessionsState {
 
     // Recent-session metadata is best effort. Structural edits must propagate errors.
     fn persist(&self) {
-        if let Err(error) = self.try_persist() {
+        if let Err(error) = self
+            .tree
+            .persist_state(self.revision, &self.expanded, &self.recent)
+        {
             log::warn!("保存最近会话失败：{error}");
         }
     }
 
-    fn try_persist(&self) -> std::io::Result<()> {
-        SessionTree::persist(self.tree.entries(), &self.expanded, &self.recent)
+    fn try_persist(&mut self) -> std::io::Result<()> {
+        self.revision = SessionTree::persist(self.tree.entries(), &self.expanded, &self.recent)?;
+        Ok(())
     }
 
     fn publish(&mut self, next: Self, result: anyhow::Result<()>, cx: &mut Context<Self>) -> bool {
@@ -158,7 +164,7 @@ impl SessionsState {
         true
     }
 
-    fn commit_tree(&mut self, next: Self, cx: &mut Context<Self>) -> bool {
+    fn commit_tree(&mut self, mut next: Self, cx: &mut Context<Self>) -> bool {
         let result = next.try_persist();
         self.publish(next, result.map_err(Into::into), cx)
     }
@@ -209,6 +215,10 @@ impl SessionsState {
             return;
         }
         cx.notify();
+        self.schedule_state_save(cx);
+    }
+
+    fn schedule_state_save(&mut self, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.recent_pending, true) {
             return;
         }
@@ -307,7 +317,7 @@ impl SessionsState {
         cx: &mut Context<Self>,
     ) {
         if self.tree.set_record_system(id, host, port, system) {
-            self.persist();
+            self.schedule_state_save(cx);
             cx.notify();
         }
     }
@@ -491,6 +501,7 @@ mod menu_tests {
         folder.children.push(record(2, "Nested"));
         let mut state = SessionsState {
             tree: SessionTree::new(vec![SessionEntry::Folder(folder), record(3, "Root")]),
+            revision: 0,
             expanded: vec![],
             recent: vec![],
             recent_pending: false,

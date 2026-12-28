@@ -274,6 +274,7 @@ enum PersistedEntry {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct PersistedSessions {
+    revision: u64,
     entries: Vec<PersistedEntry>,
     expanded: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -283,6 +284,7 @@ struct PersistedSessions {
 /// Persisted session tree state loaded from `config/sessions.json`.
 #[derive(Default)]
 pub struct LoadedSessions {
+    pub revision: u64,
     pub entries: Vec<SessionEntry>,
     pub expanded: Vec<u64>,
     pub recent: Vec<u64>,
@@ -489,24 +491,29 @@ impl SessionTree {
 
         match serde_json::from_str::<PersistedSessions>(&text) {
             Ok(stored) => {
-                let mut entries: Vec<SessionEntry> =
-                    stored.entries.into_iter().map(Into::into).collect();
-                let (migrated, failed) = migrate_legacy_passwords(&mut entries, store);
-                if migrated > 0
-                    && failed == 0
-                    && let Err(error) =
-                        Self::persist_to_path(path, &entries, &stored.expanded, &stored.recent)
-                {
-                    eprintln!(
-                        "[sessions] 迁移明文密码后重写 {} 失败：{error}",
-                        path.display()
-                    );
-                }
-                LoadedSessions {
-                    entries,
+                let mut loaded = LoadedSessions {
+                    revision: stored.revision,
+                    entries: stored.entries.into_iter().map(Into::into).collect(),
                     expanded: stored.expanded,
                     recent: stored.recent,
+                };
+                crate::state::restore(path, &mut loaded);
+                let (migrated, failed) = migrate_legacy_passwords(&mut loaded.entries, store);
+                if migrated > 0 && failed == 0 {
+                    match Self::persist_to_path(
+                        path,
+                        &loaded.entries,
+                        &loaded.expanded,
+                        &loaded.recent,
+                    ) {
+                        Ok(revision) => loaded.revision = revision,
+                        Err(error) => eprintln!(
+                            "[sessions] 迁移明文密码后重写 {} 失败：{error}",
+                            path.display()
+                        ),
+                    }
                 }
+                loaded
             }
             Err(error) => {
                 eprintln!("[sessions] 解析会话记录 {} 失败：{error}", path.display());
@@ -526,11 +533,26 @@ impl SessionTree {
             .unwrap_or_default()
     }
 
+    pub fn persist_state(
+        &self,
+        revision: u64,
+        expanded: &[u64],
+        recent: &[u64],
+    ) -> std::io::Result<()> {
+        crate::state::save(
+            &crate::sessions_config_path(),
+            revision,
+            &self.entries,
+            expanded,
+            recent,
+        )
+    }
+
     pub fn persist(
         entries: &[SessionEntry],
         expanded: &[u64],
         recent: &[u64],
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<u64> {
         let path = crate::sessions_config_path();
         Self::persist_to_path(&path, entries, expanded, recent)
     }
@@ -540,19 +562,24 @@ impl SessionTree {
         entries: &[SessionEntry],
         expanded: &[u64],
         recent: &[u64],
-    ) -> std::io::Result<()> {
-        match std::fs::read_to_string(path) {
+    ) -> std::io::Result<u64> {
+        let revision = match std::fs::read_to_string(path) {
             Ok(text) => {
                 let previous = serde_json::from_str::<PersistedSessions>(&text)
                     .map_err(std::io::Error::other)?;
                 if has_pending_migration(&previous.entries, entries) {
                     return Err(std::io::Error::other("密钥链迁移未完成，保留原会话文件"));
                 }
+                previous
+                    .revision
+                    .checked_add(1)
+                    .ok_or_else(|| std::io::Error::other("session revision overflow"))?
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 1,
             Err(error) => return Err(error),
-        }
+        };
         let stored = PersistedSessions {
+            revision,
             entries: entries.iter().map(PersistedEntry::from).collect(),
             expanded: expanded.to_vec(),
             recent: recent.to_vec(),
@@ -565,7 +592,7 @@ impl SessionTree {
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                foundation::atomic_file::write(path, text.as_bytes())
+                foundation::atomic_file::write(path, text.as_bytes()).map(|()| revision)
             })
     }
 
@@ -978,6 +1005,7 @@ mod tests {
         assert!(legacy.recent.is_empty());
 
         let stored = super::PersistedSessions {
+            revision: 1,
             entries: Vec::new(),
             expanded: vec![1],
             recent: vec![5, 2],
