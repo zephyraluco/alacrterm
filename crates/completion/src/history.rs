@@ -1,5 +1,5 @@
 //! Bounded, atomic history imports. A shell invocation owns its own cache.
-use shell_integration::HistoryEvent;
+use shell::HistoryEvent;
 use std::time::{Duration, Instant};
 
 const LIMIT: usize = 1000;

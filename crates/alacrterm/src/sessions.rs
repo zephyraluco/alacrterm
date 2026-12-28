@@ -6,58 +6,11 @@ use gpui::{Context, SharedString, Window};
 
 use crate::terminal_panel::SessionRequest;
 
-use config::secret_store::{OsKeyringStore, SecretStore, session_password_account};
-use config::session::{SessionEntry, SessionTree, delete_entry_passwords, sync_record_password};
-pub(crate) use config::session::{SessionPath, SessionRecord};
+use sessions::secret_store::{OsKeyringStore, SecretStore, session_password_account};
+use sessions::session::{SessionEntry, SessionTree, delete_entry_passwords, sync_record_password};
+pub(crate) use sessions::session::{SessionPath, SessionRecord};
 
-/// Command palette search metadata (intentionally excludes connection credentials).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SessionSummary {
-    pub(crate) id: u64,
-    pub(crate) name: String,
-    pub(crate) folder: Option<String>,
-    pub(crate) user: String,
-    pub(crate) host: String,
-    pub(crate) port: u16,
-    pub(crate) system: Option<String>,
-}
-
-impl SessionSummary {
-    fn collect(entries: &[SessionEntry], folders: &mut Vec<String>, out: &mut Vec<Self>) {
-        for entry in entries {
-            match entry {
-                SessionEntry::Folder(folder) => {
-                    folders.push(folder.name.clone());
-                    Self::collect(&folder.children, folders, out);
-                    folders.pop();
-                }
-                SessionEntry::Session(record) => out.push(Self {
-                    id: record.id,
-                    name: record.name.clone(),
-                    folder: (!folders.is_empty()).then(|| folders.join(" / ")),
-                    user: record.user.clone(),
-                    host: record.host.clone(),
-                    port: record.port,
-                    system: record.system.clone(),
-                }),
-            }
-        }
-    }
-
-    pub(crate) fn system_icon(&self) -> Option<assets::system_icons::SystemIcon> {
-        self.system
-            .as_deref()
-            .and_then(assets::system_icons::SystemIcon::from_id)
-    }
-
-    pub(crate) fn endpoint(&self) -> String {
-        if self.port == 22 {
-            format!("{}@{}", self.user, self.host)
-        } else {
-            format!("{}@{}:{}", self.user, self.host, self.port)
-        }
-    }
-}
+use views::sessions::SessionSummary;
 
 const RECENT_SESSION_LIMIT: usize = 10;
 
@@ -65,6 +18,7 @@ const RECENT_SESSION_LIMIT: usize = 10;
 #[derive(Clone)]
 pub(crate) struct SessionsState {
     tree: SessionTree,
+    revision: u64,
     expanded: Vec<u64>,
     recent: Vec<u64>,
     recent_pending: bool,
@@ -123,6 +77,7 @@ impl SessionsState {
         recent.truncate(RECENT_SESSION_LIMIT);
         Self {
             tree,
+            revision: loaded.revision,
             expanded: loaded.expanded,
             recent,
             recent_pending: false,
@@ -139,13 +94,17 @@ impl SessionsState {
 
     // Recent-session metadata is best effort. Structural edits must propagate errors.
     fn persist(&self) {
-        if let Err(error) = self.try_persist() {
+        if let Err(error) = self
+            .tree
+            .persist_state(self.revision, &self.expanded, &self.recent)
+        {
             log::warn!("保存最近会话失败：{error}");
         }
     }
 
-    fn try_persist(&self) -> std::io::Result<()> {
-        SessionTree::persist(self.tree.entries(), &self.expanded, &self.recent)
+    fn try_persist(&mut self) -> std::io::Result<()> {
+        self.revision = SessionTree::persist(self.tree.entries(), &self.expanded, &self.recent)?;
+        Ok(())
     }
 
     fn publish(&mut self, next: Self, result: anyhow::Result<()>, cx: &mut Context<Self>) -> bool {
@@ -158,7 +117,7 @@ impl SessionsState {
         true
     }
 
-    fn commit_tree(&mut self, next: Self, cx: &mut Context<Self>) -> bool {
+    fn commit_tree(&mut self, mut next: Self, cx: &mut Context<Self>) -> bool {
         let result = next.try_persist();
         self.publish(next, result.map_err(Into::into), cx)
     }
@@ -184,10 +143,7 @@ impl SessionsState {
     }
 
     pub(crate) fn summaries(&self) -> Vec<SessionSummary> {
-        let mut folders = Vec::new();
-        let mut out = Vec::new();
-        SessionSummary::collect(self.tree.entries(), &mut folders, &mut out);
-        out
+        SessionSummary::from_entries(self.tree.entries())
     }
 
     /// 返回最近打开过的已保存远程连接摘要（按最近打开先后排序，最多 `limit` 条）。
@@ -203,12 +159,16 @@ impl SessionsState {
             .collect()
     }
 
-    /// 记录最近打开的会话 ID，并持久化到 `config/sessions.json`。
+    /// 记录最近打开的会话 ID，并持久化到 `config/sessions.state.json`。
     pub(crate) fn record_opened(&mut self, id: u64, cx: &mut Context<Self>) {
         if !self.record_recent(id) {
             return;
         }
         cx.notify();
+        self.schedule_state_save(cx);
+    }
+
+    fn schedule_state_save(&mut self, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.recent_pending, true) {
             return;
         }
@@ -307,7 +267,7 @@ impl SessionsState {
         cx: &mut Context<Self>,
     ) {
         if self.tree.set_record_system(id, host, port, system) {
-            self.persist();
+            self.schedule_state_save(cx);
             cx.notify();
         }
     }
@@ -412,8 +372,8 @@ impl crate::AppRoot {
 #[cfg(test)]
 mod menu_tests {
     use super::*;
-    use config::secret_store::MemorySecretStore;
-    use config::session::SessionFolder;
+    use sessions::secret_store::MemorySecretStore;
+    use sessions::session::SessionFolder;
 
     fn record(id: u64, name: &str) -> SessionEntry {
         SessionEntry::Session(SessionRecord {
@@ -491,6 +451,7 @@ mod menu_tests {
         folder.children.push(record(2, "Nested"));
         let mut state = SessionsState {
             tree: SessionTree::new(vec![SessionEntry::Folder(folder), record(3, "Root")]),
+            revision: 0,
             expanded: vec![],
             recent: vec![],
             recent_pending: false,

@@ -9,8 +9,8 @@ use gpui_kit::component::{
     dialog::{DialogAction, DialogClose, DialogFooter},
     h_flex, v_flex,
 };
-use terminal::{HostKeyDecision, HostKeyPrompt};
-use terminal_view::HostKeyPromptHandler;
+use views::terminal::HostKeyPromptHandler;
+use views::terminal::model::{HostKeyDecision, HostKeyPrompt};
 
 use crate::AppRoot;
 

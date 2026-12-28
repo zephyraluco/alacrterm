@@ -16,8 +16,8 @@ pub mod suggestions;
 use candidate::{Candidate, rank};
 use completion_provider::{Provider, Work};
 use completion_resources::CacheEntry;
-pub use config::SuggestionSettings;
 use service::{Backend, CompletionJob, CompletionService, Context};
+pub use settings::SuggestionSettings;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]

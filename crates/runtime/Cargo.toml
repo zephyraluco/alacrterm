@@ -1,0 +1,26 @@
+[package]
+name = "runtime"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+host_info.workspace = true
+shell.workspace = true
+remote_files.workspace = true
+completion.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+log.workspace = true
+settings.workspace = true
+ssh.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+russh.workspace = true
+russh-sftp.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }

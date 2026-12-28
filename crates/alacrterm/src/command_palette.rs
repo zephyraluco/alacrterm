@@ -17,8 +17,8 @@ use gpui_kit::component::{
 
 use crate::AppRoot;
 use crate::actions;
-use crate::sessions::SessionSummary;
-use assets::IconName;
+use ui::IconName;
+use views::sessions::SessionSummary;
 
 const PALETTE_WIDTH: f32 = 560.;
 const TRIGGER_MAX_WIDTH: f32 = 420.;
@@ -514,45 +514,8 @@ impl CommandPalette {
                 let id = session.id;
                 let edit_entity = entity.clone();
                 let delete_entity = entity;
-                let endpoint = session.endpoint();
-                let folder = session.folder.clone();
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .child(match session.system_icon() {
-                        Some(icon) => icon.element().into_any_element(),
-                        None => assets::ui_icon(IconName::Globe).into_any_element(),
-                    })
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_sm()
-                                    .child(session.name.clone()),
-                            )
-                            .when_some(folder, |row, folder| {
-                                row.child(
-                                    div().flex_none().text_xs().text_color(muted).child(folder),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(endpoint),
-                    )
+                session
+                    .palette_row(cx)
                     .child(
                         h_flex()
                             .flex_none()
@@ -566,7 +529,7 @@ impl CommandPalette {
                                 Button::new(SharedString::from(format!("palette-edit-{id}")))
                                     .ghost()
                                     .xsmall()
-                                    .icon(assets::ui_icon(IconName::Settings2))
+                                    .icon(ui::ui_icon(IconName::Settings2))
                                     .tooltip("编辑会话")
                                     .tooltip_placement(Placement::Top)
                                     .on_click(move |_, window, cx| {
@@ -580,7 +543,7 @@ impl CommandPalette {
                                 Button::new(SharedString::from(format!("palette-delete-{id}")))
                                     .ghost()
                                     .xsmall()
-                                    .icon(assets::ui_icon(IconName::Delete))
+                                    .icon(ui::ui_icon(IconName::Delete))
                                     .tooltip("删除会话")
                                     .tooltip_placement(Placement::Top)
                                     .on_click(move |_, _, cx| {
@@ -598,7 +561,7 @@ impl CommandPalette {
                 .min_w_0()
                 .items_center()
                 .gap_2()
-                .child(assets::ui_icon(command.icon.clone()))
+                .child(ui::ui_icon(command.icon.clone()))
                 .child(
                     div()
                         .flex_1()

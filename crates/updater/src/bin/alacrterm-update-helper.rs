@@ -2,7 +2,7 @@
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    let _logging = util::logging::init("alacrterm-update-helper");
+    let _logging = foundation::logging::init("alacrterm-update-helper");
     let result = std::env::args_os()
         .nth(1)
         .ok_or_else(|| "缺少更新请求文件".to_owned())

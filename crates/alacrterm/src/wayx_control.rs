@@ -1,6 +1,5 @@
 //! Application-level WayX control: icon-only status and explicit confirmation.
 use crate::AppRoot;
-use assets::IconName;
 use gpui::{
     App, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     Styled as _, Window, div, px,
@@ -11,6 +10,7 @@ use gpui_kit::component::{
     dialog::{DialogAction, DialogClose, DialogFooter},
 };
 use platform::WayxStatus;
+use ui::IconName;
 
 impl AppRoot {
     pub(crate) fn wayx_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -23,18 +23,12 @@ impl AppRoot {
             )
         };
         let (icon, label) = match self.wayx_status {
-            WayxStatus::Stopped => (
-                assets::ui_icon(IconName::X11).text_color(stopped),
-                "启动 WayX",
-            ),
-            WayxStatus::Starting => (assets::ui_icon(IconName::LoaderCircle), "WayX 正在启动"),
-            WayxStatus::Running => (
-                assets::ui_icon(IconName::X11).text_color(running),
-                "停止 WayX",
-            ),
-            WayxStatus::Stopping => (assets::ui_icon(IconName::Loader), "WayX 正在停止"),
+            WayxStatus::Stopped => (ui::ui_icon(IconName::X11).text_color(stopped), "启动 WayX"),
+            WayxStatus::Starting => (ui::ui_icon(IconName::LoaderCircle), "WayX 正在启动"),
+            WayxStatus::Running => (ui::ui_icon(IconName::X11).text_color(running), "停止 WayX"),
+            WayxStatus::Stopping => (ui::ui_icon(IconName::Loader), "WayX 正在停止"),
             WayxStatus::Failed => (
-                assets::ui_icon(IconName::TriangleAlert).text_color(danger),
+                ui::ui_icon(IconName::TriangleAlert).text_color(danger),
                 "重试启动 WayX",
             ),
         };
@@ -47,7 +41,7 @@ impl AppRoot {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 Button::new("wayx-control")
-                    .icon(assets::ui_icon(icon))
+                    .icon(ui::ui_icon(icon))
                     .ghost()
                     .accessibility_label(label)
                     .disabled(matches!(

@@ -3,7 +3,7 @@
 //! 数据来源两层，后者覆盖前者：
 //!
 //! 1. 内嵌资产 `assets/keymaps/default-{windows,macos,linux}.json`（随二进制发布）；
-//! 2. 当前构建模式配置目录中的 `keymap.json`（路径见 [`config::candidates`]）。
+//! 2. 当前构建模式配置目录中的 `keymap.json`（路径见 [`settings::candidates`]）。
 //!
 //! 语法与 Zed 一致：顶层数组，每项一节
 //! `{ "context"?, "bindings": { 键位: action | [action, 参数] | "null" } }`；
@@ -20,10 +20,10 @@
 //! ⚠️ `use_key_equivalents`（macOS 菜单用的键位等价）固定传 `false`，暂时不支持；
 //! 键位解析走 [`gpui::KeyBinding::load`]，即按宿主 OS 解析 `secondary-` 等别名。
 
-use config::keymap::{BindingAction, default_keymap, parse_sections};
-use std::rc::Rc;
 #[cfg(test)]
-use util::strip_json_comments as strip_jsonc;
+use foundation::strip_json_comments as strip_jsonc;
+use settings::keymap::{BindingAction, default_keymap, parse_sections};
+use std::rc::Rc;
 
 use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, NoAction};
 
@@ -36,8 +36,8 @@ pub(crate) const DOCK_CONTEXT: &str = "Dock";
 pub fn install(cx: &mut App) {
     let (asset, text) = default_keymap();
     let mut sections = parse_sections(text, asset);
-    if let Some((path, text)) = config::read_config_file(USER_KEYMAP_RELATIVE_PATH) {
-        let shown = config::shown_path(&path);
+    if let Some((path, text)) = settings::read_config_file(USER_KEYMAP_RELATIVE_PATH) {
+        let shown = settings::shown_path(&path);
         eprintln!("[keymap] 用户绑定已加载：{shown}");
         sections.extend(parse_sections(&text, &shown));
     }
@@ -104,7 +104,7 @@ mod tests {
     fn embedded_default_keymaps_are_valid() {
         let mut action_names: Vec<(String, Vec<String>)> = Vec::new();
 
-        for &(asset, text) in config::keymap::EMBEDDED_DEFAULT_KEYMAPS {
+        for &(asset, text) in settings::keymap::EMBEDDED_DEFAULT_KEYMAPS {
             let sections = parse_sections(text, asset);
             assert!(!sections.is_empty(), "{asset} 一节都没解析出来");
 

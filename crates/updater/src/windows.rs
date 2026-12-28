@@ -81,7 +81,7 @@ pub fn prepare(envelope: Vec<u8>, package: PathBuf, current: Version) -> Result<
     let copied_helper = folder.join("alacrterm-update-helper.exe");
     std::fs::copy(helper, &copied_helper)?;
     let plan = folder.join("request.json");
-    util::atomic_file::write(&plan, &serde_json::to_vec(&request)?)?;
+    foundation::atomic_file::write(&plan, &serde_json::to_vec(&request)?)?;
     Ok(plan)
 }
 
@@ -145,7 +145,7 @@ impl Handoff {
             self.child.try_wait()?.is_none(),
             "更新助手已退出，请重新准备安装"
         );
-        util::atomic_file::write(&self.plan.with_file_name("commit"), b"install")?;
+        foundation::atomic_file::write(&self.plan.with_file_name("commit"), b"install")?;
         self.committed = true;
         Ok(())
     }
@@ -233,7 +233,7 @@ pub fn run(plan: &Path) -> Result<()> {
     let _lock = installation_lock(&crate::data_dir()?, &request.executable)?;
     fs::create_dir_all(log_folder)?;
     let result_path = log_folder.join("result.json");
-    util::atomic_file::write(&log_folder.join("ready"), b"ready")?;
+    foundation::atomic_file::write(&log_folder.join("ready"), b"ready")?;
     let ready = Instant::now();
     while !log_folder.join("commit").is_file() {
         ensure!(
@@ -266,7 +266,7 @@ pub fn run(plan: &Path) -> Result<()> {
                 installed: false,
                 message: "应用或 WayX 未退出，更新已取消".into(),
             };
-            util::atomic_file::write(&result_path, &serde_json::to_vec(&result)?)?;
+            foundation::atomic_file::write(&result_path, &serde_json::to_vec(&result)?)?;
             anyhow::bail!("等待应用退出超时");
         }
         std::thread::sleep(Duration::from_millis(300));
@@ -294,7 +294,7 @@ pub fn run(plan: &Path) -> Result<()> {
         installed,
         message,
     };
-    util::atomic_file::write(&result_path, &serde_json::to_vec(&result)?)?;
+    foundation::atomic_file::write(&result_path, &serde_json::to_vec(&result)?)?;
     // If installation failed, an intact old version may still be relaunched.
     std::process::Command::new(&request.executable)
         .creation_flags(0x08000000)

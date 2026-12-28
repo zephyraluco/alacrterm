@@ -29,8 +29,8 @@ use gpui_kit::{
 
 use crate::AppRoot;
 use crate::terminal_panel::TabPane;
-use assets::IconName;
-pub(crate) use assets::chrome::{
+use ui::IconName;
+pub(crate) use ui::chrome::{
     TAB_BAR_HEIGHT, TAB_WIDTH, tab_close_button, tab_close_placeholder, tab_frame,
 };
 
@@ -346,7 +346,7 @@ impl TerminalTabBar {
                                 .xsmall()
                                 .ghost()
                                 .tab_stop(false)
-                                .icon(assets::ui_icon(if group.is_zoomed() {
+                                .icon(ui::ui_icon(if group.is_zoomed() {
                                     IconName::Minimize
                                 } else {
                                     IconName::Maximize
@@ -484,7 +484,7 @@ impl TerminalTabBar {
 
 struct TabDragPreview {
     title: SharedString,
-    icon: assets::system_icons::SystemIcon,
+    icon: ui::system_icons::SystemIcon,
 }
 
 impl Render for TabDragPreview {

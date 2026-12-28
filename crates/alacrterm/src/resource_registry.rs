@@ -1,14 +1,14 @@
 //! GPUI adapter for the framework-independent resource registry.
 use anyhow::Result;
+use foundation::resource_registry::{DirectoryWatch, Resource};
 use gpui::{App, Global, Task};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use util::resource_registry::{DirectoryWatch, Resource};
 
 pub(crate) struct ResourceRegistry<T: 'static> {
-    resources: util::resource_registry::ResourceRegistry<T>,
+    resources: foundation::resource_registry::ResourceRegistry<T>,
     watcher: Option<DirectoryWatch<T>>,
     task: Option<Task<()>>,
     generation: u64,

@@ -30,7 +30,7 @@
 //!
 //! 服务端**也**支持 `sftp`(见 [`FsSession`]):读写的是**服务端进程当前目录**下的真实
 //! 文件。这不是玩具 shell 的一部分,而是为了让「远端文件管理器」也能被验证 —— 客户端那边
-//! [SshFs](ssh::SshFs) 走的是**另开一条连接**的 sftp 子系统。
+//! 远端文件服务通过独立的 SFTP 信道访问。
 //!
 //! 支持的范围:`realpath` / `stat` / `lstat` / `opendir` / `readdir` / `close`(浏览)与
 //! `open` / `read` / `write` / `mkdir` / `remove` / `rmdir` / `rename`(上传下载与文件管理器的

@@ -85,6 +85,4 @@ jobs:
         if: runner.os == 'macOS'
         run: bash scripts/packaging/prepare_sparkle.sh
       - name: Test application and libraries
-        run: cargo test --locked -p alacrterm -p assets -p config -p completion -p file_manager -p platform -p remote_editor -p shell_integration -p system_monitor -p terminal -p terminal_view -p updater -p util
-      - name: SSH unit and local-server integration tests
-        run: cargo test --locked -p ssh --lib --test roundtrip
+        run: cargo test --workspace --all-features --locked

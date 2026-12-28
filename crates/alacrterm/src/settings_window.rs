@@ -17,11 +17,11 @@ use gpui_kit::component::{
     switch::Switch,
     v_flex,
 };
-use terminal_view::RenderSettings;
+use views::terminal::RenderSettings;
 
 use crate::AppRoot;
 use crate::app_config::{self, Preference};
-use assets::IconName;
+use ui::IconName;
 
 /// 初始尺寸（宽, 高）。
 const WINDOW_SIZE: (f32, f32) = (760., 520.);
@@ -162,7 +162,7 @@ impl SettingsWindow {
     /// 「主题」页。
     fn theme_page(&self, cx: &App) -> SettingPage {
         SettingPage::new("主题")
-            .icon(assets::ui_icon(IconName::Moon))
+            .icon(ui::ui_icon(IconName::Moon))
             .group(
             SettingGroup::new()
                 .item(
@@ -185,7 +185,7 @@ impl SettingsWindow {
     /// 「终端」页。
     fn terminal_page(&self, cx: &App) -> SettingPage {
         SettingPage::new("终端")
-            .icon(assets::ui_icon(IconName::SquareTerminal))
+            .icon(ui::ui_icon(IconName::SquareTerminal))
             .default_open(true)
             .group(
                 SettingGroup::new()
@@ -203,7 +203,7 @@ impl SettingsWindow {
                         "字号",
                         "终端字体大小（逻辑像素），6 ~ 48。",
                         number_field(
-                            config::document::FONT_SIZE,
+                            settings::document::FONT_SIZE,
                             1.,
                             |render| render.font_size.as_f32(),
                             Preference::FontSize,
@@ -213,7 +213,7 @@ impl SettingsWindow {
                         "字重",
                         "100 ~ 900，常用 400（常规）/ 700（粗体）。",
                         number_field(
-                            config::document::FONT_WEIGHT,
+                            settings::document::FONT_WEIGHT,
                             100.,
                             |render| render.font_weight.0,
                             Preference::FontWeight,
@@ -223,7 +223,7 @@ impl SettingsWindow {
                         "行高倍数",
                         "行高 = 字号 × 该倍数，0.8 ~ 2.5（小于 1.0 会重叠）。",
                         number_field(
-                            config::document::LINE_HEIGHT,
+                            settings::document::LINE_HEIGHT,
                             0.05,
                             |render| render.line_height_multiplier,
                             Preference::LineHeight,
@@ -233,7 +233,7 @@ impl SettingsWindow {
                         "最小对比度",
                         "APCA 最小对比度 Lc（0 = 关闭），0 ~ 106；过低的前景色会被抬亮。",
                         number_field(
-                            config::document::CONTRAST,
+                            settings::document::CONTRAST,
                             5.,
                             |render| render.minimum_contrast,
                             Preference::Contrast,
@@ -279,7 +279,7 @@ fn number_field(
 }
 
 fn suggestion_group() -> SettingGroup {
-    type Read = fn(&terminal_view::SuggestionSettings) -> bool;
+    type Read = fn(&views::terminal::SuggestionSettings) -> bool;
     let fields: &[(&str, &str, Read, &str)] = &[
         (
             "命令建议",

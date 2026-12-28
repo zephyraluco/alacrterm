@@ -15,7 +15,7 @@ const CACHE_TTL: Duration = Duration::from_secs(3);
 #[derive(Clone)]
 pub(super) enum Backend {
     Local { home: Option<PathBuf> },
-    Remote(ssh::SshFs),
+    Remote(std::sync::Arc<dyn crate::service::RemoteSource>),
 }
 impl Backend {
     pub fn local() -> Self {
@@ -158,7 +158,7 @@ async fn load(
 ) -> Option<Data> {
     match (lookup, backend, key) {
         (Lookup::Project(query), Backend::Remote(fs), CacheKey::Project { cwd, .. }) => Some(
-            Data::Project(project_completions::remote(query.provider, cwd, fs).await),
+            Data::Project(project_completions::remote(query.provider, cwd, fs.as_ref()).await),
         ),
         (Lookup::Project(query), Backend::Local { .. }, CacheKey::Project { cwd, .. }) => {
             let provider = query.provider;

@@ -93,7 +93,7 @@ Check for updates in Settings, or click the update entry in the normal-mode titl
 
 ## File management and preview editor
 
-- The files sidebar follows the active SSH terminal's working directory and uses a dedicated SFTP connection so directory browsing stays responsive during large transfers.
+- The files sidebar follows the active SSH terminal's working directory and normally opens an SFTP channel on the authenticated connection. Transfers use a separate connection so they can continue after a tab closes.
 - Text files open in the built-in multi-tab editor with UTF-8 BOM and line-ending preservation, optimistic SHA-256 conflict checks on save, and atomic staged uploads (`posix-rename` when supported). Non-text files open with the system default application.
 
 ## SSH system monitor
@@ -122,7 +122,7 @@ Release builds keep user configuration and runtime logs separate from installati
 
 ## Files and resources
 
-- **User files:** `settings.json`, `sessions.json`, optional `keymap.json`, and `update.json`. Debug builds use `config/` at the repository root (ignored by Git and excluded from installers).
+- **User files:** `settings.json`, `sessions.json`, `sessions.state.json`, optional `keymap.json`, and `update.json`. Debug builds use `config/` at the repository root (ignored by Git and excluded from installers).
 - **Themes:** Global UI themes and terminal color schemes live in `themes/global` and `themes/terminal` and support external hot-reloading.
 - **Logs:** Daily UTC rotation with 7-day retention by default (`RUST_LOG` supported). See the [architecture document](./docs/architecture.md#配置资源与日志) for details.
 - **Icons:** File and folder icons use [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) (MIT).
@@ -175,8 +175,7 @@ Local checks matching CI:
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked -p alacrterm -p terminal -p terminal_view -p completion -p shell_integration -p updater -p alacrterm-update-helper -p util -p settings -p session -p transfer -p platform
-cargo test --locked -p ssh --lib --test roundtrip
+cargo test --workspace --all-features --locked
 python -m unittest discover -s scripts/test -p 'test_*.py'
 ```
 

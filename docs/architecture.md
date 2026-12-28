@@ -4,37 +4,50 @@ Alacrterm 是基于 Rust、GPUI 和 gpui-kit 的桌面终端，支持本地 Shel
 
 ## 模块与依赖
 
-工作区包含 13 个 crate。应用层负责组装能力与交互策略，下层不依赖应用入口。
+工作区包含 15 个 crate。应用入口组装窗口和服务，各个视图只负责对应的交互。下表按职责列出维护入口。
 
-| Crate | 职责与主要入口 |
+| Crate | 职责 |
 | --- | --- |
-| `alacrterm` | `main.rs` 启动与 `AppRoot`；窗口、Dock 布局、侧边栏、对话框、配置适配、升级 UI |
-| `terminal_view` | `TerminalView` 的输入、焦点、IME、补全交互；`TerminalElement` 的网格布局与绘制 |
-| `completion` | 无 UI 的补全提供器、路径/项目/历史候选与排序策略、每格缓存 |
-| `shell_integration` | 本地与远端 Shell 集成脚本、安装策略及自定义 OSC 协议解码 |
-| `terminal` | `Terminal` 实体、模拟器状态、本地 PTY/SSH 后端适配、协议事件、目录和命令状态 |
-| `ssh` | russh 连接、认证、主机密钥、远端 PTY、辅助命令连接、SFTP 和 X11 信道 |
-| `settings` | 无 UI 的配置模型、校验、路径选择、偏好持久化、按键与配色解析 |
-| `session` | 保存的会话与文件夹、稳定 ID、树编辑、序列化和连接请求数据 |
-| `transfer` | 传输任务标识、进度、取消与完成状态；实际网络传输由 `ssh` 执行 |
-| `platform` | Windows ConPTY 初始化；WayX 进程、就绪检测、退出及显示端点管理 |
-| `updater` | 更新元数据校验、下载、安装准备、平台安装接口及 Sparkle 桥接 |
-| `alacrterm-update-helper` | Windows 独立更新进程，在主程序退出后验证并启动安装程序 |
-| `util` | 原子写入、缓存、资源监视、日志基础设施、路径与 Shell 等通用工具 |
+| `foundation` | 原子写入、缓存、日志、资源监视、路径与 Shell 工具 |
+| `platform` | Windows ConPTY 初始化、WayX 进程和显示端点 |
+| `settings` | 配置路径、偏好、校验、按键和配色 |
+| `sessions` | 会话树、稳定 ID、状态持久化、旧密码迁移和密钥链 |
+| `terminal_core` | 网格快照、脏行复用、选区、搜索和 Vi 操作 |
+| `shell` | Shell 集成脚本、本地安装、OSC 与目录协议 |
+| `completion` | 补全来源、缓存、排序和只读远端查询接口 |
+| `ssh` | 认证、主机密钥、PTY、exec、子系统通道、X11 与共享 I/O 执行器 |
+| `remote_files` | SFTP 工作队列、传输任务、文档编码、冲突与保存状态 |
+| `host_info` | 主机识别、Linux 指标解析、速率和挂载点选择 |
+| `updater` | 更新校验、下载、平台安装接口和 Sparkle 桥接 |
+| `runtime` | 启动参数、远端会话、脚本安装、主机探测和远端补全适配 |
+| `ui` | 嵌入资源、主题和图标 |
+| `views` | GPUI 终端、文件、编辑器、监控与会话展示 |
+| `alacrterm` | 启动、工作区、标签与分屏、会话操作和升级 UI |
+
+`views` 在 `src/lib.rs` 暴露五个模块，共享 GPUI 依赖和测试配置。模块内部使用私有项或限定在模块内的可见性，跨视图操作由应用层协调。
+
+- `views::terminal` 负责 PTY 适配、输入、IME、补全交互与绘制。
+- `views::files` 负责目录导航、文件操作与传输面板。
+- `views::editor` 负责预览缓存、文本编辑、保存与关闭交互。
+- `views::monitor` 负责监控订阅、采样历史与状态栏展示。
+- `views::sessions` 提供命令面板与欢迎页共用的会话摘要和命令面板行布局。应用层处理打开、编辑和删除操作。
+
+主要依赖方向如下，完整关系以 Cargo 清单为准。
 
 ```mermaid
 flowchart TD
-    A[alacrterm：应用与 UI 策略] --> V[terminal_view]
-    A --> C[settings / session / transfer]
-    A --> P[platform]
-    A --> U[updater]
-    V --> T[terminal]
-    T --> S[ssh]
-    H[Windows update helper] --> U
-    A --> X[util]
+    alacrterm --> views
+    alacrterm --> sessions & platform & updater
+    sessions --> settings
+    views --> terminal_core & runtime & ui & remote_files
+    runtime --> completion & host_info & remote_files & ssh
+    completion --> shell & settings
+    views --> host_info & sessions & completion & ssh
+    remote_files --> ssh
+    settings & platform & updater & remote_files --> foundation
 ```
 
-图中展示主要职责链，完整依赖以各 crate 的 `Cargo.toml` 为准。`terminal` 本身使用 GPUI 实体，不是完全脱离 UI 执行环境的模拟器库；`ssh` 不依赖 GPUI，跨执行器通过命令和事件通道通信。
+`scripts/test/test_architecture.py` 从 Cargo 元数据检查工作区依赖和直接声明的外部依赖。测试依赖可使用本地 SSH 服务端。生产代码中，终端核心和补全模块不依赖传输实现，文件与编辑视图通过 `remote_files` 使用远端能力。
 
 ## 启动与应用生命周期
 
@@ -66,9 +79,9 @@ Terminal 通知 → TerminalView 重绘 → TerminalElement 布局、绘制
 
 `TerminalTarget` 区分本地与 SSH。`TerminalBackend` 统一写入、调整尺寸和关闭接口：本地由 Alacritty PTY 事件循环驱动；远端由 russh 连接提供字节流，不启动本地 `ssh` 子进程。`LaunchOptions` 注入 Shell 准备、SSH 会话准备、X11 目标和自定义 OSC 解码器，具体脚本由应用层持有。
 
-`ssh` 使用独立线程中的 Tokio 运行时。远端输出按块发送并受待消费字节额度约束，最后一个消费者释放数据后归还额度；断开关闭等待，避免输出积压阻塞退出。终端侧批量消费已就绪事件并合并通知，远端 VT 解析目前仍在 UI 执行路径上。协议响应、标题、剪贴板等解析器事件需要及时处理，不能只刷新网格。
+`ssh` 使用进程内共享的 Tokio 运行时。远端输出按块发送并受待消费字节额度约束，最后一个消费者释放数据后归还额度；断开关闭等待，避免输出积压阻塞退出。终端侧批量消费已就绪事件并合并通知，远端 VT 解析目前仍在 UI 执行路径上。协议响应、标题、剪贴板等解析器事件需要及时处理，不能只刷新网格。
 
-终端状态与进程/连接生命周期归 `terminal` 和后端所有。视图持有订阅、输入状态和光标任务；重连替换网络任务并清理旧的定时状态。不得在 `session` 的保存记录中复制一套实时连接状态。
+终端状态与进程/连接生命周期归 `views::terminal::model` 和后端所有。视图持有订阅、输入状态和光标任务；重连替换网络任务并清理旧的定时状态。不得在 `sessions` 的保存记录中复制一套实时连接状态。
 
 ### 输入与绘制
 
@@ -80,7 +93,7 @@ GPUI 先派发匹配上下文的 Action，再进入终端按键处理。`Termina
 
 ### 补全
 
-`terminal_view` 管理补全会话、选择、弹窗及输入替换，应用层 `completion/` 实现 `CompletionService`，提供命令、历史、参数、路径与项目候选。即时候选与后台查询分开，后台结果通过代次/上下文检查防止覆盖更新输入。远端目录查询通过 SFTP，避免向交互式命令行插入查询命令。初始补全与已输入命令完全匹配时，Enter 可直接交给终端执行。
+`views::terminal` 管理补全会话、选择、弹窗及输入替换，`completion` 实现 `CompletionService`，提供命令、历史、参数、路径与项目候选。即时候选与后台查询分开，后台结果通过代次/上下文检查防止覆盖更新输入。远端目录查询通过 SFTP，避免向交互式命令行插入查询命令。初始补全与已输入命令完全匹配时，Enter 可直接交给终端执行。
 
 补全的自动触发仅来自字符提交（含输入法提交）；手动触发仍可用。删除只过滤当前会话缓存，不发新查询，删空关闭；空输入的上下键交给 Shell，历史和光标恢复仅同步输入，不自动弹窗。输入时取消旧查询而不关闭已有面板，立即更新即时/缓存候选，再原位替换后台结果；等待期间保留的旧显示不能接受或拦截 Enter/Tab。缓存复用校验目录、Shell、替换范围、路径目录及引用语法，选择与滚动位置尽量保留。
 
@@ -92,7 +105,7 @@ GPUI 先派发匹配上下文的 Action，再进入终端按键处理。`Termina
 
 ## Shell 集成与 SSH
 
-应用层 `shell_integration/` 使用 `include_str!` 将 `scripts/shell_integration/` 脚本编译进程序，安装包不需要额外的脚本目录。
+`shell` 使用 `include_str!` 将 `scripts/shell_integration/` 脚本编译进程序，安装包不需要额外的脚本目录。
 
 本地仅 PowerShell 支持提示功能：将脚本写入会话专属临时目录，通过 `-NoExit -File` 加载，保留原有启动配置。临时资源由 PTY 生命周期持有，结束后释放；自定义 Shell 参数会跳过本地注入。本地 Bash、Zsh 不注入集成脚本、不改写 `ZDOTDIR`，也不显示命令提示；SSH 集成不受影响。
 
@@ -100,15 +113,17 @@ GPUI 先派发匹配上下文的 Action，再进入终端按键处理。`Termina
 
 脚本通过 OSC 上报命令阶段、工作目录、Shell 类型和可用命令，`protocol.rs` 解码应用扩展，终端核心统一维护集成脚本上报的 cwd、OSC 7 与标题目录线索，文件管理器读取同一目录状态跟随远端 `cd`；精确上报不被标题中的缩写路径覆盖。未启用集成时仍可利用远端已有的 OSC 输出和目录线索，但信息完整程度取决于 Shell。
 
-SSH 认证支持 agent、密钥与配置的密码。默认主机密钥策略对未知主机请求用户确认并保存到 `known_hosts`，已知主机密钥变化时拒绝连接。`SshFs` 按需建立 SFTP 连接，独立于交互终端的数据流。
+SSH 认证支持 agent、密钥与配置的密码。默认主机密钥策略对未知主机请求用户确认并保存到 `known_hosts`，已知主机密钥变化时拒绝连接。浏览和补全优先在已认证连接上打开专用 SFTP 通道，无法复用时回退到独立连接。长传输使用独立连接，可以在终端关闭后继续。
+
+连接建立后，主机探测使用单独的 exec 通道，限时 8 秒，最多接受 8 KiB 输出。结果按窗格和连接实例校验，保存图标时再次核对会话 ID、主机和端口。切换目录时保留采样历史和速率基线，合并 250 毫秒内的连续变化后重新打开监控通道。远端通过 `pwd -P` 解析符号链接，再按最长完整路径前缀选择挂载点。
 
 ## 文件管理、预览与传输
 
-`sidebar_panel/sessions.rs` 负责会话树的 UI 选择和展开状态，`session` 负责数据编辑与保存。稳定 ID 用于跨对话框、移动和重命名定位记录，树路径用于当次结构操作。
+`alacrterm/src/sessions.rs` 负责会话树状态和操作，`sessions` 负责数据编辑与保存。稳定 ID 用于跨对话框、移动和重命名定位记录，树路径用于当次结构操作。
 
-`sidebar_panel/files.rs` 负责当前文件系统、目录、选择及加载状态，本地使用文件系统接口，远端使用 `SshFs`。工具栏与路径输入框固定，文件列表单独滚动；文件夹单击选择、双击跳转。路径输入支持候选，跳转失败时保留输入、清空列表并提示错误。
+`views/src/files/state.rs` 负责当前文件系统、目录、选择及加载状态，本地使用文件系统接口，远端使用 `SshFs`。工具栏与路径输入框固定，文件列表单独滚动；文件夹单击选择、双击跳转。路径输入支持候选，跳转失败时保留输入、清空列表并提示错误。
 
-`file_open.rs` 在下载后将文本交给内置编辑器，其他文件交给系统程序。`editor_window.rs` 协调多标签与关闭保护；子模块 `text_document` 管理 UTF-8 BOM、原始换行和保存版本，`text_editor` 管理编辑交互，`view` 负责布局，`save_controller` 与 `remote_save` 处理保存及冲突检查。`preview_cache.rs` 管理缓存租约。保存前按大小和 SHA-256 内容指纹比较远端副本，变化时提供取消、重新加载或明确覆盖选项；这是乐观并发检查，SFTP 不提供将校验和替换合并为原子操作的通用接口。退出应用时仍直接丢弃未保存内容。`transfer_manager.rs` 将 SSH 传输事件适配到 `transfer` 状态模型与 UI。取消请求不立即删除任务，等待工作线程清理未完成文件后再完成收尾；已完成文件及源文件保留。上传（含预览保存）先写入目标同目录的随机独占临时文件，关闭并确认成功后替换目标；取消或失败只清理临时文件，原文档保持不变。支持时使用 OpenSSH `posix-rename` 原子覆盖，通过同一认证连接上的独立 SFTP 通道提交；不支持的服务器可使用普通 rename，拒绝覆盖时返回错误，绝不先删除原文件。保存符号链接时跟随其目标，并保留原有权限位。`SshFs` 统一追踪排队和运行中的传输，包括预览写回。连接和目录扫描可取消，文件复制取消也可中断网络等待。远端清理依赖 SFTP 连接和权限；无法删除时记录警告，不能保证离线远端已清理。
+`file_open.rs` 在下载后将文本交给内置编辑器，其他文件交给系统程序。`views/src/editor/mod.rs` 协调多标签与关闭保护；子模块 `text_document` 管理 UTF-8 BOM、原始换行和保存版本，`text_editor` 管理编辑交互，`view` 负责布局，`save_controller` 与 `remote_save` 处理保存及冲突检查。`preview_cache.rs` 管理缓存租约。保存前按大小和 SHA-256 内容指纹比较远端副本，变化时提供取消、重新加载或明确覆盖选项；这是乐观并发检查，SFTP 不提供将校验和替换合并为原子操作的通用接口。退出应用时仍直接丢弃未保存内容。`transfer_manager.rs` 将 SSH 传输事件适配到 `remote_files` 状态模型与 UI。取消请求不立即删除任务，等待工作线程清理未完成文件后再完成收尾；已完成文件及源文件保留。上传（含预览保存）先写入目标同目录的随机独占临时文件，关闭并确认成功后替换目标；取消或失败只清理临时文件，原文档保持不变。支持时使用 OpenSSH `posix-rename` 原子覆盖，通过同一认证连接上的独立 SFTP 通道提交；不支持的服务器可使用普通 rename，拒绝覆盖时返回错误，绝不先删除原文件。保存符号链接时跟随其目标，并保留原有权限位。`SshFs` 统一追踪排队和运行中的传输，包括预览写回。连接和目录扫描可取消，文件复制取消也可中断网络等待。远端清理依赖 SFTP 连接和权限；无法删除时记录警告，不能保证离线远端已清理。
 
 ## 配置、资源与日志
 
@@ -122,6 +137,8 @@ SSH 认证支持 agent、密钥与配置的密码。默认主机密钥策略对�
 | macOS | `~/Library/Application Support/Alacrterm` |
 | Linux | `$XDG_CONFIG_HOME/alacrterm`，默认 `~/.config/alacrterm` |
 
+最近会话与系统图标在 250 毫秒内合并写入 `sessions.state.json`。结构变更原子写入 `sessions.json` 并递增版本号。状态文件缺失、损坏或版本过期时使用主文件快照。旧版主文件默认版本为 0。
+
 主要文件为 `settings.json`、`sessions.json`、可选 `keymap.json` 和独立的 `update.json`。`settings.json` 顶层保存应用偏好，`terminal` 子项保存终端参数。Debug 构建使用仓库根目录下被 Git 忽略的 `config/`，不与发布配置互相回退。按需创建配置目录。缺少 `settings.json` 时会将同目录的 `app.json` 与 `terminal.json` 合并迁移并保留未知字段，成功写入、校验后删除旧文件；已有有效的 `settings.json` 时仅以新文件为准，并清理残留旧文件。迁移解析失败时不创建新文件，也不覆盖原配置。应用使用统一配置快照与补丁入口：先校验并原子保存，再更新运行时主题和终端；保存失败保持原设置并提示。设置窗口和字号快捷键使用同一套 `Preference` 操作，只写入修改的键。补全开关按 `terminal.suggestions` 内的单个字段更新，保留未知字段和省略的默认值。字号、字重、行高和对比度范围由解析与控件共用。监听配置父目录以支持原子替换，防抖后在后台解析；无效外部修改保留最后有效配置，相同内容（包括自身保存、仅格式变化）不重复应用。
 
 `SettingsStore` 按字段合并，保留未知字段；损坏 JSON 不直接覆盖。配置与会话使用同目录临时文件和原子替换，保存错误返回调用方；终端数值配置集中校验。安装包不携带用户配置。
@@ -130,7 +147,7 @@ SSH 认证支持 agent、密钥与配置的密码。默认主机密钥策略对�
 
 SVG 图标和默认按键通过 `rust-embed` 提供；Shell 脚本通过 `include_str!` 嵌入。`assets/app-icon.svg` 为图标单一真源，派生的 `app-icon.ico` 用于 Windows 可执行文件及安装器；预生成的 `assets/app-icon-128.png`、`app-icon-256.png` 和 `app-icon.icns` 分别用于 Linux 与 macOS，打包直接复制。修改 SVG 后安装 `scripts/packaging/requirements-icons.txt` 中的手动生成依赖，运行 `python scripts/packaging/generate_icons.py` 更新并提交派生文件；Windows 安装目录无需另放 ICO。
 
-全局主题和终端配色位于 `themes/global`、`themes/terminal`。外部资源覆盖内置默认；`util::resource_registry` 管理资源与目录监听，应用的 `resource_registry.rs` 提供 GPUI 适配。无效修改保留最后有效资源，删除恢复默认；后台解析与去抖后回到 UI 应用结果，旧代次通知被丢弃。偏好和资源是两类数据，资源热更新不反向保存用户偏好。
+全局主题和终端配色位于 `themes/global`、`themes/terminal`。外部资源覆盖内置默认；`foundation::resource_registry` 管理资源与目录监听，应用的 `resource_registry.rs` 提供 GPUI 适配。无效修改保留最后有效资源，删除恢复默认；后台解析与去抖后回到 UI 应用结果，旧代次通知被丢弃。偏好和资源是两类数据，资源热更新不反向保存用户偏好。
 
 ### 日志
 
@@ -211,12 +228,11 @@ GitHub Repository Secrets：
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked -p alacrterm -p terminal -p terminal_view -p completion -p shell_integration -p updater -p alacrterm-update-helper -p util -p settings -p session -p transfer -p platform
-cargo test --locked -p ssh --lib --test roundtrip
+cargo test --workspace --all-features --locked
 python -m unittest discover -s scripts/test -p 'test_*.py'
 bash scripts/test/test_sparkle_state.sh
 ```
 
-修改能力模块时补充对应 crate 的定向验证，例如 `settings`、`session`、`ssh`、`transfer` 或 `platform`。需要宿主显示与实际 WayX 的测试可能默认忽略，不能把跳过视为已验证。上述命令也不代表整个 workspace 的所有测试已覆盖。
+修改能力模块时补充对应 crate 的定向验证，例如 `settings`、`sessions`、`ssh`、`remote_files` 或 `platform`。需要宿主显示与实际 WayX 的测试可能默认忽略，不能把跳过视为已验证。上述命令也不代表整个 workspace 的所有测试已覆盖。
 
 Linux 检查不能替代 Windows ConPTY/Inno 或 macOS AppKit/Sparkle 原生验证。布局、焦点、拖动和菜单需要 GUI 回归；在线升级需要真实签名与前后两个版本的安装演练，覆盖取消、损坏包、多实例、路径含空格、未保存文件及用户配置保留。

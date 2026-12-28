@@ -353,7 +353,7 @@ fn runtime_dir() -> Result<PathBuf> {
 /// Pipe readers own their rolling writers; raw output does not pass through log filters.
 fn capture_output(
     mut reader: impl std::io::Read + Send + 'static,
-    mut writer: util::logging::OutputLog,
+    mut writer: foundation::logging::OutputLog,
 ) -> std::io::Result<std::sync::mpsc::Receiver<()>> {
     let (finished, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -371,9 +371,9 @@ fn capture_output(
     Ok(receiver)
 }
 
-fn wayx_log(stream: &str) -> Option<util::logging::OutputLog> {
-    util::logging::wayx_log_directory()
-        .and_then(|directory| util::logging::output_log(&directory, stream).ok())
+fn wayx_log(stream: &str) -> Option<foundation::logging::OutputLog> {
+    foundation::logging::wayx_log_directory()
+        .and_then(|directory| foundation::logging::output_log(&directory, stream).ok())
 }
 
 impl Wayx {
@@ -560,7 +560,7 @@ mod tests {
             ("wayx", b"stdout\n".as_slice()),
             ("wayx-err", b"stderr\xff\n".as_slice()),
         ] {
-            let writer = util::logging::output_log(&base, stream).unwrap();
+            let writer = foundation::logging::output_log(&base, stream).unwrap();
             let finished = capture_output(std::io::Cursor::new(bytes.to_vec()), writer).unwrap();
             finished.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(
