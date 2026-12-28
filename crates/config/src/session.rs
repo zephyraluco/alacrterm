@@ -58,6 +58,7 @@ impl fmt::Debug for SessionTarget {
 pub type SessionPath = Vec<usize>;
 
 /// 会话列表里的一个条目。
+#[derive(Clone)]
 pub enum SessionEntry {
     Folder(SessionFolder),
     Session(SessionRecord),
@@ -95,6 +96,7 @@ impl SessionEntry {
     }
 }
 
+#[derive(Clone)]
 pub struct SessionFolder {
     pub id: u64,
     pub name: String,
@@ -330,6 +332,7 @@ impl From<PersistedEntry> for SessionEntry {
     }
 }
 
+#[derive(Clone)]
 pub struct SessionTree {
     entries: Vec<SessionEntry>,
     next_id: u64,
