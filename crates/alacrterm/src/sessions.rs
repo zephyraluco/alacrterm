@@ -127,7 +127,14 @@ impl SessionsState {
         })
     }
 
-    fn persist(&self) -> std::io::Result<()> {
+    // Recent-session metadata is best effort. Structural edits must propagate errors.
+    fn persist(&self) {
+        if let Err(error) = self.try_persist() {
+            log::warn!("保存最近会话失败：{error}");
+        }
+    }
+
+    fn try_persist(&self) -> std::io::Result<()> {
         SessionTree::persist(self.tree.entries(), &self.expanded, &self.recent)
     }
 
@@ -142,7 +149,7 @@ impl SessionsState {
     }
 
     fn commit_tree(&mut self, next: Self, cx: &mut Context<Self>) -> bool {
-        let result = next.persist();
+        let result = next.try_persist();
         self.publish(next, result.map_err(Into::into), cx)
     }
 
@@ -157,7 +164,7 @@ impl SessionsState {
             if !next.tree.update_record(record.id, record) {
                 return Err(std::io::Error::other("会话不存在"));
             }
-            next.persist()
+            next.try_persist()
         });
         self.publish(next, result, cx)
     }
@@ -192,9 +199,7 @@ impl SessionsState {
             return;
         }
         self.push_recent(id);
-        if let Err(error) = self.persist() {
-            log::warn!("保存最近会话失败：{error}");
-        }
+        self.persist();
         cx.notify();
     }
 
