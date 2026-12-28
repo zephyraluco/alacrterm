@@ -55,14 +55,7 @@ impl EditorWindow {
                 let _lease = lease;
                 let (contents, version, format) = cx
                     .background_executor()
-                    .spawn(async move {
-                        let contents = format.encode(&snapshot.to_string());
-                        let version = RemoteVersion::of(&contents);
-                        let (_, format) = TextFormat::decode(
-                            std::str::from_utf8(&contents).expect("encoded editor text is UTF-8"),
-                        );
-                        (contents, version, format)
-                    })
+                    .spawn(async move { format.prepare_save(&snapshot.to_string()) })
                     .await;
                 if !overwrite {
                     let source = fs.clone();

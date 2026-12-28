@@ -37,12 +37,26 @@ impl LineEnding {
 #[derive(Clone, Debug)]
 pub(super) struct TextFormat {
     pub(super) bom: bool,
-    endings: std::sync::Arc<[LineEnding]>,
+    endings: std::sync::Arc<Vec<LineEnding>>,
     preferred: LineEnding,
-    baseline: std::sync::Arc<str>,
+    baseline: std::sync::Arc<String>,
 }
 impl TextFormat {
     pub(super) fn decode(source: &str) -> (String, Self) {
+        let format = Self::from_source(source);
+        ((*format.baseline).clone(), format)
+    }
+
+    pub(super) fn prepare_save(&self, text: &str) -> (Vec<u8>, RemoteVersion, Self) {
+        let contents = self.encode(text);
+        let version = RemoteVersion::of(&contents);
+        let format = Self::from_source(
+            std::str::from_utf8(&contents).expect("encoded editor text is UTF-8"),
+        );
+        (contents, version, format)
+    }
+
+    fn from_source(source: &str) -> Self {
         let bom = source.starts_with('\u{feff}');
         let source = source.strip_prefix('\u{feff}').unwrap_or(source);
         let mut text = String::with_capacity(source.len());
@@ -68,15 +82,12 @@ impl TextFormat {
             }
         }
         let preferred = endings.first().copied().unwrap_or(LineEnding::Lf);
-        (
-            text.clone(),
-            Self {
-                bom,
-                endings: endings.into(),
-                preferred,
-                baseline: text.into(),
-            },
-        )
+        Self {
+            bom,
+            endings: endings.into(),
+            preferred,
+            baseline: text.into(),
+        }
     }
     pub(super) fn encoding(&self) -> &'static str {
         if self.bom { "UTF-8 with BOM" } else { "UTF-8" }
@@ -92,8 +103,13 @@ impl TextFormat {
         }
     }
     pub(super) fn encode(&self, text: &str) -> Vec<u8> {
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        let text = normalized.as_str();
+        let normalized;
+        let text = if text.contains('\r') {
+            normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            normalized.as_str()
+        } else {
+            text
+        };
         let lines: Vec<_> = text.split_inclusive('\n').collect();
         let mut endings = vec![self.preferred; lines.len()];
         if self.endings.iter().any(|ending| *ending != self.preferred) {
