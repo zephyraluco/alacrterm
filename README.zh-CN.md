@@ -93,7 +93,7 @@ sudo apt install ./alacrterm-<版本>-linux-x64.deb
 
 ## 文件管理与预览编辑
 
-- 文件侧边栏跟随当前 SSH 终端的工作目录，使用独立 SFTP 连接浏览目录，大文件传输时仍保持流畅。
+- 文件侧边栏跟随当前 SSH 终端的工作目录，优先复用已认证的 SSH 连接浏览目录。文件传输使用独立连接，关闭标签后仍可继续。
 - 文本文件在内置多标签编辑器中打开，保留 UTF-8 BOM 与原始换行，保存前执行 SHA-256 冲突检查并通过临时文件原子替换（服务端支持时使用 `posix-rename`）；非文本文件交给系统默认程序打开。
 
 ## SSH 系统监控
@@ -122,7 +122,7 @@ sudo apt install ./alacrterm-<版本>-linux-x64.deb
 
 ## 文件与资源
 
-- **用户文件**：`settings.json`、`sessions.json`、可选 `keymap.json` 和 `update.json`。Debug 构建使用仓库根目录下的 `config/`（Git 忽略，不打进安装包）。
+- **用户文件**：`settings.json`、`sessions.json`、`sessions.state.json`、可选 `keymap.json` 和 `update.json`。Debug 构建使用仓库根目录下的 `config/`（Git 忽略，不打进安装包）。
 - **主题资源**：全局界面主题与终端配色位于 `themes/global` 和 `themes/terminal`，支持外部资源热重载。
 - **日志**：按 UTC 每日滚动，默认保留七天，支持 `RUST_LOG` 覆盖，详见[架构文档](./docs/architecture.md#配置资源与日志)。
 - **图标**：文件与文件夹图标采用 [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme)（MIT）。
@@ -176,7 +176,6 @@ export SPARKLE_FRAMEWORK_DIR="$PWD/target/sparkle"
 cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features --locked
-cargo test --locked -p ssh --lib --test roundtrip
 python -m unittest discover -s scripts/test -p 'test_*.py'
 ```
 
