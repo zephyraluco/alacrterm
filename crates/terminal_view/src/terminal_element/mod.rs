@@ -114,7 +114,8 @@ pub(crate) struct GridCache {
     rem_size: Option<Pixels>,
     scale_factor: Option<f32>,
     /// 当前可见行列表 `(display_line, row_relative_layout)`，同帧或同 generation 时直接复用。
-    visible_rows: Vec<(i32, Rc<GridLayout>)>,
+    visible_rows: Rc<Vec<(i32, Rc<GridLayout>)>>,
+    visible_hashes: Vec<u64>,
     /// 按行内容哈希索引的行级布局池（跨滚轮滚动与流式输出复用未变行）。
     row_pool: HashMap<u64, Vec<CachedRow>>,
     /// APCA 最小对比度配色缓存 `(fg_bits, bg_bits) -> 调整后前景色`。
@@ -147,7 +148,7 @@ struct CachedCursorText {
 /// The information generated during layout that is necessary for painting.
 pub struct LayoutState {
     hitbox: Hitbox,
-    grids: Vec<(i32, Rc<GridLayout>)>,
+    grids: Rc<Vec<(i32, Rc<GridLayout>)>>,
     relative_highlighted_ranges: Vec<(Range, Hsla)>,
     cursor: Option<CursorLayout>,
     ime_cursor_bounds: Option<Bounds<Pixels>>,
@@ -780,7 +781,7 @@ impl Element for TerminalElement {
                     };
                 }
                 let hovered_link = last_hovered_word.as_ref().map(|word| word.word_match);
-                let grids: Vec<(i32, Rc<GridLayout>)> = if cache.generation == Some(generation)
+                let grids: Rc<Vec<(i32, Rc<GridLayout>)>> = if cache.generation == Some(generation)
                     && cache.link == hovered_link
                     && cache.clip == Some(intersection)
                     && cache.bounds == Some(content_bounds)
@@ -791,6 +792,9 @@ impl Element for TerminalElement {
                     let mut new_pool: HashMap<u64, Vec<CachedRow>> =
                         HashMap::with_capacity(old_pool.len());
                     let mut visible_rows = Vec::new();
+                    let mut hashes = Vec::new();
+                    let consecutive = cache.generation == Some(generation.wrapping_sub(1))
+                        && cache.link == hovered_link;
                     if intersection.size.height > px(0.) && intersection.size.width > px(0.) {
                         let line_height_px = f32::from(line_height);
                         let first =
@@ -804,16 +808,37 @@ impl Element for TerminalElement {
                             let row_link = cells.first().and_then(|first| {
                                 row_link_columns(first.point.line, hovered_link.as_ref())
                             });
-                            let hash = hash_row(cells, row_link);
-                            let layout = if let Some(hit) = new_pool.get(&hash).and_then(|bucket| {
-                                bucket.iter().find(|r| r.matches(cells, row_link))
-                            }) {
+                            let previous = visible_rows.len();
+                            let unchanged = consecutive
+                                && content.dirty_rows.as_ref().and_then(|rows| rows.get(index))
+                                    == Some(&false)
+                                && cache
+                                    .visible_rows
+                                    .get(previous)
+                                    .is_some_and(|(line, _)| *line == index as i32);
+                            let hash = if unchanged {
+                                cache.visible_hashes[previous]
+                            } else {
+                                hash_row(cells, row_link)
+                            };
+                            hashes.push(hash);
+                            let matches = |r: &CachedRow| {
+                                if unchanged {
+                                    Rc::ptr_eq(&r.layout, &cache.visible_rows[previous].1)
+                                } else {
+                                    r.matches(cells, row_link)
+                                }
+                            };
+                            let layout = if let Some(hit) = new_pool
+                                .get(&hash)
+                                .and_then(|bucket| bucket.iter().find(|r| matches(r)))
+                            {
                                 hit.layout.clone()
                             } else if let Some(reused) =
                                 old_pool.get_mut(&hash).and_then(|bucket| {
                                     bucket
                                         .iter()
-                                        .position(|r| r.matches(cells, row_link))
+                                        .position(matches)
                                         .map(|pos| bucket.swap_remove(pos))
                                 })
                             {
@@ -846,7 +871,8 @@ impl Element for TerminalElement {
                         }
                     }
                     cache.row_pool = new_pool;
-                    cache.visible_rows = visible_rows;
+                    cache.visible_rows = Rc::new(visible_rows);
+                    cache.visible_hashes = hashes;
                     cache.generation = Some(generation);
                     cache.link = hovered_link;
                     cache.clip = Some(intersection);
@@ -1023,7 +1049,7 @@ impl Element for TerminalElement {
                     };
 
                     // 1. 背景矩形（cell 非默认背景）
-                    for (display_line, grid) in &layout.grids {
+                    for (display_line, grid) in layout.grids.iter() {
                         let ro = row_origin(*display_line);
                         for rect in &grid.0 {
                             rect.paint(ro, &layout.dimensions, window);
@@ -1039,7 +1065,7 @@ impl Element for TerminalElement {
                     );
 
                     // 3. 批量文本 run
-                    for (display_line, grid) in &layout.grids {
+                    for (display_line, grid) in layout.grids.iter() {
                         let ro = row_origin(*display_line);
                         for batch in &grid.1 {
                             batch.paint(ro, &layout.dimensions, window, cx);
@@ -1047,7 +1073,7 @@ impl Element for TerminalElement {
                     }
 
                     // 4. 块字符矩形（subcell 网格）
-                    for (display_line, grid) in &layout.grids {
+                    for (display_line, grid) in layout.grids.iter() {
                         let ro = row_origin(*display_line);
                         for block_element_rect in &grid.2 {
                             block_element_rect.paint(ro, &layout.dimensions, window);

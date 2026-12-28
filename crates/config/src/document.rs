@@ -132,17 +132,27 @@ impl SettingsSnapshot {
 }
 
 pub fn load_snapshot() -> Result<SettingsSnapshot> {
-    SettingsSnapshot::parse(crate::unified_store()?.read()?)
+    crate::unified_store().map(|(_, snapshot)| snapshot)
 }
 
+#[cfg(test)]
 pub(super) fn commit_at(store: &SettingsStore, patch: SettingsPatch) -> Result<SettingsSnapshot> {
-    let next = SettingsSnapshot::parse(store.read()?)?.patched(patch)?;
+    write_patch(store, SettingsSnapshot::parse(store.read()?)?, patch)
+}
+
+fn write_patch(
+    store: &SettingsStore,
+    snapshot: SettingsSnapshot,
+    patch: SettingsPatch,
+) -> Result<SettingsSnapshot> {
+    let next = snapshot.patched(patch)?;
     store.write_document(&next.document)?;
     Ok(next)
 }
 
 pub fn commit(patch: SettingsPatch) -> Result<SettingsSnapshot> {
-    commit_at(&crate::unified_store()?, patch)
+    let (store, snapshot) = crate::unified_store()?;
+    write_patch(&store, snapshot, patch)
 }
 
 #[cfg(test)]

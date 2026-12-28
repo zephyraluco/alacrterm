@@ -198,15 +198,20 @@ fn remove_legacy_files(directory: &Path) {
 
 /// Migrate once, then remove obsolete files. An existing settings.json is
 /// authoritative, including omitted keys; legacy values must not reappear later.
+#[cfg(test)]
 fn unified_store_at(path: &Path) -> anyhow::Result<SettingsStore> {
+    open_settings(path).map(|(store, _)| store)
+}
+
+fn open_settings(path: &Path) -> anyhow::Result<(SettingsStore, SettingsSnapshot)> {
     let store = SettingsStore::new(path.to_owned());
     let directory = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("missing settings directory"))?;
     if path.try_exists()? {
-        SettingsSnapshot::parse(store.read()?)?;
+        let snapshot = SettingsSnapshot::parse(store.read()?)?;
         remove_legacy_files(directory);
-        return Ok(store);
+        return Ok((store, snapshot));
     }
     let read_legacy = |name: &str| -> anyhow::Result<Option<serde_json::Value>> {
         let file = directory.join(name);
@@ -234,14 +239,16 @@ fn unified_store_at(path: &Path) -> anyhow::Result<SettingsStore> {
         SettingsSnapshot::parse(document.clone())?;
         store.update(document.as_object().unwrap().clone())?;
         // Verify the persisted file before deleting either input.
-        SettingsSnapshot::parse(store.read()?)?;
+        let snapshot = SettingsSnapshot::parse(store.read()?)?;
         remove_legacy_files(directory);
+        return Ok((store, snapshot));
     }
-    Ok(store)
+    let snapshot = SettingsSnapshot::parse(store.read()?)?;
+    Ok((store, snapshot))
 }
 
-fn unified_store() -> anyhow::Result<SettingsStore> {
-    unified_store_at(&write_target(SETTINGS_CONFIG_RELATIVE_PATH))
+fn unified_store() -> anyhow::Result<(SettingsStore, SettingsSnapshot)> {
+    open_settings(&write_target(SETTINGS_CONFIG_RELATIVE_PATH))
 }
 
 #[cfg(test)]

@@ -206,8 +206,9 @@ impl TerminalView {
                     return;
                 }
                 self.search.query = text;
+                self.search.match_count = 0;
                 self.search.active_index = None;
-                self.run_search(true, None, cx);
+                self.run_search(true, Some(Duration::from_millis(60)), cx);
             }
             InputEvent::PressEnter { secondary, shift } => {
                 let delta = if *shift || *secondary { -1 } else { 1 };
@@ -313,9 +314,12 @@ impl TerminalView {
                         return;
                     }
                 }
-                let find_task =
-                    terminal.update(&mut cx, |terminal, cx| terminal.find_matches(searcher, cx));
+                let active = std::sync::Arc::new(());
+                let find_task = terminal.update(&mut cx, |terminal, cx| {
+                    terminal.find_matches(searcher, std::sync::Arc::downgrade(&active), cx)
+                });
                 let matches = find_task.await;
+                drop(active);
                 let _ = this.update(&mut cx, |this, cx| {
                     if !this.search.open || this.search.generation != generation {
                         return;

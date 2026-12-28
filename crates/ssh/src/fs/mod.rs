@@ -292,6 +292,29 @@ impl SshFs {
         })
     }
 
+    /// Stream a remote file on the transfer connection without creating a local copy.
+    pub async fn matches_sha256(
+        &self,
+        path: String,
+        size: u64,
+        digest: [u8; 32],
+    ) -> Result<bool, SshError> {
+        let matched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut transfer = self.send_transfer(TransferKind::Compare {
+            path,
+            size,
+            digest,
+            matched: matched.clone(),
+        });
+        while let Some(event) = transfer.events.next().await {
+            if let TransferEvent::Done(result) = event {
+                result?;
+                return Ok(matched.load(Ordering::Acquire));
+            }
+        }
+        Err(unexpected())
+    }
+
     /// 把远端这一个文件下到本地**指定的路径**(文件名由调用方定)。
     pub fn download_one(
         &self,

@@ -33,14 +33,7 @@ mod text_document;
 #[doc(hidden)]
 pub fn save_workload(source: &str) -> impl Fn(&str) -> u64 {
     let (_, format) = text_document::TextFormat::decode(source);
-    move |edited| {
-        let bytes = format.encode(edited);
-        let version = text_document::RemoteVersion::of(&bytes);
-        std::hint::black_box(text_document::TextFormat::decode(
-            std::str::from_utf8(&bytes).unwrap(),
-        ));
-        std::hint::black_box(version).size
-    }
+    move |edited| std::hint::black_box(format.prepare_save(edited)).1.size
 }
 
 mod text_editor;

@@ -802,6 +802,7 @@ pub(super) fn clear_saved_screen(term: &mut Term<ZedListener>) {
 pub(super) fn make_content(term: &mut Term<ZedListener>, last_content: &mut Content) -> Content {
     let mut cells = std::mem::take(&mut last_content.cells);
     let columns = term.columns();
+    let mut dirty_rows = None;
     let mut full = term.grid().display_offset() != 0
         || last_content.display_offset != 0
         || cells.len() != columns * term.screen_lines()
@@ -813,13 +814,16 @@ pub(super) fn make_content(term: &mut Term<ZedListener>, last_content: &mut Cont
             alacritty_terminal::term::TermDamage::Full => full = true,
             alacritty_terminal::term::TermDamage::Partial(lines) => {
                 let dirty: Vec<_> = lines.map(|damage| damage.line).collect();
+                let mut changed = vec![false; term.screen_lines()];
                 for line in dirty {
+                    changed[line] = true;
                     let row = &mut cells[line * columns..(line + 1) * columns];
                     for cell in row {
                         let point = AlacPoint::new(Line(line as i32), Column(cell.point.column));
                         cell.cell = terminal_cell_from_alacritty(&term.grid()[point]);
                     }
                 }
+                dirty_rows = Some(changed);
             }
         }
     }
@@ -851,6 +855,7 @@ pub(super) fn make_content(term: &mut Term<ZedListener>, last_content: &mut Cont
 
     let history_size = term.history_size();
     Content {
+        dirty_rows,
         cells,
         mode: terminal_modes_from_alacritty(content.mode),
         display_offset: content.display_offset,
@@ -936,9 +941,14 @@ pub(super) fn find_from_terminal_point(
     hyperlinks::find_from_grid_point(term, point, regex_searches, path_style)
 }
 
-pub(super) fn search_matches(term: &AlacrittyTerm, searcher: Search) -> Vec<Range> {
+pub(super) fn search_matches(
+    term: &AlacrittyTerm,
+    searcher: Search,
+    active: impl Fn() -> bool,
+) -> Vec<Range> {
     let mut searcher = searcher.into_alacritty();
     all_search_matches(term, &mut searcher)
+        .take_while(|_| active())
         .map(Range::from_alacritty)
         .collect()
 }
@@ -1085,10 +1095,12 @@ mod tests {
         let mut content = Content::default();
         content = make_content(&mut term, &mut content);
         let allocation = content.cells.as_ptr();
+        assert!(content.dirty_rows.is_none());
         let mut parser = Processor::<StdSyncHandler>::new();
         parser.advance(&mut *term, b"hello");
         content = make_content(&mut term, &mut content);
         assert_eq!(allocation, content.cells.as_ptr());
+        assert!(content.dirty_rows.as_ref().unwrap()[0]);
         assert_eq!(content.cells[0].cell.character(), 'h');
         assert_eq!(content.cells[4].cell.character(), 'o');
         assert_eq!(content.cursor.point.column, 5);
@@ -1171,18 +1183,26 @@ mod tests {
 
         // Literal, case-insensitive matches both `[foo]` and `[FOO]`.
         let literal_ci = Search::with_options("[foo]", false, false).unwrap();
-        let matches = search_matches(&term, literal_ci);
+        assert!(
+            search_matches(
+                &term,
+                Search::with_options("[foo]", false, false).unwrap(),
+                || false
+            )
+            .is_empty()
+        );
+        let matches = search_matches(&term, literal_ci, || true);
         assert_eq!(matches.len(), 2);
 
         // Literal, case-sensitive matches only `[foo]`.
         let literal_cs = Search::with_options("[foo]", false, true).unwrap();
-        let matches = search_matches(&term, literal_cs);
+        let matches = search_matches(&term, literal_cs, || true);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].start().line, 0);
 
         // Regex, case-sensitive matches `123`.
         let regex_cs = Search::with_options(r"\d{3}", true, true).unwrap();
-        let matches = search_matches(&term, regex_cs);
+        let matches = search_matches(&term, regex_cs, || true);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].start().line, 1);
 
