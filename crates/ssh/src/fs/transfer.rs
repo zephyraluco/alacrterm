@@ -773,6 +773,18 @@ fn commit_download(
     replace: bool,
 ) -> std::io::Result<()> {
     if replace {
+        #[cfg(unix)]
+        match std::fs::symlink_metadata(local) {
+            Ok(meta) if meta.is_file() => {
+                use std::os::unix::fs::PermissionsExt as _;
+                // Preserve access bits without granting setuid/setgid to downloaded code.
+                let mode = meta.permissions().mode() & 0o777;
+                std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode))?;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         return staged.persist(local).map_err(|e| e.error);
     }
     let mut candidate = local.to_owned();
@@ -793,6 +805,24 @@ fn commit_download(
         candidate = local.with_file_name(name);
     }
     unreachable!()
+}
+
+#[cfg(unix)]
+#[test]
+fn download_replacement_preserves_access_bits() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tool");
+    std::fs::write(&path, b"old").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    std::fs::write(temp.path(), b"new").unwrap();
+    commit_download(temp.into_temp_path(), &path, true).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    assert_eq!(
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
 }
 
 #[test]
