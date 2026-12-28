@@ -36,7 +36,7 @@ class ResolveTests(unittest.TestCase):
     def test_missing_failed_and_timed_out_runs_do_not_publish(self):
         ci = module('resolve_ci')
         with patch.object(ci, 'api', return_value=[{'workflow_runs': []}]):
-            with self.assertRaisesRegex(ValueError, 'push the commit'):
+            with self.assertRaisesRegex(ValueError, 'merge the commit into main'):
                 ci.resolve('owner/repo', 'sha', missing_timeout=0)
         with patch.object(ci, 'api', return_value=[{'workflow_runs': [self.run_fixture(conclusion='failure')]}]):
             with self.assertRaisesRegex(ValueError, 'did not succeed'):
