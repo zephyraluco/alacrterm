@@ -349,6 +349,8 @@ impl SelectionRange {
 // TODO: Un-pub
 #[derive(Clone)]
 pub struct Content {
+    /// Changed display rows since the previous snapshot. None invalidates every row.
+    pub dirty_rows: Option<Vec<bool>>,
     pub cells: Vec<IndexedCell>,
     pub mode: Modes,
     pub display_offset: usize,
@@ -392,6 +394,7 @@ impl Default for Content {
             scrolled_to_top: false,
             scrolled_to_bottom: false,
             bottom_row_occupied: false,
+            dirty_rows: None,
         }
     }
 }
@@ -898,34 +901,29 @@ impl Terminal {
             while let Some(first) = events.next().await {
                 // Bound each UI update by both event count and bytes. Do not delay
                 // the first event; drain only output already available in the queue.
-                let mut batch = vec![first];
-                let mut bytes = match &batch[0] {
+                let mut batch = vec![(first, RemoteMetadata::default())];
+                let mut bytes = match &batch[0].0 {
                     SshEvent::Data(data) => data.len(),
                     _ => 0,
                 };
-                while batch.len() < 64 && bytes < 128 * 1024 {
+                while batch.len() < 64 && bytes < 64 * 1024 {
                     let Some(Some(event)) = events.next().now_or_never() else {
                         break;
                     };
                     if let SshEvent::Data(data) = &event {
                         bytes += data.len();
                     }
-                    batch.push(event);
+                    batch.push((event, RemoteMetadata::default()));
                 }
                 // Keep a single scanner per connection. Await each batch so permits,
                 // event ordering and reconnect cancellation follow the existing pump.
                 let scan = move || {
-                    let parsed: Vec<_> = batch
-                        .into_iter()
-                        .map(|event| {
-                            let metadata = match &event {
-                                SshEvent::Data(data) => scanner.scan(data, decoder),
-                                _ => RemoteMetadata::default(),
-                            };
-                            (event, metadata)
-                        })
-                        .collect();
-                    (scanner, parsed)
+                    for (event, metadata) in &mut batch {
+                        if let SshEvent::Data(data) = event {
+                            *metadata = scanner.scan(data, decoder);
+                        }
+                    }
+                    (scanner, batch)
                 };
                 let (next, batch) = if bytes >= 8192 {
                     cx.background_spawn(async move { scan() }).await
@@ -2162,11 +2160,19 @@ impl Terminal {
         }
     }
 
-    pub fn find_matches(&self, searcher: Search, cx: &Context<Self>) -> Task<Vec<Range>> {
+    pub fn find_matches(
+        &self,
+        searcher: Search,
+        active: std::sync::Weak<()>,
+        cx: &Context<Self>,
+    ) -> Task<Vec<Range>> {
         let term = self.term.clone();
         cx.background_spawn(async move {
             let term = term.lock();
-            search_matches(&term, searcher)
+            if active.strong_count() == 0 {
+                return Vec::new();
+            }
+            search_matches(&term, searcher, || active.strong_count() != 0)
         })
     }
 
