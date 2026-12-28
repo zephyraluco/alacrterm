@@ -10,54 +10,7 @@ use sessions::secret_store::{OsKeyringStore, SecretStore, session_password_accou
 use sessions::session::{SessionEntry, SessionTree, delete_entry_passwords, sync_record_password};
 pub(crate) use sessions::session::{SessionPath, SessionRecord};
 
-/// Command palette search metadata (intentionally excludes connection credentials).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SessionSummary {
-    pub(crate) id: u64,
-    pub(crate) name: String,
-    pub(crate) folder: Option<String>,
-    pub(crate) user: String,
-    pub(crate) host: String,
-    pub(crate) port: u16,
-    pub(crate) system: Option<String>,
-}
-
-impl SessionSummary {
-    fn collect(entries: &[SessionEntry], folders: &mut Vec<String>, out: &mut Vec<Self>) {
-        for entry in entries {
-            match entry {
-                SessionEntry::Folder(folder) => {
-                    folders.push(folder.name.clone());
-                    Self::collect(&folder.children, folders, out);
-                    folders.pop();
-                }
-                SessionEntry::Session(record) => out.push(Self {
-                    id: record.id,
-                    name: record.name.clone(),
-                    folder: (!folders.is_empty()).then(|| folders.join(" / ")),
-                    user: record.user.clone(),
-                    host: record.host.clone(),
-                    port: record.port,
-                    system: record.system.clone(),
-                }),
-            }
-        }
-    }
-
-    pub(crate) fn system_icon(&self) -> Option<ui::system_icons::SystemIcon> {
-        self.system
-            .as_deref()
-            .and_then(ui::system_icons::SystemIcon::from_id)
-    }
-
-    pub(crate) fn endpoint(&self) -> String {
-        if self.port == 22 {
-            format!("{}@{}", self.user, self.host)
-        } else {
-            format!("{}@{}:{}", self.user, self.host, self.port)
-        }
-    }
-}
+use views::sessions::SessionSummary;
 
 const RECENT_SESSION_LIMIT: usize = 10;
 
@@ -190,10 +143,7 @@ impl SessionsState {
     }
 
     pub(crate) fn summaries(&self) -> Vec<SessionSummary> {
-        let mut folders = Vec::new();
-        let mut out = Vec::new();
-        SessionSummary::collect(self.tree.entries(), &mut folders, &mut out);
-        out
+        SessionSummary::from_entries(self.tree.entries())
     }
 
     /// 返回最近打开过的已保存远程连接摘要（按最近打开先后排序，最多 `limit` 条）。

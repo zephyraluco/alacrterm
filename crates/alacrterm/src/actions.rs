@@ -12,7 +12,7 @@ use gpui::{Action, App, Axis, WeakEntity, actions};
 use gpui_kit::component::WindowExt as _;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use terminal_view::RenderSettings;
+use views::terminal::RenderSettings;
 
 use crate::AppRoot;
 use crate::app_config::{self, Preference};

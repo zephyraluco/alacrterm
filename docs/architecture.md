@@ -4,7 +4,7 @@ Alacrterm 是基于 Rust、GPUI 和 gpui-kit 的桌面终端，支持本地 Shel
 
 ## 模块与依赖
 
-工作区包含 17 个 crate。应用入口组装窗口和服务，各个视图只负责对应的交互。下表按职责列出维护入口。
+工作区包含 15 个 crate。应用入口组装窗口和服务，各个视图只负责对应的交互。下表按职责列出维护入口。
 
 | Crate | 职责 |
 | --- | --- |
@@ -21,23 +21,28 @@ Alacrterm 是基于 Rust、GPUI 和 gpui-kit 的桌面终端，支持本地 Shel
 | `updater` | 更新校验、下载、平台安装接口和 Sparkle 桥接 |
 | `runtime` | 启动参数、远端会话、脚本安装、主机探测和远端补全适配 |
 | `ui` | 嵌入资源、主题和图标 |
-| `terminal_view` | GPUI 终端实体、PTY 适配、输入、IME、补全交互与绘制 |
-| `files_view` | 文件列表、目录导航、文件操作与传输面板 |
-| `editor_view` | 预览缓存、编辑器、保存与关闭交互 |
-| `alacrterm` | 启动、工作区、标签与分屏、会话、监控和升级 UI |
+| `views` | GPUI 终端、文件、编辑器、监控与会话展示 |
+| `alacrterm` | 启动、工作区、标签与分屏、会话操作和升级 UI |
+
+`views` 在 `src/lib.rs` 暴露五个模块，共享 GPUI 依赖和测试配置。模块内部使用私有项或限定在模块内的可见性，跨视图操作由应用层协调。
+
+- `views::terminal` 负责 PTY 适配、输入、IME、补全交互与绘制。
+- `views::files` 负责目录导航、文件操作与传输面板。
+- `views::editor` 负责预览缓存、文本编辑、保存与关闭交互。
+- `views::monitor` 负责监控订阅、采样历史与状态栏展示。
+- `views::sessions` 提供命令面板与欢迎页共用的会话摘要和命令面板行布局。应用层处理打开、编辑和删除操作。
 
 主要依赖方向如下，完整关系以 Cargo 清单为准。
 
 ```mermaid
 flowchart TD
-    alacrterm --> terminal_view
-    alacrterm --> files_view & editor_view
+    alacrterm --> views
     alacrterm --> sessions & platform & updater
     sessions --> settings
-    terminal_view --> terminal_core & runtime & ui
+    views --> terminal_core & runtime & ui & remote_files
     runtime --> completion & host_info & remote_files & ssh
     completion --> shell & settings
-    files_view & editor_view --> ui & remote_files
+    views --> host_info & sessions & completion & ssh
     remote_files --> ssh
     settings & platform & updater & remote_files --> foundation
 ```
@@ -76,7 +81,7 @@ Terminal 通知 → TerminalView 重绘 → TerminalElement 布局、绘制
 
 `ssh` 使用进程内共享的 Tokio 运行时。远端输出按块发送并受待消费字节额度约束，最后一个消费者释放数据后归还额度；断开关闭等待，避免输出积压阻塞退出。终端侧批量消费已就绪事件并合并通知，远端 VT 解析目前仍在 UI 执行路径上。协议响应、标题、剪贴板等解析器事件需要及时处理，不能只刷新网格。
 
-终端状态与进程/连接生命周期归 `terminal_view::model` 和后端所有。视图持有订阅、输入状态和光标任务；重连替换网络任务并清理旧的定时状态。不得在 `sessions` 的保存记录中复制一套实时连接状态。
+终端状态与进程/连接生命周期归 `views::terminal::model` 和后端所有。视图持有订阅、输入状态和光标任务；重连替换网络任务并清理旧的定时状态。不得在 `sessions` 的保存记录中复制一套实时连接状态。
 
 ### 输入与绘制
 
@@ -88,7 +93,7 @@ GPUI 先派发匹配上下文的 Action，再进入终端按键处理。`Termina
 
 ### 补全
 
-`terminal_view` 管理补全会话、选择、弹窗及输入替换，`completion` 实现 `CompletionService`，提供命令、历史、参数、路径与项目候选。即时候选与后台查询分开，后台结果通过代次/上下文检查防止覆盖更新输入。远端目录查询通过 SFTP，避免向交互式命令行插入查询命令。初始补全与已输入命令完全匹配时，Enter 可直接交给终端执行。
+`views::terminal` 管理补全会话、选择、弹窗及输入替换，`completion` 实现 `CompletionService`，提供命令、历史、参数、路径与项目候选。即时候选与后台查询分开，后台结果通过代次/上下文检查防止覆盖更新输入。远端目录查询通过 SFTP，避免向交互式命令行插入查询命令。初始补全与已输入命令完全匹配时，Enter 可直接交给终端执行。
 
 补全的自动触发仅来自字符提交（含输入法提交）；手动触发仍可用。删除只过滤当前会话缓存，不发新查询，删空关闭；空输入的上下键交给 Shell，历史和光标恢复仅同步输入，不自动弹窗。输入时取消旧查询而不关闭已有面板，立即更新即时/缓存候选，再原位替换后台结果；等待期间保留的旧显示不能接受或拦截 Enter/Tab。缓存复用校验目录、Shell、替换范围、路径目录及引用语法，选择与滚动位置尽量保留。
 
@@ -114,11 +119,11 @@ SSH 认证支持 agent、密钥与配置的密码。默认主机密钥策略对�
 
 ## 文件管理、预览与传输
 
-`sidebar_panel/sessions.rs` 负责会话树的 UI 选择和展开状态，`sessions` 负责数据编辑与保存。稳定 ID 用于跨对话框、移动和重命名定位记录，树路径用于当次结构操作。
+`alacrterm/src/sessions.rs` 负责会话树状态和操作，`sessions` 负责数据编辑与保存。稳定 ID 用于跨对话框、移动和重命名定位记录，树路径用于当次结构操作。
 
-`files_view/src/files.rs` 负责当前文件系统、目录、选择及加载状态，本地使用文件系统接口，远端使用 `SshFs`。工具栏与路径输入框固定，文件列表单独滚动；文件夹单击选择、双击跳转。路径输入支持候选，跳转失败时保留输入、清空列表并提示错误。
+`views/src/files/state.rs` 负责当前文件系统、目录、选择及加载状态，本地使用文件系统接口，远端使用 `SshFs`。工具栏与路径输入框固定，文件列表单独滚动；文件夹单击选择、双击跳转。路径输入支持候选，跳转失败时保留输入、清空列表并提示错误。
 
-`file_open.rs` 在下载后将文本交给内置编辑器，其他文件交给系统程序。`editor_view/src/lib.rs` 协调多标签与关闭保护；子模块 `text_document` 管理 UTF-8 BOM、原始换行和保存版本，`text_editor` 管理编辑交互，`view` 负责布局，`save_controller` 与 `remote_save` 处理保存及冲突检查。`preview_cache.rs` 管理缓存租约。保存前按大小和 SHA-256 内容指纹比较远端副本，变化时提供取消、重新加载或明确覆盖选项；这是乐观并发检查，SFTP 不提供将校验和替换合并为原子操作的通用接口。退出应用时仍直接丢弃未保存内容。`transfer_manager.rs` 将 SSH 传输事件适配到 `remote_files` 状态模型与 UI。取消请求不立即删除任务，等待工作线程清理未完成文件后再完成收尾；已完成文件及源文件保留。上传（含预览保存）先写入目标同目录的随机独占临时文件，关闭并确认成功后替换目标；取消或失败只清理临时文件，原文档保持不变。支持时使用 OpenSSH `posix-rename` 原子覆盖，通过同一认证连接上的独立 SFTP 通道提交；不支持的服务器可使用普通 rename，拒绝覆盖时返回错误，绝不先删除原文件。保存符号链接时跟随其目标，并保留原有权限位。`SshFs` 统一追踪排队和运行中的传输，包括预览写回。连接和目录扫描可取消，文件复制取消也可中断网络等待。远端清理依赖 SFTP 连接和权限；无法删除时记录警告，不能保证离线远端已清理。
+`file_open.rs` 在下载后将文本交给内置编辑器，其他文件交给系统程序。`views/src/editor/mod.rs` 协调多标签与关闭保护；子模块 `text_document` 管理 UTF-8 BOM、原始换行和保存版本，`text_editor` 管理编辑交互，`view` 负责布局，`save_controller` 与 `remote_save` 处理保存及冲突检查。`preview_cache.rs` 管理缓存租约。保存前按大小和 SHA-256 内容指纹比较远端副本，变化时提供取消、重新加载或明确覆盖选项；这是乐观并发检查，SFTP 不提供将校验和替换合并为原子操作的通用接口。退出应用时仍直接丢弃未保存内容。`transfer_manager.rs` 将 SSH 传输事件适配到 `remote_files` 状态模型与 UI。取消请求不立即删除任务，等待工作线程清理未完成文件后再完成收尾；已完成文件及源文件保留。上传（含预览保存）先写入目标同目录的随机独占临时文件，关闭并确认成功后替换目标；取消或失败只清理临时文件，原文档保持不变。支持时使用 OpenSSH `posix-rename` 原子覆盖，通过同一认证连接上的独立 SFTP 通道提交；不支持的服务器可使用普通 rename，拒绝覆盖时返回错误，绝不先删除原文件。保存符号链接时跟随其目标，并保留原有权限位。`SshFs` 统一追踪排队和运行中的传输，包括预览写回。连接和目录扫描可取消，文件复制取消也可中断网络等待。远端清理依赖 SFTP 连接和权限；无法删除时记录警告，不能保证离线远端已清理。
 
 ## 配置、资源与日志
 

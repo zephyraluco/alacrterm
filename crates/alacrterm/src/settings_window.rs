@@ -17,7 +17,7 @@ use gpui_kit::component::{
     switch::Switch,
     v_flex,
 };
-use terminal_view::RenderSettings;
+use views::terminal::RenderSettings;
 
 use crate::AppRoot;
 use crate::app_config::{self, Preference};
@@ -279,7 +279,7 @@ fn number_field(
 }
 
 fn suggestion_group() -> SettingGroup {
-    type Read = fn(&terminal_view::SuggestionSettings) -> bool;
+    type Read = fn(&views::terminal::SuggestionSettings) -> bool;
     let fields: &[(&str, &str, Read, &str)] = &[
         (
             "命令建议",

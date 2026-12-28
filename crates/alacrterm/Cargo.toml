@@ -22,13 +22,11 @@ serde_json.workspace = true
 ui.workspace = true
 settings.workspace = true
 completion.workspace = true
-files_view.workspace = true
 platform.workspace = true
-editor_view.workspace = true
 runtime.workspace = true
 ssh.workspace = true
 host_info.workspace = true
-terminal_view.workspace = true
+views.workspace = true
 foundation = { workspace = true, features = ["logging", "watch", "shell"] }
 tokio = { workspace = true, features = ["time"] }
 updater.workspace = true

@@ -283,9 +283,7 @@ dependencies = [
  "cc",
  "completion",
  "criterion",
- "editor_view",
  "embed-resource",
- "files_view",
  "font-kit",
  "foundation",
  "futures",
@@ -306,10 +304,10 @@ dependencies = [
  "settings",
  "ssh",
  "tempfile",
- "terminal_view",
  "tokio",
  "ui",
  "updater",
+ "views",
 ]
 
 [[package]]
@@ -2028,26 +2026,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "editor_view"
-version = "0.1.6"
-dependencies = [
- "anyhow",
- "dirs 7.0.0",
- "foundation",
- "futures",
- "gpui",
- "gpui-kit",
- "log",
- "open",
- "remote_files",
- "russh",
- "russh-sftp",
- "tempfile",
- "tokio",
- "ui",
-]
-
-[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2328,22 +2306,6 @@ dependencies = [
  "libc",
  "thiserror 1.0.69",
  "winapi",
-]
-
-[[package]]
-name = "files_view"
-version = "0.1.6"
-dependencies = [
- "dirs 7.0.0",
- "foundation",
- "futures",
- "gpui",
- "gpui-kit",
- "log",
- "remote_files",
- "ssh",
- "tempfile",
- "ui",
 ]
 
 [[package]]
@@ -8661,35 +8623,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "terminal_view"
-version = "0.1.6"
-dependencies = [
- "alacritty_terminal",
- "anyhow",
- "completion",
- "foundation",
- "futures",
- "gpui",
- "gpui-kit",
- "libc",
- "log",
- "parking_lot 0.13.0",
- "percent-encoding",
- "polling",
- "regex",
- "remote_files",
- "runtime",
- "serde",
- "ssh",
- "sysinfo 0.40.5",
- "terminal_core",
- "thiserror 2.0.21",
- "ui",
- "url",
- "windows 0.62.2",
-]
-
-[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9513,6 +9446,40 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "views"
+version = "0.1.6"
+dependencies = [
+ "alacritty_terminal",
+ "anyhow",
+ "completion",
+ "dirs 7.0.0",
+ "foundation",
+ "futures",
+ "gpui",
+ "gpui-kit",
+ "host_info",
+ "libc",
+ "log",
+ "open",
+ "parking_lot 0.13.0",
+ "percent-encoding",
+ "polling",
+ "regex",
+ "remote_files",
+ "runtime",
+ "serde",
+ "sessions",
+ "ssh",
+ "sysinfo 0.40.5",
+ "tempfile",
+ "terminal_core",
+ "thiserror 2.0.21",
+ "ui",
+ "url",
+ "windows 0.62.2",
+]
 
 [[package]]
 name = "vswhom"

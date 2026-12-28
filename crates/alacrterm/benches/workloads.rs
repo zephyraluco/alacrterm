@@ -106,20 +106,20 @@ fn runtime(c: &mut Criterion) {
         ("single_row", b"\rprogress 50%".as_slice()),
         ("clear_screen", b"\x1b[2J\x1b[Hready"),
     ] {
-        let mut update = terminal_view::model::snapshot_workload();
+        let mut update = views::terminal::model::snapshot_workload();
         assert!(update(data) > 0);
         c.bench_function(&format!("snapshot/{name}"), |b| {
             b.iter(|| update(black_box(data)))
         });
     }
-    let mut scan = terminal_view::model::scanner_workload();
+    let mut scan = views::terminal::model::scanner_workload();
     let output = b"\x1b[32mINFO\x1b[0m request completed\r\n".repeat(1024);
     c.bench_function("ssh_metadata/1024", |b| b.iter(|| scan(black_box(&output))));
     let source = (0..2000)
         .map(|i| format!("line {i}{}", if i % 2 == 0 { "\r\n" } else { "\n" }))
         .collect::<String>();
     let edited = source.replace("line 888", "modified").replace("\r\n", "\n");
-    let save = editor_view::save_workload(&source);
+    let save = views::editor::save_workload(&source);
     assert!(save(&edited) > 0);
     c.bench_function("editor_save/mixed_2000", |b| {
         b.iter(|| save(black_box(&edited)))

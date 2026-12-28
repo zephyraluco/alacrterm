@@ -26,7 +26,7 @@ pub(super) struct ActiveContext {
     /// 活动标签页里聚焦的那一格。
     pane: Option<gpui::EntityId>,
     /// 它所属的连接实例（远端会话才有）。
-    session: Option<terminal_view::model::SessionId>,
+    session: Option<views::terminal::model::SessionId>,
     /// 是否已连上（本地会话恒为真）。
     connected: bool,
     /// 是不是远端会话（决定文件管理器入口）。

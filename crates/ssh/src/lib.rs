@@ -2,7 +2,7 @@
 //!
 //! 它不关心终端模拟器:输入是一串字节(键盘)、输出也是一串字节(远端 PTY 的原样输出),
 //! 中间那层 SSH 协议(握手 / 认证 / 加密 / 信道流控)全在这里([`session`])。
-//! 调用方(见 `crates/terminal_view` 的 SSH 后端)只需要:
+//! 调用方(见 `crates/views/src/terminal` 的 SSH 后端)只需要:
 //!
 //! 1. [`SshSession::connect`] 建连(交互式 shell)或 [`SshSession::connect_exec`] 跑单条命令,
 //!    并拿到一个事件流([`SshEvent`]);

@@ -1,12 +1,12 @@
 use crate::AppRoot;
-use editor_view::{
-    FileOpenRequest, handoff_to_existing_window, open_in_system, open_new_editor_window,
-    should_edit,
-};
-use files_view::DownloadedFile;
 use gpui::Context;
 use gpui_kit::component::notification::Notification;
 use std::sync::Arc;
+use views::editor::{
+    FileOpenRequest, handoff_to_existing_window, open_in_system, open_new_editor_window,
+    should_edit,
+};
+use views::files::DownloadedFile;
 impl AppRoot {
     /// 分类已下载的远端文件：文本进入独立编辑器窗口，其它文件交给系统默认程序。
     pub(crate) fn open_downloaded_file(&mut self, file: DownloadedFile, cx: &mut Context<Self>) {

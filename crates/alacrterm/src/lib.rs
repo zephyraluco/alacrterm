@@ -22,7 +22,7 @@ mod resource_registry;
 mod sessions;
 mod settings_window;
 mod system_fonts;
-mod system_monitor;
+use views::monitor as system_monitor;
 mod tab_bar;
 mod terminal_panel;
 pub mod updates;
@@ -35,7 +35,6 @@ pub mod x11;
 use std::sync::Arc;
 
 use command_palette::CommandPalette;
-use files_view::{FileManagerPanel, FilesCallbacks, FilesState, TransferDone, TransferManager};
 #[cfg(not(target_os = "macos"))]
 use gpui::Anchor;
 use gpui::{
@@ -58,6 +57,7 @@ use gpui_kit::component::{
 use sessions::SessionsState;
 use tab_bar::{TerminalDockSkin, TerminalTabBar};
 use terminal_panel::TabPane;
+use views::files::{FileManagerPanel, FilesCallbacks, FilesState, TransferDone, TransferManager};
 
 /// 应用根视图（只存共享状态）。
 ///
@@ -201,7 +201,7 @@ impl AppRoot {
                 let _ = notify_root.update(cx, |root, cx| root.notify(note, cx));
             }),
             allocate_preview: Arc::new(|name, cx| {
-                editor_view::preview_cache::PreviewCache::global(cx).allocate(name)
+                views::editor::preview_cache::PreviewCache::global(cx).allocate(name)
             }),
         };
         let files = cx.new(|cx| FilesState::new(window, files_callbacks, transfers.clone(), cx));
@@ -351,7 +351,7 @@ impl AppRoot {
     /// `session` = 写回那条连接；文件树已经切到别的连接时这次刷新会被忽略。
     pub(crate) fn reload_files_dir(
         &mut self,
-        session: terminal_view::model::SessionId,
+        session: views::terminal::model::SessionId,
         dir: &str,
         cx: &mut Context<Self>,
     ) {

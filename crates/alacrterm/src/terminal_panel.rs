@@ -29,8 +29,8 @@ use gpui_kit::component::{
     resizable::resize_handle,
     v_flex,
 };
-use terminal_view::model::{SessionId, SshFs, TerminalTarget};
-use terminal_view::{RenderSettings, TerminalView};
+use views::terminal::model::{SessionId, SshFs, TerminalTarget};
+use views::terminal::{RenderSettings, TerminalView};
 
 use crate::AppRoot;
 use crate::app_config;
@@ -662,7 +662,7 @@ impl TabPane {
 
     /// 当前格子所在远端目录（远端 shell 上报的 OSC 7）。
     ///
-    /// 「文件管理器跟着终端走」就看它（见 [`files_view::FilesState`]），
+    /// 「文件管理器跟着终端走」就看它（见 [`views::files::FilesState`]），
     /// 所以只问**聚焦**那一格：远端 shell 一 `cd`，面板就跟着换目录。
     pub(crate) fn remote_directory(&self, cx: &App) -> Option<String> {
         self.focused_view().read(cx).remote_directory(cx)
@@ -683,7 +683,7 @@ impl TabPane {
         self.focused_view().read(cx).is_connected(cx)
     }
 
-    pub(crate) fn shutdown(&mut self, cx: &mut App) -> Vec<terminal_view::model::SshFs> {
+    pub(crate) fn shutdown(&mut self, cx: &mut App) -> Vec<views::terminal::model::SshFs> {
         let mut sources = Vec::new();
         for pane in &self.panes {
             if let Some(source) = pane.read(cx).remote_fs(cx) {

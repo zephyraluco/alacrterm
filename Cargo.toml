@@ -19,9 +19,7 @@ members = [
     "crates/runtime",
     # Desktop
     "crates/ui",
-    "crates/terminal_view",
-    "crates/files_view",
-    "crates/editor_view",
+    "crates/views",
     "crates/alacrterm",
 ]
 
@@ -48,9 +46,7 @@ host_info = { path = "crates/host_info" }
 updater = { path = "crates/updater" }
 runtime = { path = "crates/runtime" }
 ui = { path = "crates/ui" }
-terminal_view = { path = "crates/terminal_view" }
-files_view = { path = "crates/files_view" }
-editor_view = { path = "crates/editor_view" }
+views = { path = "crates/views" }
 
 # gpui-kit 1.0 起默认后端已切换至官方 crates.io 的 gpui 0.3
 gpui = "0.3"

@@ -10,7 +10,7 @@ use alacrterm::AppRoot;
 use alacrterm::app_config;
 use alacrterm::keymap;
 use alacrterm::updates;
-use editor_view::preview_cache;
+use views::editor::preview_cache;
 
 #[cfg(target_os = "macos")]
 use alacrterm::exit_coordinator;

@@ -407,7 +407,7 @@ fn returning_from_a_nested_bash_restores_parent_history() {
             String::from_utf8_lossy(&stderr)
         );
         assert_eq!(sessions.first(), sessions.last());
-        let mut model = terminal_view::SuggestionModel::default();
+        let mut model = views::terminal::SuggestionModel::default();
         model.service = Some(std::sync::Arc::new(completion::CompletionEngine::default()));
         for event in events {
             model.import_history(event);

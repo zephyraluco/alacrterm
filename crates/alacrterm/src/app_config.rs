@@ -12,8 +12,8 @@ use gpui::{App, FontWeight, Hsla, SharedString, px};
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
 use serde_json::json;
 use settings::{SettingsPatch, SettingsSnapshot, TerminalFile, candidates, shown_path};
-use terminal_view::RenderSettings;
-use terminal_view::model::{CursorShape, TerminalColors, rgba_color};
+use views::terminal::RenderSettings;
+use views::terminal::model::{CursorShape, TerminalColors, rgba_color};
 const THEMES_DIR: &str = "themes/global";
 const TERMINAL_PALETTES_DIR: &str = "themes/terminal";
 
