@@ -733,9 +733,6 @@ pub struct Terminal {
     /// cwd，远端没有本地进程可采样，所以那条路恒为 `None` —— 远端目录只能由远端 shell
     /// 自己说出来。
     remote_cwd: RemoteDirectory,
-    /// OSC 扫描器（跨块状态，见 [`crate::directory::DirectoryScanner`]）。
-    directory_scanner: DirectoryScanner,
-    prompt_scanner: prompt::PromptScanner,
     /// 是否已经按真实尺寸重排过一次（见 [`Terminal::feed_remote_bytes`]）。
     resized_once: bool,
     /// 会话运行状态：本地 PTY 创建后运行，远端等待 Connected；退出后统一结束。
@@ -804,9 +801,73 @@ const SELECTION_DRAG_THRESHOLD: f64 = 2.0;
 /// 正常情况下这个窗口只有一两帧，攒不到 1 KiB；这个上限防的是「远端在首帧前猛吐输出」。
 const SSH_PENDING_LIMIT: usize = 256 * 1024;
 
+#[derive(Default)]
+struct RemoteScanner {
+    prompt: prompt::PromptScanner,
+    directory: DirectoryScanner,
+}
+
+#[derive(Default)]
+struct RemoteMetadata {
+    events: Vec<TerminalBackendEvent>,
+    directory: Option<directory::Report>,
+}
+
+impl RemoteScanner {
+    fn scan(&mut self, bytes: &[u8], decoder: Option<OscDecoder>) -> RemoteMetadata {
+        let mut events: Vec<_> = self
+            .prompt
+            .feed(bytes, decoder)
+            .into_iter()
+            .map(TerminalBackendEvent::Prompt)
+            .collect();
+        events.extend(
+            self.prompt
+                .history()
+                .into_iter()
+                .map(TerminalBackendEvent::ShellHistory),
+        );
+        events.extend(
+            self.prompt
+                .commands()
+                .into_iter()
+                .map(TerminalBackendEvent::ShellCommand),
+        );
+        events.extend(
+            self.prompt
+                .context()
+                .into_iter()
+                .map(|(key, value)| TerminalBackendEvent::ShellContext(key, value)),
+        );
+        RemoteMetadata {
+            events,
+            directory: self.directory.feed(bytes),
+        }
+    }
+}
+
+#[test]
+fn remote_metadata_survives_fragmented_batches() {
+    let mut scanner = RemoteScanner::default();
+    assert!(
+        scanner
+            .scan(b"\x1b]7;file://host/tmp", None)
+            .directory
+            .is_none()
+    );
+    let data = scanner.scan(b"\x07\x1b]133;A\x07", None);
+    assert_eq!(data.directory, Some(directory::Report::Osc7("/tmp".into())));
+    assert!(matches!(
+        data.events.as_slice(),
+        [TerminalBackendEvent::Prompt(_)]
+    ));
+}
+
 impl Terminal {
     fn start_ssh_events(&mut self, mut events: UnboundedReceiver<SshEvent>, cx: &Context<Self>) {
         let epoch = self.lifecycle.epoch();
+        let decoder = self.template.options.osc_decoder;
+        let mut scanner = RemoteScanner::default();
         self.event_loop_task = cx.spawn(async move |terminal, cx| {
             while let Some(first) = events.next().await {
                 // Bound each UI update by both event count and bytes. Do not delay
@@ -825,11 +886,38 @@ impl Terminal {
                     }
                     batch.push(event);
                 }
+                // Keep a single scanner per connection. Await each batch so permits,
+                // event ordering and reconnect cancellation follow the existing pump.
+                let scan = move || {
+                    let parsed: Vec<_> = batch
+                        .into_iter()
+                        .map(|event| {
+                            let metadata = match &event {
+                                SshEvent::Data(data) => scanner.scan(data, decoder),
+                                _ => RemoteMetadata::default(),
+                            };
+                            (event, metadata)
+                        })
+                        .collect();
+                    (scanner, parsed)
+                };
+                let (next, batch) = if bytes >= 8192 {
+                    cx.background_spawn(async move { scan() }).await
+                } else {
+                    scan()
+                };
+                scanner = next;
                 let current = terminal.update(cx, |terminal, cx| {
                     if !terminal.lifecycle.is_current(epoch) {
                         return false;
                     }
-                    for event in batch {
+                    for (event, metadata) in batch {
+                        for message in metadata.events {
+                            let _ = terminal.parser_events_sender.unbounded_send(message);
+                        }
+                        if let Some(report) = metadata.directory {
+                            terminal.remote_cwd.report(report);
+                        }
                         terminal.process_ssh_event(event, cx);
                     }
                     terminal.schedule_sync_timeout(cx);
@@ -942,42 +1030,11 @@ impl Terminal {
     /// （alacritty `Grid::grow_lines` 在没历史行时会把已有内容整体上滚）。所以先攒着，
     /// 等第一次按真实尺寸重排时再一次性补写。
     ///
-    /// 这里也是**远端目录的唯一入口**：远端 shell 说的两种话（精确的 OSC 7、以及
-    /// 塞在窗口标题里的 cwd）都只能在我们把字节交给模拟器**之前**认出来
-    /// （[`crate::directory`] 里解释了为什么模拟器那条路不行）。
-    /// 攒着不写的那一段同样要扫 —— 远端第一条上报往往就在里面。
+    /// SSH 元数据由事件泵在解析 ANSI 之前按顺序提取。
     fn feed_remote_bytes(&mut self, bytes: &[u8]) {
-        for event in self
-            .prompt_scanner
-            .feed(bytes, self.template.options.osc_decoder)
-        {
-            let _ = self
-                .parser_events_sender
-                .unbounded_send(TerminalBackendEvent::Prompt(event));
-        }
-        for history in self.prompt_scanner.history() {
-            let _ = self
-                .parser_events_sender
-                .unbounded_send(TerminalBackendEvent::ShellHistory(history));
-        }
-        for command in self.prompt_scanner.commands() {
-            let _ = self
-                .parser_events_sender
-                .unbounded_send(TerminalBackendEvent::ShellCommand(command));
-        }
-        for (key, value) in self.prompt_scanner.context() {
-            let _ = self
-                .parser_events_sender
-                .unbounded_send(TerminalBackendEvent::ShellContext(key, value));
-        }
         if bytes.is_empty() {
             return;
         }
-
-        if let Some(report) = self.directory_scanner.feed(bytes) {
-            self.remote_cwd.report(report);
-        }
-
         if !self.resized_once {
             let pending = self.ssh_pending.get_or_insert_with(Vec::new);
             if pending.len() + bytes.len() <= SSH_PENDING_LIMIT {
@@ -1679,7 +1736,7 @@ impl Terminal {
         }
 
         if self.snapshot_dirty {
-            self.last_content = make_content(&terminal, &mut self.last_content);
+            self.last_content = make_content(&mut terminal, &mut self.last_content);
             self.snapshot_dirty = false;
             self.content_generation = self.content_generation.wrapping_add(1);
         }
@@ -2204,8 +2261,6 @@ impl Terminal {
         self.backend = TerminalBackend::Ssh(session);
         self.lifecycle.reconnect();
         self.remote_cwd = RemoteDirectory::default();
-        self.directory_scanner = DirectoryScanner::default();
-        self.prompt_scanner = Default::default();
         self.sync_task = Task::ready(());
         self.output_processor = Processor::new();
         self.child_exited = None;

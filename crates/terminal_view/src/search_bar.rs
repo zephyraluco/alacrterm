@@ -299,6 +299,19 @@ impl TerminalView {
             async move {
                 if let Some(delay) = delay {
                     cx.background_executor().timer(delay).await;
+                    // Output received before the scan starts is already covered by it.
+                    if !this
+                        .update(&mut cx, |this, _| {
+                            if this.search.generation != generation || !this.search.open {
+                                return false;
+                            }
+                            this.search.refresh_again = false;
+                            true
+                        })
+                        .unwrap_or(false)
+                    {
+                        return;
+                    }
                 }
                 let find_task =
                     terminal.update(&mut cx, |terminal, cx| terminal.find_matches(searcher, cx));

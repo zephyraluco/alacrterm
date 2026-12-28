@@ -736,11 +736,14 @@ impl Element for TerminalElement {
                 let selection = content.selection;
                 let last_hovered_word = content.last_hovered_word.clone();
 
-                // searches, highlights to a single range representations
-                let mut relative_highlighted_ranges = Vec::with_capacity(
-                    terminal_ref.matches.len() + usize::from(selection.is_some()),
+                let matches = visible_matches(
+                    &terminal_ref.matches,
+                    display_offset,
+                    dimensions.num_lines(),
                 );
-                for search_match in &terminal_ref.matches {
+                let mut relative_highlighted_ranges =
+                    Vec::with_capacity(matches.len() + usize::from(selection.is_some()));
+                for search_match in matches {
                     relative_highlighted_ranges.push((*search_match, settings.search_match_color));
                 }
                 if let Some(selection) = selection {
@@ -1109,6 +1112,18 @@ impl Element for TerminalElement {
     }
 }
 
+// RegexIter yields sorted non-overlapping ranges. Keep matches crossing either edge.
+fn visible_matches(matches: &[Range], offset: usize, lines: usize) -> &[Range] {
+    if lines == 0 {
+        return &[];
+    }
+    let top = -i32::try_from(offset).unwrap_or(i32::MAX);
+    let bottom = top.saturating_add(i32::try_from(lines - 1).unwrap_or(i32::MAX));
+    let start = matches.partition_point(|m| m.end().line < top);
+    let remaining = &matches[start..];
+    &remaining[..remaining.partition_point(|m| m.start().line <= bottom)]
+}
+
 /// 计算当前行命中的悬停超链接列范围（行内相对，脱离绝对行号）。
 fn row_link_columns(line: i32, range: Option<&Range>) -> Option<(usize, usize)> {
     let range = range?;
@@ -1194,6 +1209,22 @@ fn snapped_grid_metrics(
 #[cfg(test)]
 mod grid_metrics_tests {
     use super::*;
+
+    #[test]
+    fn visible_search_includes_wrapped_matches_on_both_edges() {
+        let range = |a, b| Range::new(terminal::Point::new(a, 0), terminal::Point::new(b, 1));
+        let matches = [
+            range(-9, -8),
+            range(-7, -5),
+            range(-4, -4),
+            range(-3, 0),
+            range(1, 2),
+        ];
+        assert_eq!(visible_matches(&matches, 5, 3), &matches[1..4]);
+        assert!(visible_matches(&matches, 100, 3).is_empty());
+        assert!(visible_matches(&matches, 0, 0).is_empty());
+        assert_eq!(visible_matches(&matches, 0, 1), &matches[3..4]);
+    }
 
     #[test]
     fn snapped_grid_never_leaves_a_full_unselectable_row_at_bottom() {

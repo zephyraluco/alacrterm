@@ -799,16 +799,39 @@ pub(super) fn clear_saved_screen(term: &mut Term<ZedListener>) {
     }
 }
 
-pub(super) fn make_content(term: &Term<ZedListener>, last_content: &mut Content) -> Content {
-    let content = term.renderable_content();
-
+pub(super) fn make_content(term: &mut Term<ZedListener>, last_content: &mut Content) -> Content {
     let mut cells = std::mem::take(&mut last_content.cells);
-    cells.clear();
-
-    cells.extend(content.display_iter.map(|ic| IndexedCell {
-        point: terminal_point_from_alacritty(ic.point),
-        cell: terminal_cell_from_alacritty(ic.cell),
-    }));
+    let columns = term.columns();
+    let mut full = term.grid().display_offset() != 0
+        || last_content.display_offset != 0
+        || cells.len() != columns * term.screen_lines()
+        || cells
+            .get(columns - 1)
+            .is_none_or(|last| last.point.column != columns - 1);
+    if !full {
+        match term.damage() {
+            alacritty_terminal::term::TermDamage::Full => full = true,
+            alacritty_terminal::term::TermDamage::Partial(lines) => {
+                let dirty: Vec<_> = lines.map(|damage| damage.line).collect();
+                for line in dirty {
+                    let row = &mut cells[line * columns..(line + 1) * columns];
+                    for cell in row {
+                        let point = AlacPoint::new(Line(line as i32), Column(cell.point.column));
+                        cell.cell = terminal_cell_from_alacritty(&term.grid()[point]);
+                    }
+                }
+            }
+        }
+    }
+    term.reset_damage();
+    let content = term.renderable_content();
+    if full {
+        cells.clear();
+        cells.extend(content.display_iter.map(|ic| IndexedCell {
+            point: terminal_point_from_alacritty(ic.point),
+            cell: terminal_cell_from_alacritty(ic.cell),
+        }));
+    }
 
     let selection_text = if content.selection.is_some() {
         term.selection_to_string()
@@ -1015,6 +1038,41 @@ mod tests {
         );
     }
     #[test]
+    fn incremental_snapshot_matches_full_grid_after_edits_and_scroll() {
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+        let (sender, _receiver) = futures::channel::mpsc::unbounded();
+        let term = new_term(
+            &AlacrittyTermConfig::default(),
+            TerminalBounds::default(),
+            sender,
+        );
+        let mut term = term.lock();
+        let mut parser = Processor::<StdSyncHandler>::new();
+        let mut content = Content::default();
+        for text in [
+            "hello",
+            "\rhi",
+            "\r\n世界",
+            "\x1b[2J",
+            "test",
+            "\x1b[?1049hother",
+            "\x1b[?1049l",
+            "\n".repeat(100).as_str(),
+        ] {
+            parser.advance(&mut *term, text.as_bytes());
+            content = make_content(&mut term, &mut content);
+            let expected = term.renderable_content().display_iter;
+            assert!(
+                content
+                    .cells
+                    .iter()
+                    .map(|c| (c.point, &c.cell.cell))
+                    .eq(expected.map(|c| (terminal_point_from_alacritty(c.point), c.cell)))
+            );
+        }
+    }
+
+    #[test]
     fn snapshot_reuses_cells_and_captures_new_output() {
         use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
         let (sender, _receiver) = futures::channel::mpsc::unbounded();
@@ -1025,11 +1083,11 @@ mod tests {
         );
         let mut term = term.lock();
         let mut content = Content::default();
-        content = make_content(&term, &mut content);
+        content = make_content(&mut term, &mut content);
         let allocation = content.cells.as_ptr();
         let mut parser = Processor::<StdSyncHandler>::new();
         parser.advance(&mut *term, b"hello");
-        content = make_content(&term, &mut content);
+        content = make_content(&mut term, &mut content);
         assert_eq!(allocation, content.cells.as_ptr());
         assert_eq!(content.cells[0].cell.character(), 'h');
         assert_eq!(content.cells[4].cell.character(), 'o');
