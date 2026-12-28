@@ -709,7 +709,8 @@ async fn download_file(
     replace: bool,
     reporter: &mut Reporter<'_>,
 ) -> Result<(), TransferFailure> {
-    let local = &job.target;
+    let destination = download_destination(&job.target, replace).map_err(TransferFailure::local)?;
+    let local = destination.as_path();
     let mut source = session
         .open(job.source.as_str())
         .await
@@ -786,6 +787,37 @@ fn download_accepts_generated_files_but_rejects_short_regular_reads() {
     ));
     assert!(download_size_matches("unknown", None, 8));
     assert!(!download_size_matches("ordinary", Some(10), 8));
+}
+
+fn download_destination(path: &Path, replace: bool) -> io::Result<PathBuf> {
+    if replace {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_symlink() => return path.canonicalize(),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(path.to_owned())
+}
+
+#[cfg(unix)]
+#[test]
+fn download_follows_only_explicit_destination_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("target");
+    let link = dir.path().join("link");
+    std::fs::write(&original, b"old").unwrap();
+    std::os::unix::fs::symlink("target", &link).unwrap();
+    assert_eq!(download_destination(&link, false).unwrap(), link);
+    let resolved = download_destination(&link, true).unwrap();
+    let staged = tempfile::NamedTempFile::new_in(resolved.parent().unwrap()).unwrap();
+    std::fs::write(staged.path(), b"new").unwrap();
+    commit_download(staged.into_temp_path(), &resolved, true).unwrap();
+    assert!(link.is_symlink());
+    assert_eq!(std::fs::read(&original).unwrap(), b"new");
+    std::fs::remove_file(original).unwrap();
+    assert!(download_destination(&link, true).is_err());
 }
 
 fn commit_download(
