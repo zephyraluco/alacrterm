@@ -44,7 +44,7 @@ def resolve(repo, sha, timeout=3600, missing_timeout=300):
             run = select_run(api(f'repos/{repo}/actions/workflows/{workflow}/runs?head_sha={sha}&event=push&per_page=100'), repo, sha)
             if run is None:
                 if time.monotonic() - started >= missing_timeout:
-                    raise ValueError(f'{workflow} has no branch-push run for {sha}; push the commit to a branch first')
+                    raise ValueError(f'{workflow} has no branch-push run for {sha}; merge the commit into main and tag the resulting main SHA')
                 pending = True
                 print(f'Waiting for {workflow} to appear at {sha}', flush=True)
             elif run['status'] != 'completed':
