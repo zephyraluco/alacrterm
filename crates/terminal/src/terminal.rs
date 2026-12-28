@@ -801,6 +801,32 @@ const SELECTION_DRAG_THRESHOLD: f64 = 2.0;
 /// 正常情况下这个窗口只有一两帧，攒不到 1 KiB；这个上限防的是「远端在首帧前猛吐输出」。
 const SSH_PENDING_LIMIT: usize = 256 * 1024;
 
+/// Drive the production parser and snapshot builder without a GPUI window.
+#[doc(hidden)]
+pub fn snapshot_workload() -> impl FnMut(&[u8]) -> usize {
+    let (sender, _receiver) = futures::channel::mpsc::unbounded();
+    let term = alacritty::new_term(
+        &AlacrittyTermConfig::default(),
+        TerminalBounds::default(),
+        sender,
+    );
+    let mut parser = Processor::<StdSyncHandler>::new();
+    let mut content = Content::default();
+    move |bytes| {
+        let mut term = term.lock();
+        parser.advance(&mut *term, bytes);
+        content = make_content(&mut term, &mut content);
+        std::hint::black_box(&content).cells.len()
+    }
+}
+
+/// Scan SSH metadata across successive chunks on one connection.
+#[doc(hidden)]
+pub fn scanner_workload() -> impl FnMut(&[u8]) -> usize {
+    let mut scanner = RemoteScanner::default();
+    move |bytes| std::hint::black_box(scanner.scan(bytes, None)).events.len()
+}
+
 #[derive(Default)]
 struct RemoteScanner {
     prompt: prompt::PromptScanner,
