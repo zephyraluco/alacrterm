@@ -117,38 +117,70 @@ pub(crate) fn palette_settings(id: Option<&str>, cx: &App) -> RenderSettings {
     render
 }
 
-/// 把终端渲染参数写回 `config/settings.json 的 terminal 子项`（只覆盖设置窗口管的键）。
-pub(crate) fn render_settings_patch(
-    settings: &RenderSettings,
-    color_scheme: Option<&str>,
-) -> SettingsPatch {
-    let mut map = serde_json::Map::new();
-    map.insert("color_scheme".into(), json!(color_scheme));
-    map.insert("font_family".into(), json!(settings.font_family));
-    map.insert(
-        "font_size".into(),
-        json!(as_number(settings.font_size.as_f32())),
-    );
-    map.insert(
-        "font_weight".into(),
-        json!(as_number(settings.font_weight.0)),
-    );
-    map.insert(
-        "line_height_multiplier".into(),
-        json!(as_number(settings.line_height_multiplier)),
-    );
-    map.insert(
-        "minimum_contrast".into(),
-        json!(as_number(settings.minimum_contrast)),
-    );
-    map.insert(
-        "cursor_shape".into(),
-        json!(cursor_shape_name(settings.cursor_shape)),
-    );
-    map.insert("cursor_blinks".into(), json!(settings.cursor_blinks));
-    map.insert("suggestions".into(), json!(settings.suggestions));
+/// Only the edited preference is sent to the store. All entry points use the
+/// same validated snapshot and publish it only after the atomic write succeeds.
+pub(crate) enum Preference {
+    FontFamily(SharedString),
+    FontSize(f64),
+    FontWeight(f64),
+    LineHeight(f64),
+    Contrast(f64),
+    CursorShape(CursorShape),
+    CursorBlinks(bool),
+    ColorScheme(Option<SharedString>),
+    Suggestion(&'static str, bool),
+    ThemeMode(ThemeMode),
+    Theme(ThemeMode, Option<SharedString>),
+}
 
-    SettingsPatch::Terminal(map)
+impl Preference {
+    fn patch(self) -> SettingsPatch {
+        let field = |key: &str, value| serde_json::Map::from_iter([(key.to_owned(), value)]);
+        let (key, value) = match self {
+            Self::FontFamily(value) => ("font_family", json!(value)),
+            Self::FontSize(value) => {
+                let (min, max) = config::document::FONT_SIZE;
+                ("font_size", json!(as_number(value.clamp(min, max) as f32)))
+            }
+            Self::FontWeight(value) => ("font_weight", json!(as_number(value as f32))),
+            Self::LineHeight(value) => ("line_height_multiplier", json!(as_number(value as f32))),
+            Self::Contrast(value) => ("minimum_contrast", json!(as_number(value as f32))),
+            Self::CursorShape(shape) => ("cursor_shape", json!(cursor_shape_name(shape))),
+            Self::CursorBlinks(enabled) => ("cursor_blinks", json!(enabled)),
+            Self::ColorScheme(id) => ("color_scheme", json!(id)),
+            Self::Suggestion(key, enabled) => return SettingsPatch::Suggestion(key, enabled),
+            Self::ThemeMode(mode) => {
+                return SettingsPatch::Application(field(
+                    "theme_mode",
+                    json!(if mode.is_dark() { "dark" } else { "light" }),
+                ));
+            }
+            Self::Theme(mode, name) => {
+                return SettingsPatch::Application(field(
+                    if mode.is_dark() {
+                        "dark_theme"
+                    } else {
+                        "light_theme"
+                    },
+                    json!(name),
+                ));
+            }
+        };
+        SettingsPatch::Terminal(field(key, value))
+    }
+
+    pub(crate) fn save(self, cx: &mut App) {
+        if let Self::Theme(_, Some(name)) = &self
+            && !ThemeRegistry::global(cx).themes().contains_key(name)
+        {
+            report_error(format!("找不到主题：{name}"), cx);
+            return;
+        }
+        match config::commit(self.patch()) {
+            Ok(snapshot) => apply_snapshot(snapshot, cx),
+            Err(error) => report_error(format!("保存设置失败，保持原设置：{error:#}"), cx),
+        }
+    }
 }
 
 /// f32 按 3 位小数收成数字。
@@ -394,20 +426,6 @@ pub fn saved_theme_mode(cx: &App) -> ThemeMode {
     }
 }
 
-/// All user changes pass through save-before-apply. Failures leave runtime state intact.
-pub(crate) fn update(patch: SettingsPatch, cx: &mut App) -> bool {
-    match config::commit(patch) {
-        Ok(snapshot) => {
-            apply_snapshot(snapshot, cx);
-            true
-        }
-        Err(error) => {
-            report_error(format!("保存设置失败，保持原设置：{error:#}"), cx);
-            false
-        }
-    }
-}
-
 pub(crate) fn report_error(message: String, cx: &mut App) {
     log::error!("{message}");
     cx.defer(move |cx| {
@@ -452,35 +470,6 @@ pub(crate) fn apply_snapshot(snapshot: SettingsSnapshot, cx: &mut App) {
     cx.refresh_windows();
 }
 
-pub(crate) fn set_theme_mode(mode: ThemeMode, cx: &mut App) {
-    let mode = if mode.is_dark() { "dark" } else { "light" };
-    update(
-        SettingsPatch::Application(serde_json::Map::from_iter([(
-            "theme_mode".into(),
-            json!(mode),
-        )])),
-        cx,
-    );
-}
-
-pub(crate) fn set_theme(name: Option<SharedString>, mode: ThemeMode, cx: &mut App) {
-    if let Some(name) = &name
-        && !ThemeRegistry::global(cx).themes().contains_key(name)
-    {
-        report_error(format!("找不到主题：{name}"), cx);
-        return;
-    }
-    let field = if mode.is_dark() {
-        "dark_theme"
-    } else {
-        "light_theme"
-    };
-    update(
-        SettingsPatch::Application(serde_json::Map::from_iter([(field.into(), json!(name))])),
-        cx,
-    );
-}
-
 /// 启动时把 `config/settings.json` 里的主题选择挂到两个槽位上。
 pub fn apply_saved_themes(cx: &mut App) {
     let (dark, light) = {
@@ -520,6 +509,23 @@ fn apply_theme_slot(name: Option<&SharedString>, mode: ThemeMode, cx: &mut App) 
 #[cfg(test)]
 mod palette_tests {
     use super::*;
+    #[test]
+    fn font_shortcuts_clamp_without_overwriting_other_preferences() {
+        let snapshot = super::SettingsSnapshot::parse(
+            serde_json::json!({"terminal":{"cursor_blinks":false,"future":1}}),
+        )
+        .unwrap();
+        for (value, expected) in [(5., 6.), (17.5, 17.5), (49., 48.)] {
+            let next = snapshot
+                .patched(super::Preference::FontSize(value).patch())
+                .unwrap();
+            assert_eq!(
+                next.document,
+                serde_json::json!({"terminal":{"font_size":expected,"cursor_blinks":false,"future":1}})
+            );
+        }
+    }
+
     #[test]
     fn named_palette_overrides_legacy_colors_without_changing_font_preferences() {
         let file: TerminalFile = serde_json::from_str(r##"{"color_scheme":"nord","font_size":19,"colors":{"terminal_background":"#ff0000"}}"##).unwrap();

@@ -555,15 +555,24 @@ impl TabPane {
         target: (EntityId, SessionId),
         icon: assets::system_icons::SystemIcon,
         cx: &mut Context<Self>,
-    ) -> Option<u64> {
+    ) -> Option<(u64, String, u16)> {
         self.system_icons
             .retain(|id, _| self.panes.iter().any(|pane| pane.entity_id() == *id));
-        let owns_pane = self.panes.iter().any(|pane| pane.entity_id() == target.0);
-        if owns_pane && self.system_icons.get(&target.0) != Some(&(target.1, icon)) {
+        let pane = self
+            .panes
+            .iter()
+            .find(|pane| pane.entity_id() == target.0)?;
+        if pane.read(cx).remote_fs(cx)?.session_id() != target.1 {
+            return None;
+        }
+        if self.system_icons.get(&target.0) != Some(&(target.1, icon)) {
             self.system_icons.insert(target.0, (target.1, icon));
             cx.notify();
         }
-        owns_pane.then_some(self.saved_session_id).flatten()
+        let TerminalTarget::Ssh(params) = &self.target else {
+            return None;
+        };
+        Some((self.saved_session_id?, params.host.clone(), params.port))
     }
 
     pub(crate) fn is_remote(&self) -> bool {

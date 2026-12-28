@@ -29,6 +29,13 @@ pub mod preview_cache;
 mod remote_save;
 mod save_controller;
 mod text_document;
+/// Prepare the editor save workload with the original line-ending baseline.
+#[doc(hidden)]
+pub fn save_workload(source: &str) -> impl Fn(&str) -> u64 {
+    let (_, format) = text_document::TextFormat::decode(source);
+    move |edited| std::hint::black_box(format.prepare_save(edited)).1.size
+}
+
 mod text_editor;
 mod view;
 

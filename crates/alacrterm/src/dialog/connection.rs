@@ -308,8 +308,7 @@ impl AppRoot {
                         return false;
                     };
                     let folder = folder_for_ok.clone();
-                    sessions_for_ok.update(cx, |state, cx| state.add_record(record, folder, cx));
-                    true
+                    sessions_for_ok.update(cx, |state, cx| state.add_record(record, folder, cx))
                 })
                 .child(form.render_fields(cx))
         });

@@ -195,7 +195,10 @@ impl AppRoot {
             cx.refresh_windows();
         })
         .detach();
-        let sessions = cx.new(|_| SessionsState::new());
+        let sessions = cx.new(|cx: &mut Context<SessionsState>| {
+            cx.on_release(|state, _| state.flush_recent()).detach();
+            SessionsState::new()
+        });
         let sessions_sub = cx.observe(&sessions, |_, _, cx| cx.notify());
         let app_root = cx.weak_entity();
         let transfers = cx.new(|_| TransferManager::default());
@@ -280,9 +283,9 @@ impl AppRoot {
                         identified_session = matched;
                     }
                 }
-                if let Some(session_id) = identified_session {
+                if let Some((session_id, host, port)) = identified_session {
                     root.sessions.update(cx, |sessions, cx| {
-                        sessions.set_session_system(session_id, event.icon.id(), cx);
+                        sessions.set_session_system(session_id, &host, port, event.icon.id(), cx);
                     });
                 }
                 cx.notify();

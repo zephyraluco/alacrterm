@@ -1339,7 +1339,7 @@ async fn cancelling_active_upload_and_download_removes_partial_destinations() {
         .unwrap();
     let untouched = root.join("completed.bin");
     std::fs::write(&untouched, b"keep completed file").unwrap();
-    for (upload, overwrite) in [(true, false), (true, true), (false, false)] {
+    for (upload, overwrite) in [(true, false), (true, true), (false, false), (false, true)] {
         let target = root.join(if overwrite {
             "existing-document.bin"
         } else if upload {
@@ -1374,7 +1374,7 @@ async fn cancelling_active_upload_and_download_removes_partial_destinations() {
                                 );
                             }
                         } else {
-                            assert!(target.exists());
+                            assert_eq!(target.exists(), overwrite);
                         }
                         fs.cancel_transfers();
                         cancelled = true;
@@ -1404,7 +1404,7 @@ async fn cancelling_active_upload_and_download_removes_partial_destinations() {
                 .any(|entry| entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with(".alacrterm-upload-")),
+                    .starts_with(".alacrterm-")),
             "staging file survived cancellation"
         );
         assert_eq!(std::fs::metadata(&source).unwrap().len(), 64 * 1024 * 1024);

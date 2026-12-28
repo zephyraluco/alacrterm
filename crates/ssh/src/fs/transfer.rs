@@ -134,6 +134,37 @@ async fn run_transfer(
         return remove_tree(session, path, *is_dir, events, cancel).await;
     }
 
+    if let TransferKind::Compare {
+        path,
+        size,
+        digest,
+        matched,
+    } = kind
+    {
+        use sha2::Digest as _;
+        return tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(TransferFailure::cancelled()),
+            result = async {
+                let meta = session.metadata(path.as_str()).await.map_err(TransferFailure::from_sftp)?;
+                if meta.is_dir() || meta.size.is_some_and(|len|len != *size) { return Ok(()); }
+                let mut file = session.open(path.as_str()).await.map_err(TransferFailure::from_sftp)?;
+                let mut hash = sha2::Sha256::new();
+                let mut buffer = vec![0;CHUNK];
+                let mut received = 0u64;
+                loop {
+                    let n = file.read(&mut buffer).await.map_err(TransferFailure::from_io)?;
+                    if n == 0 {break;}
+                    received += n as u64;
+                    if received > *size { return Ok(()); }
+                    hash.update(&buffer[..n]);
+                }
+                matched.store(received == *size && hash.finalize()[..] == digest[..], std::sync::atomic::Ordering::Release);
+                Ok(())
+            } => result,
+        };
+    }
+
     let uploading = matches!(
         kind,
         TransferKind::Upload { .. } | TransferKind::UploadOne { .. }
@@ -154,7 +185,7 @@ async fn run_transfer(
             vec![Job {
                 source: remote.clone(),
                 target: local_file.clone(),
-                size: meta.len(),
+                size: meta.size,
                 is_dir: false,
             }]
         }
@@ -167,12 +198,12 @@ async fn run_transfer(
             vec![Job {
                 source: local_file.to_string_lossy().into_owned(),
                 target: PathBuf::from(remote_file),
-                size: meta.len(),
+                size: Some(meta.len()),
                 is_dir: false,
             }]
         }
         // 删除在函数开头就分流走了 —— 它没有「搬字节」的清单。
-        TransferKind::Remove { .. } => unreachable!("删除不会走到 Job 清单这一路"),
+        TransferKind::Compare { .. } | TransferKind::Remove { .. } => unreachable!("删除不会走到 Job 清单这一路"),
         }) } => jobs?,
     };
 
@@ -191,7 +222,13 @@ async fn run_transfer(
         } else if uploading {
             upload_file(session, Path::new(&job.source), &job.target, &mut reporter).await?;
         } else {
-            download_file(session, &job.source, &job.target, &mut reporter).await?;
+            download_file(
+                session,
+                job,
+                matches!(kind, TransferKind::DownloadOne { .. }),
+                &mut reporter,
+            )
+            .await?;
         }
         reporter.finish(job.is_dir)?;
     }
@@ -208,7 +245,7 @@ struct Job {
     source: String,
     target: PathBuf,
     /// 字节数;目录为 0。
-    size: u64,
+    size: Option<u64>,
     is_dir: bool,
 }
 
@@ -255,7 +292,7 @@ fn collect_uploads(locals: &[PathBuf], remote_dir: &str) -> Result<Vec<Job>, Tra
             jobs.push(Job {
                 source: local.to_string_lossy().into_owned(),
                 target: PathBuf::from(&remote),
-                size: 0,
+                size: Some(0),
                 is_dir: true,
             });
             let mut nested: Vec<(PathBuf, String)> = Vec::new();
@@ -271,7 +308,7 @@ fn collect_uploads(locals: &[PathBuf], remote_dir: &str) -> Result<Vec<Job>, Tra
             jobs.push(Job {
                 source: local.to_string_lossy().into_owned(),
                 target: PathBuf::from(&remote),
-                size: meta.len(),
+                size: Some(meta.len()),
                 is_dir: false,
             });
         }
@@ -305,7 +342,7 @@ async fn collect_downloads(
             jobs.push(Job {
                 source: remote.clone(),
                 target: local.clone(),
-                size: 0,
+                size: Some(0),
                 is_dir: true,
             });
             let mut nested: Vec<(String, PathBuf)> = Vec::new();
@@ -326,7 +363,7 @@ async fn collect_downloads(
             jobs.push(Job {
                 source: remote.clone(),
                 target: local,
-                size: meta.len(),
+                size: meta.size,
                 is_dir: false,
             });
         }
@@ -357,7 +394,7 @@ impl<'a> Reporter<'a> {
             events,
             cancel,
             files_total: jobs.iter().filter(|job| !job.is_dir).count() as u64,
-            bytes_total: jobs.iter().map(|job| job.size).sum(),
+            bytes_total: jobs.iter().filter_map(|job| job.size).sum(),
             files_done: 0,
             bytes_done: 0,
             reported: 0,
@@ -699,26 +736,30 @@ async fn commit_upload(
 /// 远端路径 → 本地文件,分块搬,每块都查一次取消。
 async fn download_file(
     session: &SftpSession,
-    remote: &str,
-    local: &Path,
+    job: &Job,
+    replace: bool,
     reporter: &mut Reporter<'_>,
 ) -> Result<(), TransferFailure> {
+    let destination = download_destination(&job.target, replace).map_err(TransferFailure::local)?;
+    let local = destination.as_path();
     let mut source = session
-        .open(remote)
+        .open(job.source.as_str())
         .await
         .map_err(TransferFailure::from_sftp)?;
-    // 目标目录在清单阶段可能还没建(单文件下载没有目录项),这里补一次。
-    if let Some(parent) = local.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(TransferFailure::local)?;
-    }
-    let mut target = tokio::fs::File::create(local)
+    let parent = local
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    tokio::fs::create_dir_all(parent)
         .await
         .map_err(TransferFailure::local)?;
-
+    let (file, staged) = tempfile::Builder::new()
+        .prefix(".alacrterm-download-")
+        .tempfile_in(parent)
+        .map_err(TransferFailure::local)?
+        .into_parts();
+    let mut target = tokio::fs::File::from_std(file);
+    let mut received = 0;
     let cancel = reporter.cancel.clone();
     let result = tokio::select! {
         biased;
@@ -737,6 +778,7 @@ async fn download_file(
             .write_all(&buffer[..read])
             .await
             .map_err(TransferFailure::local)?;
+        received += read as u64;
         reporter.advance(read as u64)?;
     }
             reporter.check()
@@ -747,12 +789,136 @@ async fn download_file(
     let flushed = target.flush().await.map_err(TransferFailure::local);
     let result = result.and(flushed).and_then(|()| reporter.check());
     drop(target);
-    if result.is_err() {
-        tokio::fs::remove_file(local)
-            .await
-            .map_err(TransferFailure::local)?;
+    result?;
+    if !download_size_matches(&job.source, job.size, received) {
+        return Err(TransferFailure::local(std::io::Error::other(
+            "Download size changed",
+        )));
     }
-    result
+    reporter.check()?;
+    commit_download(staged, local, replace).map_err(TransferFailure::local)
+}
+
+// SFTP has no flag for generated files. Linux pseudo-files commonly report
+// zero or a fixed page size, so EOF is authoritative for these streams.
+fn download_size_matches(path: &str, size: Option<u64>, received: u64) -> bool {
+    matches!(size, None | Some(0))
+        || path.starts_with("/proc/")
+        || path.starts_with("/sys/")
+        || size == Some(received)
+}
+
+#[test]
+fn download_accepts_generated_files_but_rejects_short_regular_reads() {
+    assert!(download_size_matches("/proc/version", Some(0), 123));
+    assert!(download_size_matches(
+        "/sys/kernel/uevent_seqnum",
+        Some(4096),
+        8
+    ));
+    assert!(download_size_matches("unknown", None, 8));
+    assert!(!download_size_matches("ordinary", Some(10), 8));
+}
+
+fn download_destination(path: &Path, replace: bool) -> io::Result<PathBuf> {
+    if replace {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_symlink() => return path.canonicalize(),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(path.to_owned())
+}
+
+#[cfg(unix)]
+#[test]
+fn download_follows_only_explicit_destination_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("target");
+    let link = dir.path().join("link");
+    std::fs::write(&original, b"old").unwrap();
+    std::os::unix::fs::symlink("target", &link).unwrap();
+    assert_eq!(download_destination(&link, false).unwrap(), link);
+    let resolved = download_destination(&link, true).unwrap();
+    let staged = tempfile::NamedTempFile::new_in(resolved.parent().unwrap()).unwrap();
+    std::fs::write(staged.path(), b"new").unwrap();
+    commit_download(staged.into_temp_path(), &resolved, true).unwrap();
+    assert!(link.is_symlink());
+    assert_eq!(std::fs::read(&original).unwrap(), b"new");
+    std::fs::remove_file(original).unwrap();
+    assert!(download_destination(&link, true).is_err());
+}
+
+fn commit_download(
+    mut staged: tempfile::TempPath,
+    local: &Path,
+    replace: bool,
+) -> std::io::Result<()> {
+    if replace {
+        #[cfg(unix)]
+        match std::fs::symlink_metadata(local) {
+            Ok(meta) if meta.is_file() => {
+                use std::os::unix::fs::PermissionsExt as _;
+                // Preserve access bits without granting setuid/setgid to downloaded code.
+                let mode = meta.permissions().mode() & 0o777;
+                std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode))?;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        return staged.persist(local).map_err(|e| e.error);
+    }
+    let mut candidate = local.to_owned();
+    for n in 1..=1000 {
+        match staged.persist_noclobber(&candidate) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => {
+                staged = e.path
+            }
+            Err(e) => return Err(e.error),
+        }
+        let mut name = local.file_stem().unwrap_or_default().to_owned();
+        name.push(format!(" ({n})"));
+        if let Some(ext) = local.extension() {
+            name.push(".");
+            name.push(ext);
+        }
+        candidate = local.with_file_name(name);
+    }
+    unreachable!()
+}
+
+#[cfg(unix)]
+#[test]
+fn download_replacement_preserves_access_bits() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tool");
+    std::fs::write(&path, b"old").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    std::fs::write(temp.path(), b"new").unwrap();
+    commit_download(temp.into_temp_path(), &path, true).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    assert_eq!(
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+}
+
+#[test]
+fn download_collision_preserves_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, b"old").unwrap();
+    let temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    std::fs::write(temp.path(), b"new").unwrap();
+    commit_download(temp.into_temp_path(), &path, false).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"old");
+    assert_eq!(std::fs::read(dir.path().join("a (1).txt")).unwrap(), b"new");
 }
 
 #[cfg(all(test, unix))]

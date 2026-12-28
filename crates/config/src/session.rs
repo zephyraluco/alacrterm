@@ -60,6 +60,7 @@ impl fmt::Debug for SessionTarget {
 pub type SessionPath = Vec<usize>;
 
 /// 会话列表里的一个条目。
+#[derive(Clone)]
 pub enum SessionEntry {
     Folder(SessionFolder),
     Session(SessionRecord),
@@ -97,6 +98,7 @@ impl SessionEntry {
     }
 }
 
+#[derive(Clone)]
 pub struct SessionFolder {
     pub id: u64,
     pub name: String,
@@ -342,6 +344,7 @@ impl From<PersistedEntry> for SessionEntry {
     }
 }
 
+#[derive(Clone)]
 pub struct SessionTree {
     entries: Vec<SessionEntry>,
     next_id: u64,
@@ -368,7 +371,14 @@ impl SessionTree {
     }
 
     /// 更新指定会话的系统标识；值未变化或会话不存在时返回 `false`。
-    pub fn set_record_system(&mut self, id: u64, system: &str) -> bool {
+    pub fn set_record_system(&mut self, id: u64, host: &str, port: u16, system: &str) -> bool {
+        // An older tab may still report its system after the saved endpoint changed.
+        if !self
+            .record_by_id(id)
+            .is_some_and(|record| record.host == host && record.port == port)
+        {
+            return false;
+        }
         fn update(entries: &mut [SessionEntry], id: u64, system: &str) -> bool {
             for entry in entries {
                 match entry {
@@ -805,6 +815,15 @@ mod tests {
             Some("/home/admin/.ssh/id_ed25519_db")
         );
         assert_eq!(record.system.as_deref(), Some("ubuntu"));
+        let mut tree = SessionTree::new(vec![entry]);
+        assert!(!tree.set_record_system(5, "old.example.com", 2222, "fedora"));
+        assert!(!tree.set_record_system(5, "db.example.com", 22, "fedora"));
+        assert!(!tree.set_record_system(5, "db.example.com", 2222, "ubuntu"));
+        assert!(tree.set_record_system(5, "db.example.com", 2222, "fedora"));
+        assert_eq!(
+            tree.record_by_id(5).unwrap().request().system.as_deref(),
+            Some("fedora")
+        );
     }
 
     #[test]
