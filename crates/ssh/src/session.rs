@@ -1,6 +1,6 @@
-//! 会话本体:自带 tokio 运行时的 OS 线程 + 命令/事件两条通道。
+//! 会话任务运行在共享 Tokio 执行器上，通过命令和事件通道与宿主通信。
 //!
-//! 线程里干这三件事(见 [`run`]):
+//! 任务里干这三件事(见 [`run`]):
 //! 1. **连接**:自己 dial TCP(而不是用 `russh::client::connect`),这样「连不上哪个
 //!    地址」能带上主机与端口报错,而不是一句干巴巴的 IO 错误;
 //! 2. **开会话通道**:认证 → `session` 通道 → 申请 PTY → 申请 shell;
@@ -35,12 +35,12 @@ pub enum SshEvent {
     Data(SshOutput),
     /// 首次连接某台主机,需要宿主问用户「信任这个指纹吗」。
     ///
-    /// 握手线程在等回答(最多 [`HOST_KEY_TIMEOUT`](crate::HOST_KEY_TIMEOUT)):
+    /// 握手任务在等回答(最多 [`HOST_KEY_TIMEOUT`](crate::HOST_KEY_TIMEOUT)):
     /// 宿主弹窗,用户选完调 [`HostKeyPrompt::respond`]。不回答则超时放弃连接。
     HostKeyPrompt(HostKeyPrompt),
     /// 认证阶段需要宿主交互输入（加密私钥口令或 `keyboard-interactive` 质询）。
     ///
-    /// 认证线程在等回答(最多 [`AUTH_PROMPT_TIMEOUT`](crate::AUTH_PROMPT_TIMEOUT)):
+    /// 认证任务在等回答(最多 [`AUTH_PROMPT_TIMEOUT`](crate::AUTH_PROMPT_TIMEOUT)):
     /// 宿主弹窗收集输入后调 [`AuthPrompt::respond`]。
     AuthPrompt(AuthPrompt),
     /// 会话可用了(握手 / 认证 / 申请 PTY 与 shell 全部成功)。
@@ -71,9 +71,9 @@ impl std::ops::Deref for SshOutput {
 const OUTPUT_BUDGET: usize = 1024 * 1024;
 const OUTPUT_CHUNK: usize = 32 * 1024;
 
-/// 从会话线程发事件的出口(包装一下,省得每个调用点都写 `let _ = ...` )。
+/// 从会话任务发事件的出口(包装一下,省得每个调用点都写 `let _ = ...` )。
 ///
-/// `Clone`:主机密钥确认也走这个口子,而握手回调拿不到线程里的那个实例。
+/// `Clone`:主机密钥确认也走这个口子,而握手回调拿不到任务里的那个实例。
 #[derive(Clone)]
 pub(crate) struct EventSink {
     sender: UnboundedSender<SshEvent>,
@@ -157,7 +157,7 @@ impl EventSink {
     }
 }
 
-/// 宿主(终端)发给会话线程的命令。
+/// 宿主(终端)发给会话任务的命令。
 enum Command {
     Exec {
         command: String,
@@ -174,7 +174,7 @@ enum Command {
 
 /// 一个已经(或正在)建立的 SSH 会话。
 ///
-/// 它只是个**命令发送端**:真正的连接活在后台线程里,所以
+/// 它只是个**命令发送端**:真正的连接活在后台任务里,所以
 /// [`write`](Self::write) / [`resize`](Self::resize) 都是非阻塞的 —— 终端每敲一个键
 /// 都会调,不能卡住渲染线程。
 pub struct SshSession {
@@ -231,7 +231,7 @@ enum Launch {
 impl SshSession {
     /// 建一个**交互式 shell** 会话:申请 PTY + shell,尺寸由调用方上报与更新。
     ///
-    /// 本函数**不等待连接完成**(TCP + 握手 + 认证可能要好几秒),它只负责把线程拉起来。
+    /// 本函数**不等待连接完成**(TCP + 握手 + 认证可能要好几秒),它只负责启动会话任务。
     /// 失败一律通过 [`SshEvent`] 上报(`Status` 说明原因,随后 `Closed`),这样调用方只有
     /// 一条事件路径要处理。
     pub fn connect(
@@ -345,7 +345,7 @@ impl Drop for SshSession {
     }
 }
 
-/// 会话线程的入口:无论成功失败,最后都发一条 [`SshEvent::Closed`]。
+/// 会话任务的入口:无论成功失败,最后都发一条 [`SshEvent::Closed`]。
 async fn run(
     params: SshParams,
     launch: Launch,

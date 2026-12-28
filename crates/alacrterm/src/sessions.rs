@@ -209,7 +209,7 @@ impl SessionsState {
             .collect()
     }
 
-    /// 记录最近打开的会话 ID，并持久化到 `config/sessions.json`。
+    /// 记录最近打开的会话 ID，并持久化到 `config/sessions.state.json`。
     pub(crate) fn record_opened(&mut self, id: u64, cx: &mut Context<Self>) {
         if !self.record_recent(id) {
             return;

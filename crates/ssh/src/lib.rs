@@ -2,7 +2,7 @@
 //!
 //! 它不关心终端模拟器:输入是一串字节(键盘)、输出也是一串字节(远端 PTY 的原样输出),
 //! 中间那层 SSH 协议(握手 / 认证 / 加密 / 信道流控)全在这里([`session`])。
-//! 调用方(见 `crates/terminal` 的 SSH 后端)只需要:
+//! 调用方(见 `crates/terminal_view` 的 SSH 后端)只需要:
 //!
 //! 1. [`SshSession::connect`] 建连(交互式 shell)或 [`SshSession::connect_exec`] 跑单条命令,
 //!    并拿到一个事件流([`SshEvent`]);
@@ -12,8 +12,7 @@
 //! ## 运行时
 //!
 //! russh 建在 **tokio** 上,而宿主(终端 / gpui)用的是自己的 futures 执行器,两者不能混。
-//! 所以本 crate **自带一个 OS 线程**,线程内跑一个 current-thread tokio 运行时,把 SSH
-//! 的异步世界关在里面;跨边界只用两个**执行器无关**的通道:
+//! SSH 和 SFTP 共享一个多线程 Tokio 运行时。命令和事件通过通道跨执行器传递。
 //!
 //! - 命令(写数据 / 改尺寸 / 断开):`tokio::sync::mpsc::UnboundedSender`,普通线程也能 `send`;
 //! - 事件(远端数据 / 结束):调用方传进来的 `futures::channel::mpsc::UnboundedSender`,

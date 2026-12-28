@@ -42,7 +42,7 @@ const PROGRESS_STEP: u64 = 256 * 1024;
 
 /// 一台 SSH 主机上的远端文件系统。
 ///
-/// 只是个**句柄**:真正的连接活在后台线程里(见模块文档),所以 `Clone` 只是复制句柄,
+/// 只是个**句柄**:真正的连接活在后台任务里(见模块文档),所以 `Clone` 只是复制句柄,
 /// [`PartialEq`] 比的也是「是不是同一个会话的文件系统」—— 宿主据此判断「当前会话变了没」。
 #[derive(Clone)]
 pub struct SshFs(Arc<Inner>);
@@ -301,9 +301,9 @@ impl SshFs {
         })
     }
 
-    /// 把请求交给后台线程,拿到一条应答通道;线程还没起(或已失效)就顺手起一个。
+    /// 把请求交给后台任务,拿到一条应答通道;任务还没起(或已失效)就顺手起一个。
     ///
-    /// 发送失败意味着线程刚退出:清掉句柄**重试一次**,让「上一次连接断了」不至于让用户
+    /// 发送失败意味着任务刚退出:清掉句柄**重试一次**,让「上一次连接断了」不至于让用户
     /// 再点一次才成功。
     fn send(&self, kind: RequestKind) -> oneshot::Receiver<Result<Reply, SshError>> {
         let (reply, receiver) = oneshot::channel();
@@ -331,22 +331,22 @@ impl SshFs {
             };
             match sender.send(request) {
                 Ok(()) => return receiver,
-                // 线程已退出:请求原样还了回来,重起一个线程再发。
+                // 任务已退出:请求原样还了回来,重起一个任务再发。
                 Err(returned) => {
                     request = returned.0;
                     *slot = None;
                 }
             }
         }
-        // 连起两次都没成:应答通道被丢掉 ⇒ 调用方收到「线程已退出」。
+        // 连起两次都没成:应答通道被丢掉 ⇒ 调用方收到「任务已退出」。
         receiver
     }
 
-    /// 把传输交给**传输 worker**(另一条连接,见模块文档);线程还没起(或已失效)就顺手起一个。
+    /// 把传输交给**传输 worker**(另一条连接,见模块文档);任务还没起(或已失效)就顺手起一个。
     ///
     /// 与 [`Self::send`] 同一套「发失败就重起一次」的处理。区别是这里**没有应答通道**:
-    /// 结果走 [`TransferEvent::Done`],所以线程没起成也不会有回执 —— 而是 `events` 通道
-    /// 直接读到 `None`(调用方按「线程已退出」处理)。
+    /// 结果走 [`TransferEvent::Done`],所以任务没起成也不会有回执 —— 而是 `events` 通道
+    /// 直接读到 `None`(调用方按「任务已退出」处理)。
     fn send_transfer(&self, kind: TransferKind) -> Transfer {
         let (events, receiver) = futures_mpsc::unbounded();
         let cancel = CancelToken::default();
@@ -378,7 +378,7 @@ impl SshFs {
                         cancel,
                     };
                 }
-                // 线程已退出:请求原样还了回来,重起一个线程再发。
+                // 任务已退出:请求原样还了回来,重起一个任务再发。
                 Err(returned) => {
                     request = returned.0;
                     *slot = None;
@@ -405,7 +405,7 @@ fn unit(reply: Reply) -> Result<(), SshError> {
     }
 }
 
-/// 把应答通道包成 [`BoxFuture`],并套一层「线程没了」的兜底。
+/// 把应答通道包成 [`BoxFuture`],并套一层「任务没了」的兜底。
 fn expect<T: 'static>(
     receiver: oneshot::Receiver<Result<Reply, SshError>>,
     extract: fn(Reply) -> Result<T, SshError>,
@@ -414,13 +414,13 @@ fn expect<T: 'static>(
         match receiver.await {
             Ok(Ok(reply)) => extract(reply),
             Ok(Err(error)) => Err(error),
-            // 线程在答复前就退了(建连崩了 / 进程收尾)。
+            // 任务在答复前就退了(建连崩了 / 进程收尾)。
             Err(_) => Err(SshError::Sftp("远端文件系统线程已退出".to_string())),
         }
     })
 }
 
-// ---------------------------------------------------------------- 线程侧
+// ---------------------------------------------------------------- 任务侧
 
 /// 一次请求。
 struct Request {
@@ -474,7 +474,7 @@ impl Drop for TransferRequest {
     }
 }
 
-/// 起**浏览** worker(线程 + 运行时 + 一条连接),返回它的入口。
+/// 起**浏览** worker(任务 + 运行时 + 一条连接),返回它的入口。
 fn spawn_worker(connector: SubsystemConnector) -> TokioSender<Request> {
     spawn_queue(move |requests| Box::pin(serve(connector, requests)))
 }
@@ -609,7 +609,7 @@ async fn serve(connector: SubsystemConnector, mut requests: UnboundedReceiver<Re
 /// 建连 + 认证 + 开 sftp 子系统。认证复用终端那条路的同一套顺序(agent → 私钥 → 密码)。
 struct FsConnection {
     session: SftpSession,
-    commit: Option<RawSftpSession>,
+    commit: RawSftpSession,
     posix_rename: bool,
 }
 impl std::ops::Deref for FsConnection {
@@ -636,13 +636,13 @@ async fn connect_browse(connector: &SubsystemConnector) -> Result<Arc<RawSftpSes
     browse_on(connector.dedicated().await?).await
 }
 
-async fn connect(connector: &SubsystemConnector, transfer: bool) -> Result<FsConnection, SshError> {
+async fn connect_transfer(connector: &SubsystemConnector) -> Result<FsConnection, SshError> {
     // Transfer jobs can outlive a terminal tab, including during editor saves.
     let handle = connector.dedicated().await?;
     let session = SftpSession::new(handle.open("sftp").await?)
         .await
         .map_err(|e| SshError::Sftp(e.to_string()))?;
-    let (commit, posix_rename) = if transfer {
+    let (commit, posix_rename) = {
         let raw = RawSftpSession::new(handle.open("sftp").await?);
         let version = raw
             .init()
@@ -652,9 +652,7 @@ async fn connect(connector: &SubsystemConnector, transfer: bool) -> Result<FsCon
             .extensions
             .get("posix-rename@openssh.com")
             .is_some_and(|version| version == "1");
-        (Some(raw), supported)
-    } else {
-        (None, false)
+        (raw, supported)
     };
     Ok(FsConnection {
         session,

@@ -938,6 +938,7 @@ async fn compression_algorithms_round_trip_shell_and_sftp() {
             reply.contains(&expected),
             "payload round trip failed with {algorithm:?}"
         );
+        assert!(session.subsystems().active().is_some());
         let fs = remote_files::SshFs::from_connector(session.subsystems());
         let home = fs.home_dir().await.unwrap();
         fs.list_dir(home).await.unwrap();

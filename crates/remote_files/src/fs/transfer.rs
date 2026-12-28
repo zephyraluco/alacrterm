@@ -13,7 +13,7 @@ use ssh::SubsystemConnector;
 
 use super::{
     CHUNK, CancelToken, FsConnection, PROGRESS_STEP, TransferEvent, TransferKind, TransferProgress,
-    TransferRequest, connect, describe,
+    TransferRequest, connect_transfer, describe,
 };
 
 // ---------------------------------------------------------------- 传输
@@ -89,7 +89,7 @@ pub(super) async fn serve_transfers(
             let connection = tokio::select! {
                 biased;
                 _ = request.cancel.cancelled() => Err(SshError::Cancelled),
-                result = connect(&connector, true) => result,
+                result = connect_transfer(&connector) => result,
             };
             match connection {
                 Ok(session) => sftp = Some(session),
@@ -719,8 +719,6 @@ async fn commit_upload(
     }
     match session
         .commit
-        .as_ref()
-        .expect("transfer connection")
         .extended("posix-rename@openssh.com", data)
         .await
     {
@@ -968,7 +966,7 @@ mod staged_upload_tests {
         );
         let mut connection = FsConnection {
             session,
-            commit: Some(raw),
+            commit: raw,
             posix_rename: true,
         };
         let root = std::env::temp_dir().join(format!(
