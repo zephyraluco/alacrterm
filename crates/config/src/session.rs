@@ -15,7 +15,9 @@ use crate::secret_store::{OsKeyringStore, SecretStore, session_password_account}
 
 #[derive(Clone, Debug)]
 pub struct SessionRequest {
+    pub session_id: Option<u64>,
     pub name: Option<String>,
+    pub system: Option<String>,
     pub target: SessionTarget,
 }
 
@@ -128,6 +130,8 @@ pub struct SessionRecord {
     pub has_password: bool,
     /// 可选的自定义 SSH 私钥文件路径（如 `~/.ssh/id_work`）。
     pub key_file: Option<String>,
+    /// 最近一次连接探测到的远端系统标识（如 `"ubuntu"` / `"debian"` / `"linux"`）。
+    pub system: Option<String>,
 }
 
 impl fmt::Debug for SessionRecord {
@@ -141,6 +145,7 @@ impl fmt::Debug for SessionRecord {
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
             .field("has_password", &self.has_password)
             .field("key_file", &self.key_file)
+            .field("system", &self.system)
             .finish()
     }
 }
@@ -159,7 +164,9 @@ impl SessionRecord {
 
     fn request_with_password(&self, password: Option<String>) -> SessionRequest {
         SessionRequest {
+            session_id: Some(self.id),
             name: Some(self.name.clone()),
+            system: self.system.clone(),
             target: SessionTarget::Ssh {
                 host: self.host.clone(),
                 port: self.port,
@@ -259,6 +266,8 @@ enum PersistedEntry {
         has_password: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key_file: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system: Option<String>,
     },
 }
 
@@ -296,6 +305,7 @@ impl From<&SessionEntry> for PersistedEntry {
                 password: None,
                 has_password: record.has_password,
                 key_file: record.key_file.clone(),
+                system: record.system.clone(),
             },
         }
     }
@@ -318,6 +328,7 @@ impl From<PersistedEntry> for SessionEntry {
                 password,
                 has_password,
                 key_file,
+                system,
             } => Self::Session(SessionRecord {
                 id,
                 name,
@@ -327,6 +338,7 @@ impl From<PersistedEntry> for SessionEntry {
                 password: password.filter(|s| !s.is_empty()),
                 has_password,
                 key_file: key_file.filter(|s| !s.trim().is_empty()),
+                system: system.filter(|s| !s.trim().is_empty()),
             }),
         }
     }
@@ -345,6 +357,49 @@ impl SessionTree {
 
     pub fn update_record(&mut self, id: u64, record: &SessionRecord) -> bool {
         Self::replace_record(&mut self.entries, id, record)
+    }
+
+    pub fn record_by_id(&self, id: u64) -> Option<&SessionRecord> {
+        fn find(entries: &[SessionEntry], id: u64) -> Option<&SessionRecord> {
+            entries.iter().find_map(|entry| match entry {
+                SessionEntry::Session(record) if record.id == id => Some(record),
+                SessionEntry::Folder(folder) => find(&folder.children, id),
+                _ => None,
+            })
+        }
+        find(&self.entries, id)
+    }
+
+    /// 更新指定会话的系统标识；值未变化或会话不存在时返回 `false`。
+    pub fn set_record_system(&mut self, id: u64, host: &str, port: u16, system: &str) -> bool {
+        // An older tab may still report its system after the saved endpoint changed.
+        if !self
+            .record_by_id(id)
+            .is_some_and(|record| record.host == host && record.port == port)
+        {
+            return false;
+        }
+        fn update(entries: &mut [SessionEntry], id: u64, system: &str) -> bool {
+            for entry in entries {
+                match entry {
+                    SessionEntry::Session(record) if record.id == id => {
+                        if record.system.as_deref() == Some(system) {
+                            return false;
+                        }
+                        record.system = Some(system.to_string());
+                        return true;
+                    }
+                    SessionEntry::Folder(folder) => {
+                        if update(&mut folder.children, id, system) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        update(&mut self.entries, id, system)
     }
 
     pub fn new(entries: Vec<SessionEntry>) -> Self {
@@ -666,6 +721,7 @@ mod tests {
             password: Some(" old password ".into()),
             has_password: false,
             key_file: None,
+            system: None,
         };
         let mut entries = vec![SessionEntry::Folder(SessionFolder {
             id: 1,
@@ -729,6 +785,7 @@ mod tests {
                 password: Some("saved password".into()),
                 has_password: true,
                 key_file: Some("/home/admin/.ssh/id_ed25519_db".into()),
+                system: Some("ubuntu".into()),
             })],
         });
 
@@ -737,6 +794,7 @@ mod tests {
         assert!(!json.contains("saved password"));
         assert!(json.contains("\"has_password\":true"));
         assert!(json.contains("/home/admin/.ssh/id_ed25519_db"));
+        assert!(json.contains("\"system\":\"ubuntu\""));
 
         let restored: PersistedEntry =
             serde_json::from_str(&json).expect("session record should deserialize");
@@ -755,6 +813,16 @@ mod tests {
         assert_eq!(
             record.key_file.as_deref(),
             Some("/home/admin/.ssh/id_ed25519_db")
+        );
+        assert_eq!(record.system.as_deref(), Some("ubuntu"));
+        let mut tree = SessionTree::new(vec![entry]);
+        assert!(!tree.set_record_system(5, "old.example.com", 2222, "fedora"));
+        assert!(!tree.set_record_system(5, "db.example.com", 22, "fedora"));
+        assert!(!tree.set_record_system(5, "db.example.com", 2222, "ubuntu"));
+        assert!(tree.set_record_system(5, "db.example.com", 2222, "fedora"));
+        assert_eq!(
+            tree.record_by_id(5).unwrap().request().system.as_deref(),
+            Some("fedora")
         );
     }
 
@@ -869,6 +937,7 @@ mod tests {
             password: Some("initial".into()),
             has_password: false,
             key_file: None,
+            system: None,
         };
 
         sync_record_password(&mut record, &store);
@@ -895,6 +964,7 @@ mod tests {
             password: Some("top-secret-password".into()),
             has_password: false,
             key_file: None,
+            system: None,
         };
         let formatted = format!("{record:?}");
         assert!(!formatted.contains("top-secret-password"));

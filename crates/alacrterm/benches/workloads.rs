@@ -91,6 +91,7 @@ fn application(c: &mut Criterion) {
                 port: 22,
                 password: None,
                 has_password: false,
+                system: None,
                 key_file: None,
             })
         })

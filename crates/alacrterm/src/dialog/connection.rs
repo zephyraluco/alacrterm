@@ -107,6 +107,7 @@ impl ConnectionForm {
             has_password: false,
             password: (!password.is_empty()).then_some(password),
             key_file: (!key_file.is_empty()).then_some(key_file),
+            system: None,
         })
     }
 
