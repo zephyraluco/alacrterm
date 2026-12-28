@@ -1,26 +1,26 @@
 //! 应用配置：终端渲染参数（`config/settings.json 的 terminal 子项`）与界面主题（`themes/global/*.json` + `config/settings.json`）。
 //! 运行期状态在 [`Settings`] 全局，开发配置从源码 config 读取，发布配置从系统用户目录读取，缺失项回退默认值。
 
-use config::color_schemes::ColorScheme;
+use settings::color_schemes::ColorScheme;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
 pub(crate) type ColorSchemeRegistry = crate::resource_registry::ResourceRegistry<ColorScheme>;
 
-use config::{SettingsPatch, SettingsSnapshot, TerminalFile, candidates, shown_path};
 use gpui::{App, FontWeight, Hsla, SharedString, px};
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
 use serde_json::json;
-use terminal::{CursorShape, TerminalColors, rgba_color};
+use settings::{SettingsPatch, SettingsSnapshot, TerminalFile, candidates, shown_path};
 use terminal_view::RenderSettings;
+use terminal_view::model::{CursorShape, TerminalColors, rgba_color};
 const THEMES_DIR: &str = "themes/global";
 const TERMINAL_PALETTES_DIR: &str = "themes/terminal";
 
 pub(crate) struct Settings {
-    theme_mode: config::AppThemeMode,
+    theme_mode: settings::AppThemeMode,
     snapshot: SettingsSnapshot,
-    _watcher: Option<config::SettingsWatch>,
+    _watcher: Option<settings::SettingsWatch>,
     _watch_task: Option<gpui::Task<()>>,
     pub(crate) color_scheme: Option<SharedString>,
     applied_color_scheme: Option<Arc<ColorScheme>>,
@@ -36,11 +36,11 @@ impl gpui::Global for Settings {}
 /// 启动时读完配置并装进全局。
 pub fn install(cx: &mut App) {
     ColorSchemeRegistry::init(cx);
-    match config::color_schemes::defaults() {
+    match settings::color_schemes::defaults() {
         Ok(defaults) => ColorSchemeRegistry::global_mut(cx).register_defaults(defaults),
         Err(error) => log::error!("Embedded palettes: {error:#}"),
     }
-    let snapshot = config::load_snapshot().unwrap_or_else(|error| {
+    let snapshot = settings::load_snapshot().unwrap_or_else(|error| {
         log::error!("Load settings: {error:#}");
         SettingsSnapshot::parse(json!({})).expect("default settings are valid")
     });
@@ -67,7 +67,7 @@ pub fn install(cx: &mut App) {
         dark_theme: app.dark_theme.map(Into::into),
         light_theme: app.light_theme.map(Into::into),
     });
-    match config::SettingsWatch::new(config::write_target("config/settings.json")) {
+    match settings::SettingsWatch::new(settings::write_target("config/settings.json")) {
         Ok(watcher) => {
             let changes = watcher.updates();
             settings_mut(cx)._watcher = Some(watcher);
@@ -90,8 +90,11 @@ pub fn install(cx: &mut App) {
         .iter()
         .find(|path| path.is_dir())
         .or(directories.first())
-        && let Err(error) =
-            ColorSchemeRegistry::watch_dir(directory.clone(), config::color_schemes::load_file, cx)
+        && let Err(error) = ColorSchemeRegistry::watch_dir(
+            directory.clone(),
+            settings::color_schemes::load_file,
+            cx,
+        )
     {
         log::warn!("Palette hot reload: {error:#}");
     }
@@ -139,7 +142,7 @@ impl Preference {
         let (key, value) = match self {
             Self::FontFamily(value) => ("font_family", json!(value)),
             Self::FontSize(value) => {
-                let (min, max) = config::document::FONT_SIZE;
+                let (min, max) = settings::document::FONT_SIZE;
                 ("font_size", json!(as_number(value.clamp(min, max) as f32)))
             }
             Self::FontWeight(value) => ("font_weight", json!(as_number(value as f32))),
@@ -176,7 +179,7 @@ impl Preference {
             report_error(format!("找不到主题：{name}"), cx);
             return;
         }
-        match config::commit(self.patch()) {
+        match settings::commit(self.patch()) {
             Ok(snapshot) => apply_snapshot(snapshot, cx),
             Err(error) => report_error(format!("保存设置失败，保持原设置：{error:#}"), cx),
         }
@@ -334,7 +337,7 @@ pub(crate) fn parse_cursor_shape(value: &str) -> Option<CursorShape> {
 
 /// `#RRGGBB` / `#RRGGBBAA`（`#` 可省）→ [`Hsla`]。
 fn parse_color(value: &str) -> Option<Hsla> {
-    let [red, green, blue, alpha] = config::color_schemes::parse_hex(value)?;
+    let [red, green, blue, alpha] = settings::color_schemes::parse_hex(value)?;
     let mut color = rgba_color(red, green, blue);
     color.a = f32::from(alpha) / 255.;
     Some(color)
@@ -421,8 +424,8 @@ pub fn change_theme(mode: ThemeMode, cx: &mut App) {
 
 pub fn saved_theme_mode(cx: &App) -> ThemeMode {
     match settings(cx).theme_mode {
-        config::AppThemeMode::Dark => ThemeMode::Dark,
-        config::AppThemeMode::Light => ThemeMode::Light,
+        settings::AppThemeMode::Dark => ThemeMode::Dark,
+        settings::AppThemeMode::Light => ThemeMode::Light,
     }
 }
 
@@ -531,7 +534,7 @@ mod palette_tests {
         let file: TerminalFile = serde_json::from_str(r##"{"color_scheme":"nord","font_size":19,"colors":{"terminal_background":"#ff0000"}}"##).unwrap();
         let mut render = RenderSettings::default();
         apply_render_settings(&mut render, file);
-        let scheme = config::color_schemes::defaults()
+        let scheme = settings::color_schemes::defaults()
             .unwrap()
             .into_iter()
             .find(|entry| entry.id == "nord")

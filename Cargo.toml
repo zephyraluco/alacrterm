@@ -1,24 +1,27 @@
 [workspace]
 resolver = "3"
 members = [
-    # Layer 0: 基础设施（零业务依赖）
-    "crates/util",
-    # Layer 1: 无 UI 核心领域（纯 Rust，零 GPUI）
-    "crates/config",
-    "crates/ssh",
+    # Infrastructure
+    "crates/foundation",
     "crates/platform",
-    "crates/updater",
-    "crates/shell_integration",
+    # Domain
+    "crates/settings",
+    "crates/sessions",
+    "crates/terminal_core",
+    "crates/shell",
     "crates/completion",
-    # Layer 1.5: 终端实体核心
-    "crates/terminal",
-    # Layer 2: 共享资产与平行 UI 功能模块
-    "crates/assets",
+    # Services
+    "crates/ssh",
+    "crates/remote_files",
+    "crates/host_info",
+    "crates/updater",
+    # Runtime
+    "crates/runtime",
+    # Desktop
+    "crates/ui",
     "crates/terminal_view",
-    "crates/system_monitor",
-    "crates/remote_editor",
-    "crates/file_manager",
-    # Layer 3: 应用外壳
+    "crates/files_view",
+    "crates/editor_view",
     "crates/alacrterm",
 ]
 
@@ -32,23 +35,22 @@ redundant_clone = "warn"
 manual_while_let_some = "warn"
 
 [workspace.dependencies]
-# Layer 0
-util = { path = "crates/util" }
-# Layer 1
-config = { path = "crates/config" }
-ssh = { path = "crates/ssh" }
+foundation = { path = "crates/foundation" }
 platform = { path = "crates/platform" }
-updater = { path = "crates/updater" }
-shell_integration = { path = "crates/shell_integration" }
+settings = { path = "crates/settings" }
+sessions = { path = "crates/sessions" }
+terminal_core = { path = "crates/terminal_core" }
+shell = { path = "crates/shell" }
 completion = { path = "crates/completion" }
-# Layer 1.5
-terminal = { path = "crates/terminal" }
-# Layer 2
-assets = { path = "crates/assets" }
+ssh = { path = "crates/ssh" }
+remote_files = { path = "crates/remote_files" }
+host_info = { path = "crates/host_info" }
+updater = { path = "crates/updater" }
+runtime = { path = "crates/runtime" }
+ui = { path = "crates/ui" }
 terminal_view = { path = "crates/terminal_view" }
-system_monitor = { path = "crates/system_monitor" }
-remote_editor = { path = "crates/remote_editor" }
-file_manager = { path = "crates/file_manager" }
+files_view = { path = "crates/files_view" }
+editor_view = { path = "crates/editor_view" }
 
 # gpui-kit 1.0 起默认后端已切换至官方 crates.io 的 gpui 0.3
 gpui = "0.3"

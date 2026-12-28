@@ -1,13 +1,13 @@
 //! 终端内浮动查找栏（`Ctrl+Shift+F` / `Cmd+F`）。
 //!
-//! 复用 `terminal::Terminal::find_matches` / `activate_match` 引擎：
+//! 复用 `crate::model::Terminal::find_matches` / `activate_match` 引擎：
 //! - 异步在后台扫描整个终端网格与回滚历史，不阻塞 UI 线程；
 //! - 支持区分大小写（`Aa`）、正则表达式（`.*`）、上一个/下一个循环跳转；
 //! - 关闭或按 `Esc` 时清除匹配高亮并把焦点交回终端。
 
 use std::time::Duration;
 
-use assets::IconName;
+use crate::model::Search;
 use gpui::{
     AnyElement, AppContext as _, AsyncApp, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement as _, MouseButton, ParentElement as _, SharedString,
@@ -19,7 +19,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Escape, Input, InputEvent, InputState},
 };
-use terminal::Search;
+use ui::IconName;
 
 use crate::TerminalView;
 
@@ -448,7 +448,7 @@ impl TerminalView {
                             "区分大小写",
                             Button::new("terminal-search-case")
                                 .xsmall()
-                                .icon(assets::ui_icon(IconName::CaseSensitive)),
+                                .icon(ui::ui_icon(IconName::CaseSensitive)),
                             cx.listener(|this, _, _, cx| this.toggle_search_case_sensitive(cx)),
                         ))
                         .child(toggle_button(
@@ -462,7 +462,7 @@ impl TerminalView {
                                 .ghost()
                                 .xsmall()
                                 .disabled(nav_disabled)
-                                .icon(assets::ui_icon(IconName::ChevronUp))
+                                .icon(ui::ui_icon(IconName::ChevronUp))
                                 .tooltip("上一个匹配 (Shift+Enter)")
                                 .tooltip_placement(Placement::Bottom)
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -474,7 +474,7 @@ impl TerminalView {
                                 .ghost()
                                 .xsmall()
                                 .disabled(nav_disabled)
-                                .icon(assets::ui_icon(IconName::ChevronDown))
+                                .icon(ui::ui_icon(IconName::ChevronDown))
                                 .tooltip("下一个匹配 (Enter)")
                                 .tooltip_placement(Placement::Bottom)
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -485,7 +485,7 @@ impl TerminalView {
                             Button::new("terminal-search-close")
                                 .ghost()
                                 .xsmall()
-                                .icon(assets::ui_icon(IconName::CloseSmall))
+                                .icon(ui::ui_icon(IconName::CloseSmall))
                                 .tooltip("关闭 (Esc)")
                                 .tooltip_placement(Placement::Bottom)
                                 .on_click(cx.listener(|this, _, window, cx| {

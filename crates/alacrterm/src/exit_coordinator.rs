@@ -6,12 +6,15 @@ use gpui_kit::component::{WindowExt as _, notification::Notification};
 #[derive(Default)]
 struct Coordinator {
     running: bool,
-    sources: Vec<terminal::SshFs>,
+    sources: Vec<terminal_view::model::SshFs>,
 }
 impl Global for Coordinator {}
 
 impl Coordinator {
-    fn start_cleanup(&mut self, sources: Vec<terminal::SshFs>) -> Vec<terminal::SshFs> {
+    fn start_cleanup(
+        &mut self,
+        sources: Vec<terminal_view::model::SshFs>,
+    ) -> Vec<terminal_view::model::SshFs> {
         for source in sources {
             if !self.sources.contains(&source) {
                 self.sources.push(source);
@@ -98,11 +101,7 @@ pub(crate) fn request_with_completion(
     };
     if let Some(preview) = preview {
         let _ = preview.update(cx, |root, window, cx| {
-            if let Ok(view) = root
-                .view()
-                .clone()
-                .downcast::<remote_editor::EditorWindow>()
-            {
+            if let Ok(view) = root.view().clone().downcast::<editor_view::EditorWindow>() {
                 sources.extend(view.update(cx, |preview, _| preview.shutdown_sources()));
             }
             window.remove_window();
@@ -330,7 +329,8 @@ mod tests {
     }
     #[test]
     fn retry_after_timeout_keeps_editor_sources_without_rediscovering_them() {
-        let source = terminal::SshFs::new(ssh::SshParams::new("localhost", 22, "tester"));
+        let source =
+            terminal_view::model::SshFs::new(ssh::SshParams::new("localhost", 22, "tester"));
         let mut coordinator = Coordinator::default();
         let first = coordinator.start_cleanup(vec![source.clone()]);
         coordinator.finish_cleanup(false);

@@ -6,9 +6,9 @@ use gpui::{Context, SharedString, Window};
 
 use crate::terminal_panel::SessionRequest;
 
-use config::secret_store::{OsKeyringStore, SecretStore, session_password_account};
-use config::session::{SessionEntry, SessionTree, delete_entry_passwords, sync_record_password};
-pub(crate) use config::session::{SessionPath, SessionRecord};
+use sessions::secret_store::{OsKeyringStore, SecretStore, session_password_account};
+use sessions::session::{SessionEntry, SessionTree, delete_entry_passwords, sync_record_password};
+pub(crate) use sessions::session::{SessionPath, SessionRecord};
 
 /// Command palette search metadata (intentionally excludes connection credentials).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,10 +44,10 @@ impl SessionSummary {
         }
     }
 
-    pub(crate) fn system_icon(&self) -> Option<assets::system_icons::SystemIcon> {
+    pub(crate) fn system_icon(&self) -> Option<ui::system_icons::SystemIcon> {
         self.system
             .as_deref()
-            .and_then(assets::system_icons::SystemIcon::from_id)
+            .and_then(ui::system_icons::SystemIcon::from_id)
     }
 
     pub(crate) fn endpoint(&self) -> String {
@@ -412,8 +412,8 @@ impl crate::AppRoot {
 #[cfg(test)]
 mod menu_tests {
     use super::*;
-    use config::secret_store::MemorySecretStore;
-    use config::session::SessionFolder;
+    use sessions::secret_store::MemorySecretStore;
+    use sessions::session::SessionFolder;
 
     fn record(id: u64, name: &str) -> SessionEntry {
         SessionEntry::Session(SessionRecord {

@@ -1,0 +1,23 @@
+[package]
+name = "files_view"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+remote_files.workspace = true
+ui.workspace = true
+dirs.workspace = true
+futures.workspace = true
+gpui.workspace = true
+gpui-kit.workspace = true
+log.workspace = true
+foundation.workspace = true
+
+[dev-dependencies]
+ssh.workspace = true
+gpui = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true

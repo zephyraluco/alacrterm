@@ -201,13 +201,13 @@ fn posix_shell_parses_and_reports_prompt_context_without_fake_execution_events()
     }
 }
 
-fn history_events(bytes: &[u8]) -> Vec<terminal::HistoryEvent> {
+fn history_events(bytes: &[u8]) -> Vec<runtime::HistoryEvent> {
     bytes
         .split(|byte| *byte == 7)
         .filter_map(|part| {
             let start = part.windows(2).rposition(|bytes| bytes == b"\x1b]")?;
-            match shell_integration::protocol::decode(&part[start + 2..])? {
-                terminal::ShellMetadata::History(event) => Some(event),
+            match runtime::protocol::decode(&part[start + 2..])? {
+                runtime::ShellMetadata::History(event) => Some(event),
                 _ => None,
             }
         })
@@ -216,7 +216,7 @@ fn history_events(bytes: &[u8]) -> Vec<terminal::HistoryEvent> {
 
 #[test]
 fn bash_imports_real_history_and_syncs_only_accepted_single_line_entries() {
-    use terminal::HistoryEvent;
+    use runtime::HistoryEvent;
     for program in bash_programs() {
         let (stdout, stderr) = run_bash(&program,
             "HISTCONTROL=ignorespace\nHISTIGNORE='*IGNORED_BY_POLICY*'\nhistory -c\nhistory -s 'echo imported-old'\nhistory -s $'echo multiline-first\\necho multiline-second'\n",
@@ -268,7 +268,7 @@ fn disabling_history_does_not_read_or_transmit_commands() {
         );
         assert!(!history_events(&stdout).iter().any(|event| matches!(
             event,
-            terminal::HistoryEvent::Entry { .. } | terminal::HistoryEvent::Begin { .. }
+            runtime::HistoryEvent::Entry { .. } | runtime::HistoryEvent::Begin { .. }
         )));
     }
 }
@@ -304,7 +304,7 @@ fn zsh_imports_loaded_history_and_literal_utf8_without_multiline_fragments() {
     let commands: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
-            terminal::HistoryEvent::Entry { command, .. } => Some(command.as_str()),
+            runtime::HistoryEvent::Entry { command, .. } => Some(command.as_str()),
             _ => None,
         })
         .collect();
@@ -342,15 +342,15 @@ __alacrterm_history_collect() { sleep .1; __alacrterm_saved_collect "$@"; }
             "echo QUEUED_FIRST",
             "echo QUEUED_SECOND",
         ] {
-            assert!(events.iter().any(|event| matches!(event, terminal::HistoryEvent::Entry { command, .. } if command == expected)), "{expected}: {events:?}");
+            assert!(events.iter().any(|event| matches!(event, runtime::HistoryEvent::Entry { command, .. } if command == expected)), "{expected}: {events:?}");
         }
         let mut active = None;
         for event in events {
             match event {
-                terminal::HistoryEvent::Begin { batch, .. } => {
+                runtime::HistoryEvent::Begin { batch, .. } => {
                     assert!(active.replace(batch).is_none(), "interleaved batches");
                 }
-                terminal::HistoryEvent::End { batch, .. } => {
+                runtime::HistoryEvent::End { batch, .. } => {
                     assert_eq!(active.take(), Some(batch));
                 }
                 _ => {}
@@ -396,7 +396,7 @@ fn returning_from_a_nested_bash_restores_parent_history() {
         let mut sessions: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
-                terminal::HistoryEvent::Session(id) => Some(id),
+                runtime::HistoryEvent::Session(id) => Some(id),
                 _ => None,
             })
             .collect();
@@ -412,8 +412,8 @@ fn returning_from_a_nested_bash_restores_parent_history() {
         for event in events {
             model.import_history(event);
         }
-        model.phase(terminal::PromptEvent::Prompt);
-        model.phase(terminal::PromptEvent::Input);
+        model.phase(runtime::PromptEvent::Prompt);
+        model.phase(runtime::PromptEvent::Input);
         model.input("echo ");
         model.refresh(false);
         assert!(

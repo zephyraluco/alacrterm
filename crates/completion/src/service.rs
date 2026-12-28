@@ -33,7 +33,7 @@ pub struct Context<'a> {
 #[derive(Clone)]
 pub enum Backend {
     Local,
-    Remote(ssh::SshFs),
+    Remote(std::sync::Arc<dyn crate::service::RemoteSource>),
 }
 
 pub trait CompletionJob: Send {
@@ -107,4 +107,19 @@ pub fn rebase_candidate(
     let mut item = candidate.clone();
     item.replacement = range.start..end;
     Some(item)
+}
+
+/// Only bounded, read-only operations are exposed to completion providers.
+pub trait RemoteSource: Send + Sync {
+    fn home_dir(&self) -> BoxFuture<'static, Result<String, String>>;
+    fn list_completion_dir(
+        &self,
+        path: String,
+    ) -> BoxFuture<'static, Result<Vec<RemoteEntry>, String>>;
+    fn read_completion_file(&self, path: String) -> BoxFuture<'static, Result<Vec<u8>, String>>;
+}
+
+pub struct RemoteEntry {
+    pub name: String,
+    pub is_dir: bool,
 }

@@ -10,7 +10,7 @@ use alacrterm::AppRoot;
 use alacrterm::app_config;
 use alacrterm::keymap;
 use alacrterm::updates;
-use remote_editor::preview_cache;
+use editor_view::preview_cache;
 
 #[cfg(target_os = "macos")]
 use alacrterm::exit_coordinator;
@@ -23,7 +23,7 @@ use gpui_kit::{
 
 /// 启动应用事件循环。
 fn main() {
-    let logging = std::sync::Arc::new(std::sync::Mutex::new(Some(util::logging::init(
+    let logging = std::sync::Arc::new(std::sync::Mutex::new(Some(foundation::logging::init(
         "alacrterm",
     ))));
     let quit_logging = logging.clone();
@@ -31,7 +31,7 @@ fn main() {
     platform::initialize();
 
     gpui_kit::application()
-        .with_assets(assets::Assets)
+        .with_assets(ui::Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             cx.on_app_quit(move |_| {

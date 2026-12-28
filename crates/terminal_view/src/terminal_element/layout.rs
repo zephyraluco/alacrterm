@@ -1,10 +1,10 @@
+use crate::model::{
+    Cell, Color, NamedColor, Range, TerminalBounds, TerminalColors, get_color_at_index,
+    is_default_background_color, rgba_color,
+};
 use gpui::{
     App, Bounds, Hsla, Pixels, Point as GpuiPoint, ShapedLine, TextRun, Window, fill, point, px,
     size,
-};
-use terminal::{
-    Cell, Color, NamedColor, Range, TerminalBounds, TerminalColors, get_color_at_index,
-    is_default_background_color, rgba_color,
 };
 
 use super::LayoutState;

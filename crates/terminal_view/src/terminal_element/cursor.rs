@@ -1,9 +1,9 @@
 use std::rc::Rc;
 
+use crate::model::Point;
 use gpui::{
     App, Bounds, Hsla, Pixels, Point as GpuiPoint, ShapedLine, Window, fill, point, px, size,
 };
-use terminal::Point;
 
 /// 光标形状（本地定义，替代 `editor::CursorLayout` 的光标类型）。
 #[derive(Clone, Copy, PartialEq, Eq)]

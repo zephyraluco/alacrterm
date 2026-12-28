@@ -1,5 +1,6 @@
 //! Non-focusing, cursor-anchored terminal completion surface.
 use crate::TerminalView;
+use crate::model::Modes;
 use gpui::{
     AnyElement, Context, HighlightStyle, InteractiveElement as _, IntoElement as _, MouseButton,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledText, div, point, px,
@@ -12,7 +13,6 @@ use gpui_kit::{
     },
 };
 use std::ops::Range;
-use terminal::Modes;
 impl TerminalView {
     pub(crate) fn render_suggestions(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.completion.popup_visible = false;

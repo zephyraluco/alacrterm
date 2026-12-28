@@ -280,35 +280,36 @@ version = "0.1.6"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
- "assets",
  "cc",
  "completion",
- "config",
  "criterion",
+ "editor_view",
  "embed-resource",
- "file_manager",
+ "files_view",
  "font-kit",
+ "foundation",
  "futures",
  "gpui",
  "gpui-kit",
+ "host_info",
  "log",
  "platform",
- "remote_editor",
+ "remote_files",
+ "runtime",
  "russh",
  "russh-sftp",
  "schemars",
  "semver",
  "serde",
  "serde_json",
- "shell_integration",
+ "sessions",
+ "settings",
  "ssh",
- "system_monitor",
  "tempfile",
- "terminal",
  "terminal_view",
  "tokio",
+ "ui",
  "updater",
- "util",
 ]
 
 [[package]]
@@ -496,17 +497,6 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "zbus 6.6.0",
-]
-
-[[package]]
-name = "assets"
-version = "0.1.6"
-dependencies = [
- "gpui",
- "gpui-kit",
- "rust-embed",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1296,12 +1286,11 @@ checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 name = "completion"
 version = "0.1.6"
 dependencies = [
- "config",
  "futures",
  "log",
  "serde_json",
- "shell_integration",
- "ssh",
+ "settings",
+ "shell",
 ]
 
 [[package]]
@@ -1311,21 +1300,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
 dependencies = [
  "crossbeam-utils",
-]
-
-[[package]]
-name = "config"
-version = "0.1.6"
-dependencies = [
- "anyhow",
- "async-channel",
- "dirs 7.0.0",
- "keyring",
- "notify",
- "serde",
- "serde_json",
- "tempfile",
- "util",
 ]
 
 [[package]]
@@ -2054,6 +2028,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "editor_view"
+version = "0.1.6"
+dependencies = [
+ "anyhow",
+ "dirs 7.0.0",
+ "foundation",
+ "futures",
+ "gpui",
+ "gpui-kit",
+ "log",
+ "open",
+ "remote_files",
+ "russh",
+ "russh-sftp",
+ "tempfile",
+ "tokio",
+ "ui",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2326,21 +2320,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
-name = "file_manager"
-version = "0.1.6"
-dependencies = [
- "assets",
- "dirs 7.0.0",
- "futures",
- "gpui",
- "gpui-kit",
- "log",
- "ssh",
- "tempfile",
- "util",
-]
-
-[[package]]
 name = "filedescriptor"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2349,6 +2328,22 @@ dependencies = [
  "libc",
  "thiserror 1.0.69",
  "winapi",
+]
+
+[[package]]
+name = "files_view"
+version = "0.1.6"
+dependencies = [
+ "dirs 7.0.0",
+ "foundation",
+ "futures",
+ "gpui",
+ "gpui-kit",
+ "log",
+ "remote_files",
+ "ssh",
+ "tempfile",
+ "ui",
 ]
 
 [[package]]
@@ -2531,6 +2526,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "foundation"
+version = "0.1.6"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "dirs 7.0.0",
+ "log",
+ "notify",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "shlex",
+ "tempfile",
+ "time",
+ "tracing",
+ "tracing-appender",
+ "tracing-log",
+ "tracing-subscriber",
+ "url",
+ "which",
 ]
 
 [[package]]
@@ -3998,6 +4016,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc627f471c528ff0c4a49e1d5e60450c8f6461dd6d10ba9dcd3a61d3dff7728d"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "host_info"
+version = "0.1.6"
+dependencies = [
+ "anyhow",
+ "tempfile",
 ]
 
 [[package]]
@@ -6386,11 +6412,11 @@ name = "platform"
 version = "0.1.6"
 dependencies = [
  "anyhow",
+ "foundation",
  "futures",
  "libc",
  "log",
  "tokio",
- "util",
 ]
 
 [[package]]
@@ -7096,17 +7122,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
-name = "remote_editor"
+name = "remote_files"
 version = "0.1.6"
 dependencies = [
  "anyhow",
- "assets",
- "dirs 7.0.0",
+ "foundation",
  "futures",
- "gpui",
- "gpui-kit",
- "log",
- "open",
  "russh",
  "russh-sftp",
  "sha2 0.11.3",
@@ -7114,7 +7135,6 @@ dependencies = [
  "ssh",
  "tempfile",
  "tokio",
- "util",
 ]
 
 [[package]]
@@ -7270,6 +7290,24 @@ checksum = "9a1efe12a1469752d0e6ff5ebec0b6ef4924cc5c4c71046b0ec730040535819d"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "runtime"
+version = "0.1.6"
+dependencies = [
+ "anyhow",
+ "completion",
+ "futures",
+ "log",
+ "remote_files",
+ "russh",
+ "russh-sftp",
+ "settings",
+ "shell",
+ "ssh",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -7917,6 +7955,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "sessions"
+version = "0.1.6"
+dependencies = [
+ "anyhow",
+ "foundation",
+ "keyring",
+ "serde",
+ "serde_json",
+ "settings",
+ "tempfile",
+]
+
+[[package]]
+name = "settings"
+version = "0.1.6"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "dirs 7.0.0",
+ "foundation",
+ "notify",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7987,18 +8052,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "shell_integration"
+name = "shell"
 version = "0.1.6"
 dependencies = [
  "anyhow",
- "config",
- "futures",
- "log",
- "russh",
- "russh-sftp",
- "ssh",
+ "percent-encoding",
  "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -8531,19 +8590,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "system_monitor"
-version = "0.1.6"
-dependencies = [
- "anyhow",
- "assets",
- "futures",
- "gpui",
- "gpui-kit",
- "ssh",
- "tempfile",
-]
-
-[[package]]
 name = "taffy"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8606,40 +8652,39 @@ dependencies = [
 ]
 
 [[package]]
-name = "terminal"
+name = "terminal_core"
 version = "0.1.6"
 dependencies = [
  "alacritty_terminal",
- "anyhow",
- "futures",
- "gpui",
- "libc",
- "log",
- "parking_lot 0.13.0",
- "percent-encoding",
- "polling",
  "regex",
- "serde",
- "shell_integration",
- "ssh",
- "sysinfo 0.40.5",
- "thiserror 2.0.21",
- "url",
- "util",
- "windows 0.62.2",
 ]
 
 [[package]]
 name = "terminal_view"
 version = "0.1.6"
 dependencies = [
- "assets",
+ "alacritty_terminal",
+ "anyhow",
  "completion",
+ "foundation",
  "futures",
  "gpui",
  "gpui-kit",
+ "libc",
  "log",
- "terminal",
+ "parking_lot 0.13.0",
+ "percent-encoding",
+ "polling",
+ "regex",
+ "runtime",
+ "serde",
+ "ssh",
+ "sysinfo 0.40.5",
+ "terminal_core",
+ "thiserror 2.0.21",
+ "ui",
+ "url",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -9257,6 +9302,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ui"
+version = "0.1.6"
+dependencies = [
+ "gpui",
+ "gpui-kit",
+ "host_info",
+ "rust-embed",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "unarray"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9345,6 +9402,7 @@ dependencies = [
  "anyhow",
  "cc",
  "dirs 7.0.0",
+ "foundation",
  "minisign",
  "minisign-verify",
  "reqwest",
@@ -9355,7 +9413,6 @@ dependencies = [
  "sysinfo 0.40.5",
  "tempfile",
  "tokio",
- "util",
 ]
 
 [[package]]
@@ -9418,29 +9475,6 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
-
-[[package]]
-name = "util"
-version = "0.1.6"
-dependencies = [
- "anyhow",
- "async-channel",
- "dirs 7.0.0",
- "log",
- "notify",
- "percent-encoding",
- "regex",
- "serde",
- "shlex",
- "tempfile",
- "time",
- "tracing",
- "tracing-appender",
- "tracing-log",
- "tracing-subscriber",
- "url",
- "which",
-]
 
 [[package]]
 name = "uuid"

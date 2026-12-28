@@ -2,9 +2,9 @@
 
 use std::{sync::Arc, time::Duration};
 
+use crate::model::Modes;
 use completion::{controller as completion_controller, prompt_input};
 use gpui::Window;
-use terminal::Modes;
 
 use crate::{SuggestionSettings, TerminalView, completion_service};
 
@@ -48,7 +48,9 @@ impl TerminalView {
                 }
                 cx.notify();
                 let backend = if this.remote {
-                    completion_service::Backend::Remote(this.remote_fs(cx)?)
+                    completion_service::Backend::Remote(std::sync::Arc::new(
+                        runtime::completion_source::CompletionSource(this.remote_fs(cx)?),
+                    ))
                 } else {
                     completion_service::Backend::Local
                 };
@@ -182,7 +184,7 @@ pub(crate) fn local_suggestions_supported(program: &str) -> bool {
 }
 
 pub(crate) fn prompt_line_snapshot(
-    content: &terminal::Content,
+    content: &crate::model::Content,
 ) -> prompt_input::PromptLineSnapshot {
     let cursor_line = content.cursor.point.line;
     let cells = content

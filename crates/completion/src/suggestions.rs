@@ -1,6 +1,6 @@
 //! Per-pane completion sessions with history imported from the active shell.
 use crate::completion::{Candidate, Kind, rank};
-use shell_integration::PromptEvent;
+use shell::PromptEvent;
 /// A submitted command cannot simultaneously be an editable input line.
 #[derive(Default)]
 enum InputState {
@@ -67,7 +67,7 @@ impl Suggestions {
             *menu = MenuState::Ready;
         }
     }
-    pub fn import_history(&mut self, event: shell_integration::HistoryEvent) -> bool {
+    pub fn import_history(&mut self, event: shell::HistoryEvent) -> bool {
         let visible = self.has_current_candidates();
         let selected = (visible && self.selected > 0)
             .then(|| self.candidates.get(self.selected))

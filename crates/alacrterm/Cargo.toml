@@ -8,6 +8,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+sessions.workspace = true
+remote_files.workspace = true
 gpui = { workspace = true }
 gpui-kit.workspace = true
 anyhow.workspace = true
@@ -17,18 +19,17 @@ font-kit = "0.14.3"
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-assets.workspace = true
-config.workspace = true
+ui.workspace = true
+settings.workspace = true
 completion.workspace = true
-file_manager.workspace = true
+files_view.workspace = true
 platform.workspace = true
-remote_editor.workspace = true
-shell_integration.workspace = true
+editor_view.workspace = true
+runtime.workspace = true
 ssh.workspace = true
-system_monitor.workspace = true
-terminal.workspace = true
+host_info.workspace = true
 terminal_view.workspace = true
-util = { workspace = true, features = ["logging", "watch", "shell"] }
+foundation = { workspace = true, features = ["logging", "watch", "shell"] }
 tokio = { workspace = true, features = ["time"] }
 updater.workspace = true
 semver.workspace = true

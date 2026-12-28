@@ -29,17 +29,17 @@ use gpui_kit::component::{
     resizable::resize_handle,
     v_flex,
 };
-use terminal::{SessionId, SshFs, TerminalTarget};
+use terminal_view::model::{SessionId, SshFs, TerminalTarget};
 use terminal_view::{RenderSettings, TerminalView};
 
 use crate::AppRoot;
 use crate::app_config;
 use crate::dialog::{auth_prompt, host_key};
 use crate::pane_layout::{Dir, Layout, ratio_at};
-use assets::IconName;
+use ui::IconName;
 
-pub(crate) use config::session::SessionRequest;
-use config::session::SessionTarget;
+pub(crate) use sessions::session::SessionRequest;
+use sessions::session::SessionTarget;
 
 impl AppRoot {
     /// 新建本地终端标签页。
@@ -49,7 +49,7 @@ impl AppRoot {
                 session_id: None,
                 name: None,
                 system: None,
-                target: SessionTarget::Local(util::shell::Shell::System),
+                target: SessionTarget::Local(foundation::shell::Shell::System),
             },
             window,
             cx,
@@ -117,7 +117,7 @@ impl AppRoot {
             saved_session_id: session_id,
             initial_system_icon: system
                 .as_deref()
-                .and_then(assets::system_icons::SystemIcon::from_id),
+                .and_then(ui::system_icons::SystemIcon::from_id),
             name: name.map(Into::into),
         };
         let pane = cx.new(|cx| TabPane::new(view, metadata, target, root, window, cx));
@@ -191,10 +191,8 @@ impl AppRoot {
         // 主机密钥确认弹窗与交互式认证弹窗（仅远端）。
         let handler = is_ssh.then(|| host_key::host_key_prompt_handler(root.clone()));
         let auth_handler = is_ssh.then(|| auth_prompt::auth_prompt_handler(root));
-        let options = shell_integration::launch_options(
-            settings.suggestions,
-            Some(Arc::new(crate::x11::WayxTarget)),
-        );
+        let options =
+            runtime::launch_options(settings.suggestions, Some(Arc::new(crate::x11::WayxTarget)));
         let view = cx.new(|cx| {
             let mut view = TerminalView::new(
                 working_directory,
@@ -429,7 +427,7 @@ impl AppRoot {
 
 pub(crate) struct TabMetadata {
     saved_session_id: Option<u64>,
-    initial_system_icon: Option<assets::system_icons::SystemIcon>,
+    initial_system_icon: Option<ui::system_icons::SystemIcon>,
     name: Option<SharedString>,
 }
 
@@ -446,8 +444,8 @@ pub(crate) struct TabPane {
     group: Option<WeakEntity<TabGroup>>,
     /// 每格一台终端。
     panes: Vec<Entity<TerminalView>>,
-    system_icons: HashMap<EntityId, (SessionId, assets::system_icons::SystemIcon)>,
-    local_system_icon: assets::system_icons::SystemIcon,
+    system_icons: HashMap<EntityId, (SessionId, ui::system_icons::SystemIcon)>,
+    local_system_icon: ui::system_icons::SystemIcon,
     /// 与 `panes` 一一对应的订阅（终端标题 / 焦点变化时要重绘标签栏）。
     subs: Vec<Subscription>,
     /// 格子布局。
@@ -471,9 +469,7 @@ impl TabPane {
     ) -> Self {
         let sub = Self::observe_pane(&view, window, cx);
         let local_system_icon = match &target {
-            TerminalTarget::Local(shell) => {
-                assets::system_icons::SystemIcon::shell(&shell.program())
-            }
+            TerminalTarget::Local(shell) => ui::system_icons::SystemIcon::shell(&shell.program()),
             TerminalTarget::Ssh(_) => metadata.initial_system_icon.unwrap_or_default(),
         };
         Self {
@@ -535,7 +531,7 @@ impl TabPane {
             .unwrap_or_else(|| self.focused_view().read(cx).title())
     }
 
-    pub(crate) fn system_icon(&self, cx: &App) -> assets::system_icons::SystemIcon {
+    pub(crate) fn system_icon(&self, cx: &App) -> ui::system_icons::SystemIcon {
         match &self.target {
             TerminalTarget::Local(_) => self.local_system_icon,
             TerminalTarget::Ssh(_) => self
@@ -553,7 +549,7 @@ impl TabPane {
     pub(crate) fn set_system_icon(
         &mut self,
         target: (EntityId, SessionId),
-        icon: assets::system_icons::SystemIcon,
+        icon: ui::system_icons::SystemIcon,
         cx: &mut Context<Self>,
     ) -> Option<(u64, String, u16)> {
         self.system_icons
@@ -610,7 +606,7 @@ impl TabPane {
 
     /// 当前格子所在远端目录（远端 shell 上报的 OSC 7）。
     ///
-    /// 「文件管理器跟着终端走」就看它（见 [`file_manager::FilesState`]），
+    /// 「文件管理器跟着终端走」就看它（见 [`files_view::FilesState`]），
     /// 所以只问**聚焦**那一格：远端 shell 一 `cd`，面板就跟着换目录。
     pub(crate) fn remote_directory(&self, cx: &App) -> Option<String> {
         self.focused_view().read(cx).remote_directory(cx)
@@ -631,7 +627,7 @@ impl TabPane {
         self.focused_view().read(cx).is_connected(cx)
     }
 
-    pub(crate) fn shutdown(&mut self, cx: &mut App) -> Vec<terminal::SshFs> {
+    pub(crate) fn shutdown(&mut self, cx: &mut App) -> Vec<terminal_view::model::SshFs> {
         let mut sources = Vec::new();
         for pane in &self.panes {
             if let Some(source) = pane.read(cx).remote_fs(cx) {
@@ -644,10 +640,8 @@ impl TabPane {
 
     /// 把渲染参数推给本页所有格子。
     pub(crate) fn set_render_settings(&mut self, settings: Arc<RenderSettings>, cx: &mut App) {
-        let options = shell_integration::launch_options(
-            settings.suggestions,
-            Some(Arc::new(crate::x11::WayxTarget)),
-        );
+        let options =
+            runtime::launch_options(settings.suggestions, Some(Arc::new(crate::x11::WayxTarget)));
         for view in &self.panes {
             view.update(cx, |view, cx| {
                 view.set_launch_options(options.clone(), cx);
@@ -897,7 +891,7 @@ impl TabPane {
         let root = self.root.clone();
         let group = self.group.clone();
         Button::new("new-terminal")
-            .icon(assets::ui_icon(IconName::Plus))
+            .icon(ui::ui_icon(IconName::Plus))
             .tooltip("新建本地终端")
             .xsmall()
             .ghost()

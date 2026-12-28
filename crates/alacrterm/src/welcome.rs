@@ -11,7 +11,7 @@ use gpui_kit::component::{ActiveTheme as _, IconNamed as _, v_flex};
 use crate::AppRoot;
 use crate::actions::NewLocalTerminal;
 use crate::sessions::SessionSummary;
-use assets::IconName;
+use ui::IconName;
 
 const WELCOME_CONTENT_WIDTH: Pixels = px(420.);
 const LOGO_BOX_SIZE: Pixels = px(52.);

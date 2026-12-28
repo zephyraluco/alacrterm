@@ -181,15 +181,15 @@ impl CompletionController {
             self.tracking.capture(snapshot);
         }
     }
-    pub fn on_prompt(&mut self, event: shell_integration::PromptEvent, generation: u64) -> bool {
-        if event != shell_integration::PromptEvent::Input {
+    pub fn on_prompt(&mut self, event: shell::PromptEvent, generation: u64) -> bool {
+        if event != shell::PromptEvent::Input {
             self.last_insert = false;
             self.last_delete = false;
             self.query_after_recovery = false;
             self.cancel();
             self.tracking.reset();
         }
-        if event == shell_integration::PromptEvent::Input
+        if event == shell::PromptEvent::Input
             && self.tracking.has_anchor()
             && !self.model.text.is_empty()
         {
@@ -409,7 +409,7 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shell_integration::PromptEvent;
+    use shell::PromptEvent;
     struct TestService;
     struct TestJob;
     impl crate::service::CompletionJob for TestJob {

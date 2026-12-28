@@ -18,7 +18,7 @@
 //! **替代实现**
 //! - 光标与高亮直接用 `window.paint_quad` 绘制
 //! - APCA 对比度移植到 `crate::contrast`（仅依赖 gpui `Hsla`）
-//! - 主题色使用 `terminal::TerminalColors`（本地定义）
+//! - 主题色使用 `crate::model::TerminalColors`（本地定义）
 
 mod block_chars;
 mod cursor;
@@ -31,6 +31,10 @@ use std::mem;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::model::{
+    Cell, Color, CursorShape, IndexedCell, Modes, Range, Terminal, TerminalBounds, TerminalColors,
+    is_app_chosen_exact_color, is_default_background_color,
+};
 use cursor::{CursorKind, CursorLayout, DisplayCursor};
 use gpui::{
     App, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId, Entity, FocusHandle,
@@ -46,10 +50,6 @@ use layout::{
     paint_highlighted_ranges,
 };
 pub use layout::{convert_color, is_blank};
-use terminal::{
-    Cell, Color, CursorShape, IndexedCell, Modes, Range, Terminal, TerminalBounds, TerminalColors,
-    is_app_chosen_exact_color, is_default_background_color,
-};
 
 use crate::{TerminalView, contrast::ensure_minimum_contrast};
 
@@ -1238,7 +1238,12 @@ mod grid_metrics_tests {
 
     #[test]
     fn visible_search_includes_wrapped_matches_on_both_edges() {
-        let range = |a, b| Range::new(terminal::Point::new(a, 0), terminal::Point::new(b, 1));
+        let range = |a, b| {
+            Range::new(
+                crate::model::Point::new(a, 0),
+                crate::model::Point::new(b, 1),
+            )
+        };
         let matches = [
             range(-9, -8),
             range(-7, -5),
@@ -1283,7 +1288,7 @@ mod grid_metrics_tests {
 
     #[test]
     fn row_hash_ignores_line_shift_and_row_link_columns_tracks_wrapped_ranges() {
-        use terminal::Point;
+        use crate::model::Point;
 
         let make_row = |line: i32| {
             (0..4)

@@ -10,7 +10,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 log.workspace = true
-util = { workspace = true, features = ["logging"] }
+foundation = { workspace = true, features = ["logging"] }
 tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync", "macros"] }
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

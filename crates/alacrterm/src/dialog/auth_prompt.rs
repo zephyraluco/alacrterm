@@ -12,8 +12,8 @@ use gpui_kit::component::{
     input::{Input, InputState},
     v_flex,
 };
-use terminal::{AuthPrompt, AuthPromptKind, AuthPromptResponse};
 use terminal_view::AuthPromptHandler;
+use terminal_view::model::{AuthPrompt, AuthPromptKind, AuthPromptResponse};
 
 use crate::AppRoot;
 

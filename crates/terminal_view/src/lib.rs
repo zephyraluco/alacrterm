@@ -11,6 +11,7 @@
 
 mod completion_bridge;
 mod contrast;
+pub mod model;
 mod scrollbar;
 mod search_bar;
 mod suggestion_popup;
@@ -25,14 +26,14 @@ pub mod terminal_element;
 
 use std::{cell::Cell, ops::Range as StdRange, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
+use crate::model::{
+    AuthPrompt, Event as TerminalEvent, HostKeyPrompt, LaunchOptions, Modes, SshFs, Terminal,
+    TerminalBounds, TerminalBuilder, TerminalTarget,
+};
 use gpui::{
     App, AppContext as _, AsyncApp, Entity, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render, ScrollEvent, SharedString,
     StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, rgb,
-};
-use terminal::{
-    AuthPrompt, Event as TerminalEvent, HostKeyPrompt, LaunchOptions, Modes, SshFs, Terminal,
-    TerminalBounds, TerminalBuilder, TerminalTarget,
 };
 
 use crate::terminal_element::{TerminalElement, TerminalRenderSettings};
@@ -421,7 +422,7 @@ impl TerminalView {
                 if let Some(handler) = &self.auth_prompt {
                     handler(prompt, cx);
                 } else {
-                    prompt.respond(terminal::AuthPromptResponse::Cancel);
+                    prompt.respond(crate::model::AuthPromptResponse::Cancel);
                 }
             }
             _ => {}
@@ -536,7 +537,7 @@ impl TerminalView {
     /// 滚动类动作：全屏 TUI（`ALT_SCREEN`）里同一按键属于那个程序，要原样转发给 PTY。
     ///
     /// 动作处理器拿不到原始 keystroke（gpui 只递 `Action`），所以这里自己造转义序列 ——
-    /// 与 `terminal::mappings::keys::to_esc_str` 给这几个键的序列一致
+    /// 与 `crate::model::mappings::keys::to_esc_str` 给这几个键的序列一致
     /// （`shift-pageup` = `CSI 5 ~`、`shift-pagedown` = `CSI 6 ~`、`shift-home` / `shift-end`
     /// = `CSI H` / `CSI F`、`shift-up` / `shift-down` = `CSI 1 ; 2 A` / `CSI 1 ; 2 B`）。
     fn scroll_action(
@@ -778,7 +779,7 @@ impl TerminalView {
             .and_then(|terminal| terminal.read_with(cx, |terminal, _| terminal.remote_fs()))
     }
 
-    pub fn remote_exec(&self, cx: &App) -> Option<terminal::SshExec> {
+    pub fn remote_exec(&self, cx: &App) -> Option<crate::model::SshExec> {
         self.terminal
             .as_ref()
             .and_then(|terminal| terminal.read_with(cx, |terminal, _| terminal.remote_exec()))
@@ -791,7 +792,7 @@ impl TerminalView {
             .is_some_and(|terminal| terminal.read_with(cx, |terminal, _| terminal.is_connected()))
     }
 
-    /// 远端 shell 说出来的当前目录（见 `terminal::directory`）；本地会话或
+    /// 远端 shell 说出来的当前目录（见 `crate::model::directory`）；本地会话或
     /// 没说到过时为 `None`。
     ///
     /// 这是「文件管理器跟着终端走」的数据源。远端没有本地进程可采样，目录只能由远端

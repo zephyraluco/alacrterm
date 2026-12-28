@@ -22,6 +22,7 @@ mod resource_registry;
 mod sessions;
 mod settings_window;
 mod system_fonts;
+mod system_monitor;
 mod tab_bar;
 mod terminal_panel;
 pub mod updates;
@@ -32,7 +33,11 @@ pub mod x11;
 use std::sync::Arc;
 
 use command_palette::CommandPalette;
-use file_manager::{
+use editor_view::{
+    FileOpenRequest, handoff_to_existing_window, open_in_system, open_new_editor_window,
+    should_edit,
+};
+use files_view::{
     DownloadedFile, FileManagerPanel, FilesCallbacks, FilesState, TransferDone, TransferManager,
 };
 #[cfg(not(target_os = "macos"))]
@@ -53,10 +58,6 @@ use gpui_kit::component::{
     notification::Notification,
     resizable::{h_resizable, resizable_panel},
     v_flex,
-};
-use remote_editor::{
-    FileOpenRequest, handoff_to_existing_window, open_in_system, open_new_editor_window,
-    should_edit,
 };
 use sessions::SessionsState;
 use tab_bar::{TerminalDockSkin, TerminalTabBar};
@@ -134,7 +135,7 @@ struct ActiveContext {
     /// 活动标签页里聚焦的那一格。
     pane: Option<gpui::EntityId>,
     /// 它所属的连接实例（远端会话才有）。
-    session: Option<terminal::SessionId>,
+    session: Option<terminal_view::model::SessionId>,
     /// 是否已连上（本地会话恒为真）。
     connected: bool,
     /// 是不是远端会话（决定文件管理器入口）。
@@ -238,7 +239,7 @@ impl AppRoot {
                 let _ = notify_root.update(cx, |root, cx| root.notify(note, cx));
             }),
             allocate_preview: Arc::new(|name, cx| {
-                remote_editor::preview_cache::PreviewCache::global(cx).allocate(name)
+                editor_view::preview_cache::PreviewCache::global(cx).allocate(name)
             }),
         };
         let files = cx.new(|cx| FilesState::new(window, files_callbacks, transfers.clone(), cx));
@@ -405,7 +406,7 @@ impl AppRoot {
     /// `session` = 写回那条连接；文件树已经切到别的连接时这次刷新会被忽略。
     pub(crate) fn reload_files_dir(
         &mut self,
-        session: terminal::SessionId,
+        session: terminal_view::model::SessionId,
         dir: &str,
         cx: &mut Context<Self>,
     ) {
@@ -612,16 +613,16 @@ impl AppRoot {
 
     /// 终端容器底部的状态栏：左侧为系统监控，右侧为文件管理器切换按钮。
     fn render_terminal_status_bar(&self, cx: &Context<Self>) -> AnyElement {
-        let mut bar = assets::chrome::new_status_bar().child(self.system_monitor.clone());
+        let mut bar = ui::chrome::new_status_bar().child(self.system_monitor.clone());
         if self.right_sidebar.read(cx).files_view_available(cx) {
             let right_sidebar = self.right_sidebar.downgrade();
             let selected = self.is_files_sidebar_visible(cx);
             let button = Button::new("files")
                 .ghost()
                 .small()
-                .h(assets::chrome::STATUS_BAR_ITEM_HEIGHT)
-                .w(assets::chrome::STATUS_BAR_ITEM_HEIGHT)
-                .icon(assets::ui_icon(assets::IconName::Folder))
+                .h(ui::chrome::STATUS_BAR_ITEM_HEIGHT)
+                .w(ui::chrome::STATUS_BAR_ITEM_HEIGHT)
+                .icon(ui::ui_icon(ui::IconName::Folder))
                 .tooltip("当前终端目录下的内容")
                 .tooltip_placement(Placement::Top)
                 .accessibility_label("文件管理器")
@@ -667,7 +668,7 @@ impl AppRoot {
                 .flex_none()
                 .items_center()
                 .gap(px(4.))
-                .child(assets::app_icon(px(18.)))
+                .child(ui::app_icon(px(18.)))
                 .child(self.app_menu_button(cx))
                 .into_any_element(),
         )
@@ -686,7 +687,7 @@ impl AppRoot {
                     .ghost()
                     .small()
                     .tab_stop(false)
-                    .icon(assets::ui_icon(assets::IconName::Menu))
+                    .icon(ui::ui_icon(ui::IconName::Menu))
                     .tooltip("菜单")
                     .accessibility_label("菜单")
                     .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _window, cx| {
@@ -704,14 +705,14 @@ impl AppRoot {
 
                         menu.item(
                             PopupMenuItem::new("新建本地终端")
-                                .icon(assets::ui_icon(assets::IconName::SquareTerminal))
+                                .icon(ui::ui_icon(ui::IconName::SquareTerminal))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(actions::NewLocalTerminal), cx);
                                 }),
                         )
                         .item(
                             PopupMenuItem::new("新建 SSH 会话")
-                                .icon(assets::ui_icon(assets::IconName::Plus))
+                                .icon(ui::ui_icon(ui::IconName::Plus))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(actions::NewSessionDialog), cx);
                                 }),
@@ -723,7 +724,7 @@ impl AppRoot {
                             } else {
                                 "显示 SFTP 文件管理器"
                             })
-                            .icon(assets::ui_icon(assets::IconName::Folder))
+                            .icon(ui::ui_icon(ui::IconName::Folder))
                             .disabled(!remote_active)
                             .on_click(move |_, _, cx| {
                                 let _ = toggle_files_root
@@ -733,14 +734,14 @@ impl AppRoot {
                         .separator()
                         .item(
                             PopupMenuItem::new("设置")
-                                .icon(assets::ui_icon(assets::IconName::Settings))
+                                .icon(ui::ui_icon(ui::IconName::Settings))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(actions::OpenSettings), cx);
                                 }),
                         )
                         .item(
                             PopupMenuItem::new("检查更新")
-                                .icon(assets::ui_icon(assets::IconName::CircleArrowUp))
+                                .icon(ui::ui_icon(ui::IconName::CircleArrowUp))
                                 .on_click(move |_, window, cx| {
                                     dialog::update::check(update_root.clone(), window, cx);
                                 }),
