@@ -100,5 +100,41 @@ fn application(c: &mut Criterion) {
     c.bench_function("save_sessions/1000", |b| b.iter(persist));
 }
 
-criterion_group!(benches, terminal, application);
+fn runtime(c: &mut Criterion) {
+    for (name, data) in [
+        ("single_row", b"\rprogress 50%".as_slice()),
+        ("clear_screen", b"\x1b[2J\x1b[Hready"),
+    ] {
+        let mut update = terminal::snapshot_workload();
+        assert!(update(data) > 0);
+        c.bench_function(&format!("snapshot/{name}"), |b| {
+            b.iter(|| update(black_box(data)))
+        });
+    }
+    let mut scan = terminal::scanner_workload();
+    let output = b"\x1b[32mINFO\x1b[0m request completed\r\n".repeat(1024);
+    c.bench_function("ssh_metadata/1024", |b| b.iter(|| scan(black_box(&output))));
+    let source = (0..2000)
+        .map(|i| format!("line {i}{}", if i % 2 == 0 { "\r\n" } else { "\n" }))
+        .collect::<String>();
+    let edited = source.replace("line 888", "modified").replace("\r\n", "\n");
+    let save = remote_editor::save_workload(&source);
+    assert!(save(&edited) > 0);
+    c.bench_function("editor_save/mixed_2000", |b| {
+        b.iter(|| save(black_box(&edited)))
+    });
+    let settings = config::SettingsSnapshot::parse(
+        serde_json::json!({"terminal":{"font_size":14.0},"theme_mode":"dark"}),
+    )
+    .unwrap();
+    c.bench_function("settings/patch", |b| {
+        b.iter(|| {
+            settings
+                .patched(config::SettingsPatch::Suggestion("automatic", false))
+                .unwrap()
+        })
+    });
+}
+
+criterion_group!(benches, terminal, application, runtime);
 criterion_main!(benches);
