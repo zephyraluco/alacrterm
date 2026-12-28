@@ -59,6 +59,7 @@ pub(crate) struct SessionsState {
     tree: SessionTree,
     expanded: Vec<u64>,
     recent: Vec<u64>,
+    recent_pending: bool,
     secrets: Arc<dyn SecretStore>,
 }
 
@@ -116,6 +117,7 @@ impl SessionsState {
             tree,
             expanded: loaded.expanded,
             recent,
+            recent_pending: false,
             secrets,
         }
     }
@@ -195,18 +197,37 @@ impl SessionsState {
 
     /// 记录最近打开的会话 ID，并持久化到 `config/sessions.json`。
     pub(crate) fn record_opened(&mut self, id: u64, cx: &mut Context<Self>) {
-        if !Self::has_session(self.tree.entries(), id) {
+        if !self.record_recent(id) {
             return;
         }
-        self.push_recent(id);
-        self.persist();
         cx.notify();
+        if std::mem::replace(&mut self.recent_pending, true) {
+            return;
+        }
+        // A fixed deadline prevents continuous activity from postponing the save.
+        cx.spawn(async move |state, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let _ = state.update(cx, |state, _| state.flush_recent());
+        })
+        .detach();
     }
 
-    fn push_recent(&mut self, id: u64) {
+    pub(crate) fn flush_recent(&mut self) {
+        if std::mem::take(&mut self.recent_pending) {
+            self.persist();
+        }
+    }
+
+    fn record_recent(&mut self, id: u64) -> bool {
+        if self.recent.first() == Some(&id) || !Self::has_session(self.tree.entries(), id) {
+            return false;
+        }
         self.recent.retain(|existing| *existing != id);
         self.recent.insert(0, id);
         self.recent.truncate(RECENT_SESSION_LIMIT);
+        true
     }
 
     fn prune_recent(&mut self) {
@@ -454,6 +475,7 @@ mod menu_tests {
             tree: SessionTree::new(vec![SessionEntry::Folder(folder), record(3, "Root")]),
             expanded: vec![],
             recent: vec![],
+            recent_pending: false,
             secrets: Arc::new(MemorySecretStore::new()),
         };
         assert_eq!(
@@ -477,9 +499,11 @@ mod menu_tests {
                 },
             ]
         );
-        state.push_recent(3);
-        state.push_recent(2);
-        state.push_recent(3);
+        assert!(state.record_recent(3));
+        assert!(!state.record_recent(3));
+        assert!(!state.record_recent(999));
+        assert!(state.record_recent(2));
+        assert!(state.record_recent(3));
         assert_eq!(
             state
                 .recent_summaries(5)
