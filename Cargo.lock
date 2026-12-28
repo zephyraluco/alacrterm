@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "alacrterm"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -1282,7 +1282,7 @@ checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 
 [[package]]
 name = "completion"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "futures",
  "log",
@@ -2492,7 +2492,7 @@ dependencies = [
 
 [[package]]
 name = "foundation"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3982,7 +3982,7 @@ dependencies = [
 
 [[package]]
 name = "host_info"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "tempfile",
@@ -6371,7 +6371,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "foundation",
@@ -7085,7 +7085,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "remote_files"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "foundation",
@@ -7258,7 +7258,7 @@ dependencies = [
 
 [[package]]
 name = "runtime"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "completion",
@@ -7921,7 +7921,7 @@ dependencies = [
 
 [[package]]
 name = "sessions"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "foundation",
@@ -7934,7 +7934,7 @@ dependencies = [
 
 [[package]]
 name = "settings"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8018,7 +8018,7 @@ dependencies = [
 
 [[package]]
 name = "shell"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "percent-encoding",
@@ -8260,7 +8260,7 @@ dependencies = [
 
 [[package]]
 name = "ssh"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
@@ -8616,7 +8616,7 @@ dependencies = [
 
 [[package]]
 name = "terminal_core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "alacritty_terminal",
  "regex",
@@ -9238,7 +9238,7 @@ dependencies = [
 
 [[package]]
 name = "ui"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "gpui",
  "gpui-kit",
@@ -9332,7 +9332,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "updater"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "cc",
@@ -9449,7 +9449,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "views"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
