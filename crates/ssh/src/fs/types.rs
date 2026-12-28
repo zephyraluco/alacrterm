@@ -96,6 +96,12 @@ impl Transfer {
 
 /// 传输要做的活。
 pub(super) enum TransferKind {
+    Compare {
+        path: String,
+        size: u64,
+        digest: [u8; 32],
+        matched: Arc<AtomicBool>,
+    },
     /// 把本地这些路径(文件或目录,目录递归)传到远端这个目录里。
     Upload {
         locals: Vec<PathBuf>,

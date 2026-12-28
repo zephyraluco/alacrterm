@@ -6,7 +6,7 @@ pub(super) const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RemoteVersion {
     pub(super) size: u64,
-    digest: [u8; 32],
+    pub(super) digest: [u8; 32],
 }
 impl RemoteVersion {
     pub(super) fn of(bytes: &[u8]) -> Self {
@@ -37,9 +37,9 @@ impl LineEnding {
 #[derive(Clone, Debug)]
 pub(super) struct TextFormat {
     pub(super) bom: bool,
-    endings: Vec<LineEnding>,
+    endings: std::sync::Arc<[LineEnding]>,
     preferred: LineEnding,
-    baseline: String,
+    baseline: std::sync::Arc<str>,
 }
 impl TextFormat {
     pub(super) fn decode(source: &str) -> (String, Self) {
@@ -72,9 +72,9 @@ impl TextFormat {
             text.clone(),
             Self {
                 bom,
-                endings,
+                endings: endings.into(),
                 preferred,
-                baseline: text,
+                baseline: text.into(),
             },
         )
     }

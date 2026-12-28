@@ -28,22 +28,18 @@ impl EditorWindow {
         if !text.is_dirty() || text.is_saving() {
             return;
         }
-        let contents = text.document.format.encode(&text.editor.read(cx).value());
+        let snapshot = text.editor.read(cx).text().clone();
+        let format = text.document.format.clone();
         let expected = text.document.version;
-        let new_version = RemoteVersion::of(&contents);
-        let total = contents.len() as u64;
         let operation_id = SaveOperationId::new();
         text.document.saving = Some(Saving {
-            format: TextFormat::decode(
-                std::str::from_utf8(&contents).expect("encoded editor text is UTF-8"),
-            )
-            .1,
-            version: new_version,
+            format: format.clone(),
+            version: expected,
             phase: SavePhase::Checking,
             id: operation_id,
             revision: text.document.revisions.current,
             done: 0,
-            total,
+            total: 0,
         });
         text.document.outcome = None;
         let cache = tab.request.local_path.clone();
@@ -57,6 +53,17 @@ impl EditorWindow {
             window,
             async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncWindowContext| {
                 let _lease = lease;
+                let (contents, version, format) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let contents = format.encode(&snapshot.to_string());
+                        let version = RemoteVersion::of(&contents);
+                        let (_, format) = TextFormat::decode(
+                            std::str::from_utf8(&contents).expect("encoded editor text is UTF-8"),
+                        );
+                        (contents, version, format)
+                    })
+                    .await;
                 if !overwrite {
                     let source = fs.clone();
                     let path = remote_path.clone();
@@ -95,6 +102,9 @@ impl EditorWindow {
                             return false;
                         }
                         if let Some(saving) = &mut text.document.saving {
+                            saving.version = version;
+                            saving.format = format;
+                            saving.total = version.size;
                             saving.phase = SavePhase::Uploading;
                         }
                         cx.notify();

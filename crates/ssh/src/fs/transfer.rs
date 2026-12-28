@@ -134,6 +134,37 @@ async fn run_transfer(
         return remove_tree(session, path, *is_dir, events, cancel).await;
     }
 
+    if let TransferKind::Compare {
+        path,
+        size,
+        digest,
+        matched,
+    } = kind
+    {
+        use sha2::Digest as _;
+        return tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(TransferFailure::cancelled()),
+            result = async {
+                let meta = session.metadata(path.as_str()).await.map_err(TransferFailure::from_sftp)?;
+                if meta.is_dir() || meta.size.is_some_and(|len|len != *size) { return Ok(()); }
+                let mut file = session.open(path.as_str()).await.map_err(TransferFailure::from_sftp)?;
+                let mut hash = sha2::Sha256::new();
+                let mut buffer = vec![0;CHUNK];
+                let mut received = 0u64;
+                loop {
+                    let n = file.read(&mut buffer).await.map_err(TransferFailure::from_io)?;
+                    if n == 0 {break;}
+                    received += n as u64;
+                    if received > *size { return Ok(()); }
+                    hash.update(&buffer[..n]);
+                }
+                matched.store(received == *size && hash.finalize()[..] == digest[..], std::sync::atomic::Ordering::Release);
+                Ok(())
+            } => result,
+        };
+    }
+
     let uploading = matches!(
         kind,
         TransferKind::Upload { .. } | TransferKind::UploadOne { .. }
@@ -172,7 +203,7 @@ async fn run_transfer(
             }]
         }
         // 删除在函数开头就分流走了 —— 它没有「搬字节」的清单。
-        TransferKind::Remove { .. } => unreachable!("删除不会走到 Job 清单这一路"),
+        TransferKind::Compare { .. } | TransferKind::Remove { .. } => unreachable!("删除不会走到 Job 清单这一路"),
         }) } => jobs?,
     };
 
