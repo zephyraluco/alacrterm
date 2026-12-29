@@ -21,4 +21,4 @@ cargo bench --locked -p alacrterm --bench workloads -- --baseline before
 | editor_save | 编辑 2000 行混合换行文本后编码、计算摘要并重建基线，不含磁盘和 SFTP |
 | settings/patch | 在已解析的设置快照上更新建议选项并验证，不含文件读写 |
 
-只使用合成数据，不读取实际会话、历史记录或系统密钥链。图形帧延迟、真实 SSH 吞吐量与多窗口内存仍需单独测量。
+只使用合成数据，不读取实际会话、历史记录或本地凭据库。图形帧延迟、真实 SSH 吞吐量与多窗口内存仍需单独测量。

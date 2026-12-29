@@ -62,7 +62,7 @@ fn snapshot(revision: u64, entries: &[SessionEntry], expanded: &[u64], recent: &
 impl State {
     fn save(&self, path: &Path) -> io::Result<()> {
         // Only the background writer retries. Never stall the UI or shutdown
-        // indefinitely behind an unrelated instance waiting on a keychain prompt.
+        // indefinitely behind a different profile writer.
         let start = std::time::Instant::now();
         let _guard = loop {
             match crate::session::ProfileWrite::at(path, self.revision) {
@@ -163,10 +163,7 @@ impl Drop for StateWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        secret_store::MemorySecretStore,
-        session::{SessionRecord, SessionTree},
-    };
+    use crate::session::{SessionRecord, SessionTree};
 
     #[test]
     fn shutdown_drains_the_latest_coalesced_snapshot() {
@@ -178,10 +175,7 @@ mod tests {
             writer.enqueue_at(path.clone(), snapshot(revision, &[], &[], &[id]));
         }
         drop(writer);
-        assert_eq!(
-            SessionTree::load_from_path_with_store(&path, &MemorySecretStore::new()).recent,
-            [100]
-        );
+        assert_eq!(SessionTree::load_from_path(&path).recent, [100]);
     }
 
     #[test]
@@ -208,7 +202,7 @@ mod tests {
         });
         save(&path, 1, &[], &[], &[9]).unwrap();
         assert!(save(&path, 0, &[], &[], &[7]).is_err());
-        let loaded = SessionTree::load_from_path_with_store(&path, &MemorySecretStore::new());
+        let loaded = SessionTree::load_from_path(&path);
         assert_eq!(loaded.recent, [9]);
     }
 
@@ -216,8 +210,7 @@ mod tests {
     fn metadata_survives_restart_without_rewriting_profiles_or_copying_credentials() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.json");
-        let store = MemorySecretStore::new();
-        let load = || SessionTree::load_from_path_with_store(&path, &store);
+        let load = || SessionTree::load_from_path(&path);
         let mut record = SessionRecord {
             id: 1,
             name: "server".into(),
@@ -225,7 +218,6 @@ mod tests {
             port: 22,
             user: "me".into(),
             password: None,
-            has_password: false,
             key_file: None,
             system: None,
         };
@@ -238,7 +230,12 @@ mod tests {
         )
         .unwrap();
         let original = std::fs::read(&path).unwrap();
-        record.password = Some("never-store".into());
+        record
+            .seal(
+                &crate::vault::cipher(&dir.path().join("vault.key"), true).unwrap(),
+                "never-store",
+            )
+            .unwrap();
         record.system = Some("ubuntu".into());
         save(
             &path,
@@ -253,7 +250,7 @@ mod tests {
         assert!(
             !std::fs::read_to_string(&state)
                 .unwrap()
-                .contains("never-store")
+                .contains("ciphertext")
         );
         let loaded = load();
         assert_eq!(loaded.recent, [1]);

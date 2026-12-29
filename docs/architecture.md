@@ -11,7 +11,7 @@ Alacrterm 是基于 Rust、GPUI 和 gpui-kit 的桌面终端，支持本地 Shel
 | `foundation` | 原子写入、缓存、日志、资源监视、路径与 Shell 工具 |
 | `platform` | Windows ConPTY 初始化、WayX 进程和显示端点 |
 | `settings` | 配置路径、偏好、校验、按键和配色 |
-| `sessions` | 会话树、稳定 ID、状态持久化、旧密码迁移和密钥链 |
+| `sessions` | 会话树、稳定 ID、状态持久化、本地凭据加密和自动解锁 |
 | `terminal_core` | 网格快照、脏行复用、选区、搜索和 Vi 操作 |
 | `shell` | Shell 集成脚本、本地安装、OSC 与目录协议 |
 | `completion` | 补全来源、缓存、排序和只读远端查询接口 |
@@ -144,6 +144,18 @@ SSH 认证支持 agent、密钥与配置的密码。默认主机密钥策略对�
 主要文件为 `settings.json`、`sessions.json`、可选 `keymap.json` 和独立的 `update.json`。`settings.json` 顶层保存应用偏好，`terminal` 子项保存终端参数。Debug 构建使用仓库根目录下被 Git 忽略的 `config/`，不与发布配置互相回退。按需创建配置目录。缺少 `settings.json` 时会将同目录的 `app.json` 与 `terminal.json` 合并迁移并保留未知字段，成功写入、校验后删除旧文件；已有有效的 `settings.json` 时仅以新文件为准，并清理残留旧文件。迁移解析失败时不创建新文件，也不覆盖原配置。应用使用统一配置快照与补丁入口：先校验并原子保存，再更新运行时主题和终端；保存失败保持原设置并提示。设置窗口和字号快捷键使用同一套 `Preference` 操作，只写入修改的键。补全开关按 `terminal.suggestions` 内的单个字段更新，保留未知字段和省略的默认值。字号、字重、行高和对比度范围由解析与控件共用。监听配置父目录以支持原子替换，防抖后在后台解析；无效外部修改保留最后有效配置，相同内容（包括自身保存、仅格式变化）不重复应用。
 
 `SettingsStore` 按字段合并，保留未知字段；损坏 JSON 不直接覆盖。配置与会话使用同目录临时文件和原子替换，保存错误返回调用方；终端数值配置集中校验。安装包不携带用户配置。
+
+### SSH 凭据
+
+首次保存密码时，应用生成 32 字节随机密钥。每次写入密码时，XChaCha20-Poly1305 使用新的 24 字节随机 nonce，加密结果和 nonce 以 Base64 写入 `sessions.json` 中对应会话的 `password` 对象。认证数据绑定格式版本、会话 ID、主机、端口和用户名。重命名和移动会话不需要解密。更换连接目标时，需要重新输入或明确清除已保存的密码。
+
+| 平台 | 发布版自动解锁密钥 |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\alacrterm-keys\vault.key` |
+| macOS | `~/Library/Application Support/alacrterm-keys/vault.key` |
+| Linux | `$XDG_DATA_HOME/alacrterm-keys/vault.key`，默认 `~/.local/share/alacrterm-keys/vault.key` |
+
+Debug 构建使用 `alacrterm-dev-keys`。Unix 密钥文件权限为 `0600`，Windows 继承用户本地数据目录权限。自动解锁无法防止同一账户的其他程序读取密码。请单独安全备份密钥。若密钥丢失，可恢复原密钥，或先在会话编辑器中清除所有旧密码后再重新保存。旧版系统凭据不会被读取、迁移或删除。
 
 ### 资源
 

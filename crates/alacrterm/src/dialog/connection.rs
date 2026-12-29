@@ -28,7 +28,8 @@ pub(crate) struct ConnectionForm {
     name: Entity<InputState>,
     user: Entity<InputState>,
     password: Entity<InputState>,
-    password_unavailable: bool,
+    saved_password: bool,
+    clear_password: Rc<Cell<bool>>,
     key_file: Entity<InputState>,
 }
 
@@ -63,20 +64,20 @@ impl ConnectionForm {
             name,
             user,
             password,
-            password_unavailable: false,
+            saved_password: false,
+            clear_password: Rc::new(Cell::new(false)),
             key_file,
         }
     }
 
     fn from_record(record: &SessionRecord, window: &mut Window, cx: &mut Context<AppRoot>) -> Self {
         let mut form = Self::new(window, cx);
-        form.password_unavailable = record.has_password && record.password.is_none();
+        form.saved_password = record.password.is_some();
         for (input, value) in [
             (&form.host, record.host.clone()),
             (&form.port, record.port.to_string()),
             (&form.name, record.name.to_string()),
             (&form.user, record.user.clone()),
-            (&form.password, record.password.clone().unwrap_or_default()),
             (&form.key_file, record.key_file.clone().unwrap_or_default()),
         ] {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
@@ -111,7 +112,6 @@ impl ConnectionForm {
         if !self.is_valid(cx) {
             return None;
         }
-        let password = self.password.read(cx).value().to_string();
         let key_file = self.trimmed(&self.key_file, cx);
         Some(SessionRecord {
             id: 0,
@@ -119,8 +119,7 @@ impl ConnectionForm {
             user: self.trimmed(&self.user, cx),
             host: self.trimmed(&self.host, cx),
             port: self.port(cx)?,
-            has_password: false,
-            password: (!password.is_empty()).then_some(password),
+            password: None,
             key_file: (!key_file.is_empty()).then_some(key_file),
             system: None,
         })
@@ -220,20 +219,41 @@ impl ConnectionForm {
                 )),
             )
             .child(field(
-                if self.password_unavailable {
-                    "密码（未能读取，留空保留原密码）"
+                if self.saved_password {
+                    if self.clear_password.get() {
+                        "密码（留空将清除）"
+                    } else {
+                        "密码（留空保留原密码）"
+                    }
                 } else {
                     "密码"
                 },
                 &self.password,
                 cx,
             ))
+            .children(self.saved_password.then(|| {
+                let clear = self.clear_password.clone();
+                let password = self.password.clone();
+                Button::new("clear-saved-password")
+                    .label(if clear.get() {
+                        "撤销清除"
+                    } else {
+                        "清除已保存的密码"
+                    })
+                    .on_click(move |_, window, cx| {
+                        clear.set(!clear.get());
+                        if clear.get() {
+                            password.update(cx, |input, cx| input.set_value("", window, cx));
+                        }
+                        window.refresh();
+                    })
+            }))
             .child(key_file_row)
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("密码保存在系统密钥链中。可使用 SSH 密钥或连接时交互认证。"),
+                    .child("密码在本机加密并自动解锁。也可使用 SSH 密钥或交互认证。"),
             )
             .into_any_element()
     }
@@ -269,7 +289,13 @@ impl AppRoot {
                         return false;
                     };
                     sessions_for_ok.update(cx, |state, cx| {
-                        state.update_record(id, record, form_for_ok.password_unavailable, cx)
+                        state.update_record(
+                            id,
+                            record,
+                            &form_for_ok.password.read(cx).value(),
+                            form_for_ok.clear_password.get(),
+                            cx,
+                        )
                     })
                 })
                 .child(form.render_fields(cx))
@@ -304,7 +330,9 @@ impl AppRoot {
                         return false;
                     };
                     let folder = folder_for_ok.clone();
-                    sessions_for_ok.update(cx, |state, cx| state.add_record(record, folder, cx))
+                    sessions_for_ok.update(cx, |state, cx| {
+                        state.add_record(record, &form.password.read(cx).value(), folder, cx)
+                    })
                 })
                 .child(form.render_fields(cx))
         });

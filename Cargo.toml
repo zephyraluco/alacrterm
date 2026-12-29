@@ -91,13 +91,10 @@ percent-encoding = "2.3"
 futures = "0.3.32"
 regex = "1.5"
 dirs = "7.0"
-keyring = { version = "3.6", default-features = false, features = [
-    "apple-native",
-    "windows-native",
-    "async-secret-service",
-    "async-io",
-    "crypto-rust",
-] }
+chacha20poly1305 = "0.10.1"
+base64 = "0.22"
+getrandom = "0.4"
+zeroize = "1.9"
 shlex = "2.0"
 which = "8.0"
 

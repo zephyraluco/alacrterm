@@ -1,4 +1,4 @@
-//! Deterministic workloads without a display, network or system keychain.
+//! Deterministic workloads without a display, network or local vault.
 use alacritty_terminal::{
     event::VoidListener,
     grid::Dimensions,
@@ -90,7 +90,6 @@ fn application(c: &mut Criterion) {
                 host: "example.invalid".into(),
                 port: 22,
                 password: None,
-                has_password: false,
                 system: None,
                 key_file: None,
             })

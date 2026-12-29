@@ -1,17 +1,11 @@
 //! Saved session models, persistence, connection requests and tree operations.
-//!
-//! 敏感密码不再以明文写入 `config/sessions.json`，而是通过 [`crate::secret_store::SecretStore`]
-//! 存入操作系统密钥链（Windows Credential Manager / macOS Keychain / Linux Secret Service）。
-//! 读取旧版含明文 `password` 字段的文件时会自动迁移至密钥链并重写磁盘文件以抹除明文。
-
-use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 
 use foundation::shell::Shell;
 use serde::{Deserialize, Serialize};
 
-use crate::secret_store::{OsKeyringStore, SecretStore, session_password_account};
+use crate::vault::{self, EncryptedPassword};
 
 #[derive(Clone, Debug)]
 pub struct SessionRequest {
@@ -84,18 +78,6 @@ impl SessionEntry {
     pub fn is_folder(&self) -> bool {
         matches!(self, Self::Folder(_))
     }
-
-    /// 递归收集该条目下所有会话记录的稳定 ID（用于删除文件夹时清理密钥链）。
-    pub fn collect_session_ids(&self, out: &mut Vec<u64>) {
-        match self {
-            Self::Session(record) => out.push(record.id),
-            Self::Folder(folder) => {
-                for child in &folder.children {
-                    child.collect_session_ids(out);
-                }
-            }
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -123,11 +105,7 @@ pub struct SessionRecord {
     pub user: String,
     pub host: String,
     pub port: u16,
-    /// 运行期临时持有的明文密码（例如刚提交表单或密钥链不可用时的内存回退）；
-    /// **绝不**被序列化进 `sessions.json`。
-    pub password: Option<String>,
-    /// 是否已在系统密钥链中保存了该会话的密码（非敏感状态标志）。
-    pub has_password: bool,
+    pub password: Option<EncryptedPassword>,
     /// 可选的自定义 SSH 私钥文件路径（如 `~/.ssh/id_work`）。
     pub key_file: Option<String>,
     /// 最近一次连接探测到的远端系统标识（如 `"ubuntu"` / `"debian"` / `"linux"`）。
@@ -143,7 +121,6 @@ impl fmt::Debug for SessionRecord {
             .field("host", &self.host)
             .field("port", &self.port)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
-            .field("has_password", &self.has_password)
             .field("key_file", &self.key_file)
             .field("system", &self.system)
             .finish()
@@ -151,18 +128,16 @@ impl fmt::Debug for SessionRecord {
 }
 
 impl SessionRecord {
-    /// 这条记录的会话参数（使用内存中的密码，不访问密钥链）。
-    pub fn request(&self) -> SessionRequest {
-        self.request_with_password(self.password.clone())
+    pub fn request(&self) -> anyhow::Result<SessionRequest> {
+        let password = if self.password.is_some() {
+            let bytes = self.decrypt(&vault::cipher(&vault::key_path()?, false)?)?;
+            Some(std::str::from_utf8(&bytes)?.to_owned())
+        } else {
+            None
+        };
+        Ok(self.request_with_password(password))
     }
-
-    /// 这条记录的会话参数，按需从 `store` 读取密钥链密码。
-    pub fn request_with_store(&self, store: &dyn SecretStore) -> SessionRequest {
-        let password = self.resolve_password(store);
-        self.request_with_password(password)
-    }
-
-    fn request_with_password(&self, password: Option<String>) -> SessionRequest {
+    pub fn request_with_password(&self, password: Option<String>) -> SessionRequest {
         SessionRequest {
             session_id: Some(self.id),
             name: Some(self.name.clone()),
@@ -176,75 +151,7 @@ impl SessionRecord {
             },
         }
     }
-
-    /// 优先返回内存密码；否则若 `has_password` 为真，则从系统密钥链读取。
-    pub fn resolve_password(&self, store: &dyn SecretStore) -> Option<String> {
-        if self.password.is_some() {
-            return self.password.clone();
-        }
-        if !self.has_password {
-            return None;
-        }
-        let account = session_password_account(self.id);
-        match store.get(&account) {
-            Ok(secret) => secret.filter(|s| !s.is_empty()),
-            Err(error) => {
-                eprintln!(
-                    "[sessions] 从系统密钥链读取会话 {} 密码失败：{error}",
-                    self.id
-                );
-                None
-            }
-        }
-    }
 }
-
-/// 将单条会话密码同步至系统密钥链，并规范化记录上的 `has_password` / `password` 字段。
-///
-/// - `record.password` 为非空 `Some` 时写入密钥链；写入成功后清空内存副本并置 `has_password = true`。
-///   若当前环境无可用密钥链，则打印警告并在本次运行内保留内存副本（不写入 `sessions.json`）。
-/// - `record.password` 为 `None` 或空串时删除密钥链条目并置 `has_password = false`。
-pub fn sync_record_password(record: &mut SessionRecord, store: &dyn SecretStore) {
-    let account = session_password_account(record.id);
-    let secret = record.password.take().filter(|s| !s.is_empty());
-    match secret {
-        Some(password) => match store.set(&account, &password) {
-            Ok(()) => {
-                record.has_password = true;
-            }
-            Err(error) => {
-                eprintln!(
-                    "[sessions] 写入系统密钥链失败（会话 {}，密码仅保留在本次运行内存中）：{error}",
-                    record.id
-                );
-                record.has_password = false;
-                record.password = Some(password);
-            }
-        },
-        None => {
-            if let Err(error) = store.delete(&account) {
-                eprintln!(
-                    "[sessions] 删除系统密钥链条目失败（会话 {}）：{error}",
-                    record.id
-                );
-            }
-            record.has_password = false;
-        }
-    }
-}
-
-/// 删除条目（会话或整个文件夹）在系统密钥链中的全部关联密码。
-pub fn delete_entry_passwords(entry: &SessionEntry, store: &dyn SecretStore) {
-    let mut ids = Vec::new();
-    entry.collect_session_ids(&mut ids);
-    for id in ids {
-        let account = session_password_account(id);
-        if let Err(error) = store.delete(&account) {
-            eprintln!("[sessions] 删除系统密钥链条目失败（会话 {id}）：{error}");
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum PersistedEntry {
@@ -259,11 +166,8 @@ enum PersistedEntry {
         user: String,
         host: String,
         port: u16,
-        /// 仅用于读取旧版含明文密码的 `sessions.json` 以完成迁移；绝不序列化回磁盘。
-        #[serde(default, skip_serializing)]
-        password: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        has_password: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<EncryptedPassword>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key_file: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -304,8 +208,7 @@ impl From<&SessionEntry> for PersistedEntry {
                 user: record.user.clone(),
                 host: record.host.clone(),
                 port: record.port,
-                password: None,
-                has_password: record.has_password,
+                password: record.password.clone(),
                 key_file: record.key_file.clone(),
                 system: record.system.clone(),
             },
@@ -328,7 +231,6 @@ impl From<PersistedEntry> for SessionEntry {
                 host,
                 port,
                 password,
-                has_password,
                 key_file,
                 system,
             } => Self::Session(SessionRecord {
@@ -337,8 +239,7 @@ impl From<PersistedEntry> for SessionEntry {
                 user,
                 host,
                 port,
-                password: password.filter(|s| !s.is_empty()),
-                has_password,
+                password,
                 key_file: key_file.filter(|s| !s.trim().is_empty()),
                 system: system.filter(|s| !s.trim().is_empty()),
             }),
@@ -353,7 +254,7 @@ pub struct SessionTree {
 }
 
 /// The lock lives on a stable sibling because profile writes replace the data file.
-/// Validate before touching the keychain and retain the guard through rollback.
+/// Hold the profile lock across key initialization and atomic replacement.
 pub struct ProfileWrite {
     _lock: ProfileLock,
     path: std::path::PathBuf,
@@ -422,9 +323,6 @@ impl ProfileWrite {
         expanded: &[u64],
         recent: &[u64],
     ) -> std::io::Result<u64> {
-        if has_pending_migration(&self.previous.entries, entries) {
-            return Err(std::io::Error::other("密钥链迁移未完成，保留原会话文件"));
-        }
         let revision = self
             .previous
             .revision
@@ -537,7 +435,7 @@ impl SessionTree {
         Self::take_entry(&mut self.entries, path).is_some()
     }
 
-    /// 移除指定路径的条目并将其返回（便于调用方同步清理关联密钥链凭据）。
+    /// 移除指定路径的条目并将其返回。
     pub fn remove_entry(&mut self, path: &[usize]) -> Option<SessionEntry> {
         Self::take_entry(&mut self.entries, path)
     }
@@ -557,19 +455,11 @@ impl SessionTree {
         Some(destination)
     }
 
-    /// 从默认 `config/sessions.json` 加载会话，并使用系统密钥链自动迁移旧版明文密码。
     pub fn load() -> LoadedSessions {
-        Self::load_with_store(&OsKeyringStore)
+        Self::load_from_path(&crate::sessions_config_path())
     }
 
-    /// 从默认 `config/sessions.json` 加载会话，使用指定的凭据存储完成迁移。
-    pub fn load_with_store(store: &dyn SecretStore) -> LoadedSessions {
-        let path = crate::sessions_config_path();
-        Self::load_from_path_with_store(&path, store)
-    }
-
-    /// 从指定路径加载会话，并将旧版明文密码迁移至 `store` 后重写文件抹除明文。
-    pub fn load_from_path_with_store(path: &Path, store: &dyn SecretStore) -> LoadedSessions {
+    pub fn load_from_path(path: &Path) -> LoadedSessions {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -590,21 +480,6 @@ impl SessionTree {
                     recent: stored.recent,
                 };
                 crate::state::restore(path, &mut loaded);
-                // Only migrate a still-current legacy file under the same lock as normal edits.
-                if let Ok(mut write) = ProfileWrite::at(path, loaded.revision)
-                    && has_pending_migration(&write.previous.entries, &loaded.entries)
-                {
-                    let (migrated, failed) = migrate_legacy_passwords(&mut loaded.entries, store);
-                    if migrated > 0 && failed == 0 {
-                        match write.commit(&loaded.entries, &loaded.expanded, &loaded.recent) {
-                            Ok(revision) => loaded.revision = revision,
-                            Err(error) => eprintln!(
-                                "[sessions] 迁移明文密码后重写 {} 失败：{error}",
-                                path.display()
-                            ),
-                        }
-                    }
-                }
                 loaded
             }
             Err(error) => {
@@ -687,80 +562,154 @@ impl SessionTree {
     }
 }
 
-// 仅保护磁盘上仍待迁移的旧密码。新增的内存密码不应阻止其他会话保存。
-fn has_pending_migration(previous: &[PersistedEntry], entries: &[SessionEntry]) -> bool {
-    fn collect(entries: &[PersistedEntry], ids: &mut HashSet<u64>) {
-        for entry in entries {
-            match entry {
-                PersistedEntry::Folder { children, .. } => collect(children, ids),
-                PersistedEntry::Session {
-                    id,
-                    password: Some(password),
-                    ..
-                } if !password.is_empty() => {
-                    ids.insert(*id);
-                }
-                _ => {}
-            }
+impl SessionTree {
+    /// Called under the profile write lock, before publishing the edited record.
+    pub fn encrypt_password(
+        &self,
+        record: &mut SessionRecord,
+        password: &str,
+    ) -> anyhow::Result<()> {
+        self.encrypt_at(record, password, &vault::key_path()?)
+    }
+
+    fn encrypt_at(
+        &self,
+        record: &mut SessionRecord,
+        password: &str,
+        path: &Path,
+    ) -> anyhow::Result<()> {
+        fn sample(entries: &[SessionEntry]) -> Option<&SessionRecord> {
+            entries.iter().find_map(|entry| match entry {
+                SessionEntry::Session(r) => r.password.as_ref().map(|_| r),
+                SessionEntry::Folder(f) => sample(&f.children),
+            })
         }
-    }
-
-    fn pending(entries: &[SessionEntry], ids: &HashSet<u64>) -> bool {
-        entries.iter().any(|entry| match entry {
-            SessionEntry::Folder(folder) => pending(&folder.children, ids),
-            SessionEntry::Session(record) => record.password.is_some() && ids.contains(&record.id),
-        })
-    }
-
-    let mut ids = HashSet::new();
-    collect(previous, &mut ids);
-    !ids.is_empty() && pending(entries, &ids)
-}
-
-fn migrate_legacy_passwords(
-    entries: &mut [SessionEntry],
-    store: &dyn SecretStore,
-) -> (usize, usize) {
-    let mut migrated = 0;
-    let mut failed = 0;
-    for entry in entries {
-        match entry {
-            SessionEntry::Folder(folder) => {
-                let (m, f) = migrate_legacy_passwords(&mut folder.children, store);
-                migrated += m;
-                failed += f;
-            }
-            SessionEntry::Session(record) => {
-                if let Some(password) = record.password.take().filter(|s| !s.is_empty()) {
-                    let account = session_password_account(record.id);
-                    match store.set(&account, &password) {
-                        Ok(()) => {
-                            record.has_password = true;
-                            migrated += 1;
-                        }
-                        Err(error) => {
-                            eprintln!(
-                                "[sessions] 迁移会话 {} 明文密码至密钥链失败（保留原文件不改写）：{error}",
-                                record.id
-                            );
-                            record.password = Some(password);
-                            failed += 1;
-                        }
-                    }
-                }
-            }
+        // Do not silently create a second key for an existing encrypted profile.
+        let existing = sample(self.entries());
+        let cipher = vault::cipher(path, existing.is_none())?;
+        if let Some(existing) = existing {
+            existing.decrypt(&cipher)?;
         }
+        record.seal(&cipher, password)
     }
-    (migrated, failed)
 }
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        PersistedEntry, SessionEntry, SessionFolder, SessionRecord, SessionTree,
-        delete_entry_passwords, sync_record_password,
-    };
-    use crate::secret_store::{MemorySecretStore, SecretStore, session_password_account};
+    use super::{PersistedEntry, SessionEntry, SessionFolder, SessionRecord, SessionTree};
+    fn ssh() -> SessionRecord {
+        SessionRecord {
+            id: 7,
+            name: "test".into(),
+            user: "me".into(),
+            host: "example.invalid".into(),
+            port: 22,
+            password: None,
+            key_file: None,
+            system: None,
+        }
+    }
+
+    #[test]
+    fn encrypted_profile_reopens_and_binds_password_to_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("security/vault.key");
+        let path = dir.path().join("sessions.json");
+        let tree = SessionTree::new(vec![]);
+        let mut record = ssh();
+        let password = "  密码 test  ";
+        tree.encrypt_at(&mut record, password, &key).unwrap();
+        let first = serde_json::to_string(&record.password).unwrap();
+        tree.encrypt_at(&mut record, password, &key).unwrap();
+        assert_ne!(first, serde_json::to_string(&record.password).unwrap());
+        let entries = [SessionEntry::Session(record)];
+        SessionTree::persist_to_path(&path, 0, &entries, &[], &[]).unwrap();
+        let json = std::fs::read_to_string(&path).unwrap();
+        assert!(json.contains("ciphertext") && json.contains("nonce"));
+        assert!(!json.contains(password));
+        let tree = SessionTree::new(SessionTree::load_from_path(&path).entries);
+        let mut restored = tree.record_by_id(7).unwrap().clone();
+        let cipher = crate::vault::cipher(&key, false).unwrap();
+        restored.name = "renamed".into();
+        assert_eq!(&**restored.decrypt(&cipher).unwrap(), password.as_bytes());
+        restored.id += 1;
+        assert!(restored.decrypt(&cipher).is_err());
+        restored.id -= 1;
+        restored.host.push('x');
+        assert!(restored.decrypt(&cipher).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn missing_or_wrong_key_never_replaces_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("vault.key");
+        let mut record = ssh();
+        SessionTree::new(vec![])
+            .encrypt_at(&mut record, "old", &key)
+            .unwrap();
+        let tree = SessionTree::new(vec![SessionEntry::Session(record.clone())]);
+        let original = std::fs::read(&key).unwrap();
+        std::fs::remove_file(&key).unwrap();
+        assert!(tree.encrypt_at(&mut record, "new", &key).is_err());
+        assert!(!key.exists());
+        crate::vault::cipher(&key, true).unwrap();
+        assert!(tree.encrypt_at(&mut record, "new", &key).is_err());
+        std::fs::write(&key, [0; 3]).unwrap();
+        assert!(tree.encrypt_at(&mut record, "new", &key).is_err());
+        assert_eq!(std::fs::read(&key).unwrap(), [0; 3]);
+        std::fs::write(&key, original).unwrap();
+        let cipher = crate::vault::cipher(&key, false).unwrap();
+        assert_eq!(&**record.decrypt(&cipher).unwrap(), b"old");
+    }
+
+    #[test]
+    fn credential_replacement_and_removal_follow_profile_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let key = dir.path().join("vault.key");
+        let mut record = ssh();
+        SessionTree::new(vec![])
+            .encrypt_at(&mut record, "original", &key)
+            .unwrap();
+        let save = |rev, record: &SessionRecord| {
+            SessionTree::persist_to_path(
+                &path,
+                rev,
+                &[SessionEntry::Session(record.clone())],
+                &[],
+                &[],
+            )
+        };
+        let load = || SessionTree::new(SessionTree::load_from_path(&path).entries);
+        let rev = save(0, &record).unwrap();
+        load().encrypt_at(&mut record, "replacement", &key).unwrap();
+        assert!(save(0, &record).is_err());
+        let cipher = crate::vault::cipher(&key, false).unwrap();
+        assert_eq!(
+            &**load().record_by_id(7).unwrap().decrypt(&cipher).unwrap(),
+            b"original"
+        );
+        let rev = save(rev, &record).unwrap();
+        assert_eq!(
+            &**load().record_by_id(7).unwrap().decrypt(&cipher).unwrap(),
+            b"replacement"
+        );
+        record.password = None;
+        save(rev, &record).unwrap();
+        assert!(load().record_by_id(7).unwrap().password.is_none());
+        assert!(
+            !std::fs::read_to_string(path)
+                .unwrap()
+                .contains("ciphertext")
+        );
+    }
 
     #[cfg(unix)]
     #[test]
@@ -836,8 +785,7 @@ mod tests {
             user: "user".into(),
             host: host.into(),
             port: 22,
-            password: Some(" old password ".into()),
-            has_password: false,
+            password: None,
             key_file: None,
             system: None,
         };
@@ -851,7 +799,6 @@ mod tests {
         })];
         let mut replacement = make(0, "after");
         replacement.port = 2222;
-        replacement.password = None;
         replacement.key_file = Some("~/.ssh/id_prod".into());
         assert!(SessionTree::replace_record(&mut entries, 3, &replacement));
         let SessionEntry::Folder(folder) = &entries[0] else {
@@ -873,7 +820,7 @@ mod tests {
         let stored = serde_json::to_string(&PersistedEntry::from(&entries[0])).unwrap();
         assert!(stored.contains("after"));
         assert!(!stored.contains("before"));
-        assert!(!stored.contains("old password"));
+        assert!(!stored.contains("password"));
     }
 
     #[test]
@@ -890,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn persisted_ssh_session_never_writes_plaintext_password_and_round_trips_key_file() {
+    fn passwordless_session_omits_credentials_and_round_trips_key_file() {
         let entry = SessionEntry::Folder(SessionFolder {
             id: 4,
             name: "Production".into(),
@@ -900,8 +847,7 @@ mod tests {
                 user: "admin".into(),
                 host: "db.example.com".into(),
                 port: 2222,
-                password: Some("saved password".into()),
-                has_password: true,
+                password: None,
                 key_file: Some("/home/admin/.ssh/id_ed25519_db".into()),
                 system: Some("ubuntu".into()),
             })],
@@ -909,8 +855,7 @@ mod tests {
 
         let json = serde_json::to_string(&PersistedEntry::from(&entry))
             .expect("session record should serialize");
-        assert!(!json.contains("saved password"));
-        assert!(json.contains("\"has_password\":true"));
+        assert!(!json.contains("password"));
         assert!(json.contains("/home/admin/.ssh/id_ed25519_db"));
         assert!(json.contains("\"system\":\"ubuntu\""));
 
@@ -927,7 +872,6 @@ mod tests {
         assert_eq!(record.host, "db.example.com");
         assert_eq!(record.port, 2222);
         assert!(record.password.is_none());
-        assert!(record.has_password);
         assert_eq!(
             record.key_file.as_deref(),
             Some("/home/admin/.ssh/id_ed25519_db")
@@ -939,158 +883,14 @@ mod tests {
         assert!(!tree.set_record_system(5, "db.example.com", 2222, "ubuntu"));
         assert!(tree.set_record_system(5, "db.example.com", 2222, "fedora"));
         assert_eq!(
-            tree.record_by_id(5).unwrap().request().system.as_deref(),
+            tree.record_by_id(5)
+                .unwrap()
+                .request()
+                .unwrap()
+                .system
+                .as_deref(),
             Some("fedora")
         );
-    }
-
-    #[test]
-    fn failed_migration_keeps_original_file_until_keychain_recovers() {
-        struct Offline;
-        impl SecretStore for Offline {
-            fn get(&self, _: &str) -> Result<Option<String>, String> {
-                unreachable!()
-            }
-            fn set(&self, _: &str, _: &str) -> Result<(), String> {
-                Err("offline".into())
-            }
-            fn delete(&self, _: &str) -> Result<(), String> {
-                unreachable!()
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.json");
-        let original = r#"{"entries":[{"type":"folder","id":1,"name":"Prod","children":[
-            {"type":"session","id":2,"name":"API","user":"dev","host":"localhost","port":22,"password":"legacy"}
-        ]}]}"#;
-        std::fs::write(&path, original).unwrap();
-        let loaded = SessionTree::load_from_path_with_store(&path, &Offline);
-        assert!(
-            SessionTree::persist_to_path(&path, loaded.revision, &loaded.entries, &[], &[2])
-                .is_err()
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-
-        let store = MemorySecretStore::new();
-        let recovered = SessionTree::load_from_path_with_store(&path, &store);
-        SessionTree::persist_to_path(&path, recovered.revision, &recovered.entries, &[], &[2])
-            .unwrap();
-        assert_eq!(
-            store.get(&session_password_account(2)).unwrap().as_deref(),
-            Some("legacy")
-        );
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("legacy"));
-    }
-
-    #[test]
-    fn legacy_plaintext_passwords_migrate_to_secret_store_and_rewrite_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.json");
-        std::fs::write(
-            &path,
-            r#"{
-  "entries": [
-    {
-      "type": "folder",
-      "id": 1,
-      "name": "Prod",
-      "children": [
-        {
-          "type": "session",
-          "id": 2,
-          "name": "API",
-          "user": "deploy",
-          "host": "10.0.0.10",
-          "port": 22,
-          "password": "super-secret-legacy-pw"
-        }
-      ]
-    }
-  ],
-  "expanded": [1],
-  "recent": [2]
-}"#,
-        )
-        .unwrap();
-
-        let store = MemorySecretStore::new();
-        let loaded = SessionTree::load_from_path_with_store(&path, &store);
-
-        // Secret migrated into store.
-        assert_eq!(
-            store.get(&session_password_account(2)).unwrap().as_deref(),
-            Some("super-secret-legacy-pw")
-        );
-
-        // File rewritten without plaintext password.
-        let rewritten = std::fs::read_to_string(&path).unwrap();
-        assert!(!rewritten.contains("super-secret-legacy-pw"));
-        assert!(rewritten.contains("\"has_password\": true"));
-
-        // Record resolves password lazily from store.
-        let SessionEntry::Folder(folder) = &loaded.entries[0] else {
-            panic!("expected folder");
-        };
-        let SessionEntry::Session(record) = &folder.children[0] else {
-            panic!("expected session");
-        };
-        assert!(record.has_password);
-        assert!(record.password.is_none());
-        assert_eq!(
-            record.resolve_password(&store).as_deref(),
-            Some("super-secret-legacy-pw")
-        );
-
-        // Deleting folder wipes nested secrets from store.
-        delete_entry_passwords(&loaded.entries[0], &store);
-        assert!(store.is_empty());
-    }
-
-    #[test]
-    fn sync_record_password_updates_and_clears_secret_store() {
-        let store = MemorySecretStore::new();
-        let mut record = SessionRecord {
-            id: 7,
-            name: "Dev".into(),
-            user: "dev".into(),
-            host: "dev.local".into(),
-            port: 22,
-            password: Some("initial".into()),
-            has_password: false,
-            key_file: None,
-            system: None,
-        };
-
-        sync_record_password(&mut record, &store);
-        assert!(record.has_password);
-        assert!(record.password.is_none());
-        assert_eq!(record.resolve_password(&store).as_deref(), Some("initial"));
-
-        // Clear password
-        record.password = None;
-        sync_record_password(&mut record, &store);
-        assert!(!record.has_password);
-        assert!(record.resolve_password(&store).is_none());
-        assert!(store.is_empty());
-    }
-
-    #[test]
-    fn debug_redacts_session_record_password() {
-        let record = SessionRecord {
-            id: 1,
-            name: "Srv".into(),
-            user: "root".into(),
-            host: "127.0.0.1".into(),
-            port: 22,
-            password: Some("top-secret-password".into()),
-            has_password: false,
-            key_file: None,
-            system: None,
-        };
-        let formatted = format!("{record:?}");
-        assert!(!formatted.contains("top-secret-password"));
-        assert!(formatted.contains("[REDACTED]"));
     }
 
     #[test]
