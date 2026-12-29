@@ -6,7 +6,7 @@ use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, StatusCode};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 
 use ssh::SshError;
 use ssh::SubsystemConnector;
@@ -80,7 +80,7 @@ impl TransferFailure {
 /// 被占住的通道(见模块文档)。
 pub(super) async fn serve_transfers(
     connector: SubsystemConnector,
-    mut requests: UnboundedReceiver<TransferRequest>,
+    mut requests: Receiver<TransferRequest>,
 ) {
     let mut sftp: Option<FsConnection> = None;
 
@@ -89,7 +89,8 @@ pub(super) async fn serve_transfers(
             let connection = tokio::select! {
                 biased;
                 _ = request.cancel.cancelled() => Err(SshError::Cancelled),
-                result = connect_transfer(&connector) => result,
+                result = tokio::time::timeout(super::CONNECT_TIMEOUT, connect_transfer(&connector)) =>
+                    result.unwrap_or_else(|_|Err(SshError::Sftp("传输连接超时".into()))),
             };
             match connection {
                 Ok(session) => sftp = Some(session),

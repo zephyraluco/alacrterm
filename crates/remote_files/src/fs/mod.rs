@@ -23,7 +23,7 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{RawSftpSession, SftpSession};
 use russh_sftp::protocol::{File, FileAttributes, Name, OpenFlags, SftpHandle, StatusCode};
 
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender as TokioSender, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, Sender as TokioSender, channel, error::TrySendError};
 
 use ssh::{SshError, SshParams, SubsystemConnector};
 
@@ -307,7 +307,11 @@ impl SshFs {
     /// 再点一次才成功。
     fn send(&self, kind: RequestKind) -> oneshot::Receiver<Result<Reply, SshError>> {
         let (reply, receiver) = oneshot::channel();
-        let mut request = Request { kind, reply };
+        let mut request = Request {
+            kind,
+            reply,
+            queued: std::time::Instant::now(),
+        };
 
         let worker = if matches!(
             request.kind,
@@ -329,11 +333,17 @@ impl SshFs {
                     sender
                 }
             };
-            match sender.send(request) {
+            match sender.try_send(request) {
                 Ok(()) => return receiver,
+                Err(TrySendError::Full(request)) => {
+                    let _ = request
+                        .reply
+                        .send(Err(SshError::Sftp("请求队列已满，请稍后重试".into())));
+                    return receiver;
+                }
                 // 任务已退出:请求原样还了回来,重起一个任务再发。
-                Err(returned) => {
-                    request = returned.0;
+                Err(TrySendError::Closed(returned)) => {
+                    request = returned;
                     *slot = None;
                 }
             }
@@ -371,16 +381,25 @@ impl SshFs {
                     sender
                 }
             };
-            match sender.send(request) {
+            match sender.try_send(request) {
                 Ok(()) => {
                     return Transfer {
                         events: receiver,
                         cancel,
                     };
                 }
+                Err(TrySendError::Full(request)) => {
+                    let _ =
+                        request
+                            .events
+                            .unbounded_send(TransferEvent::Done(Err(SshError::Sftp(
+                                "传输队列已满，请稍后重试".into(),
+                            ))));
+                    break;
+                }
                 // 任务已退出:请求原样还了回来,重起一个任务再发。
-                Err(returned) => {
-                    request = returned.0;
+                Err(TrySendError::Closed(returned)) => {
+                    request = returned;
                     *slot = None;
                 }
             }
@@ -424,6 +443,7 @@ fn expect<T: 'static>(
 
 /// 一次请求。
 struct Request {
+    queued: std::time::Instant,
     kind: RequestKind,
     /// 结果回这条 one-shot(调用方 await 它)。
     reply: oneshot::Sender<Result<Reply, SshError>>,
@@ -481,10 +501,16 @@ fn spawn_worker(connector: SubsystemConnector) -> TokioSender<Request> {
 fn spawn_transfer_worker(connector: SubsystemConnector) -> TokioSender<TransferRequest> {
     spawn_queue(move |requests| Box::pin(serve_transfers(connector, requests)))
 }
+// Each session has separate bounded browsing, completion and transfer queues.
+const QUEUE_LIMIT: usize = 32;
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const COMPLETION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const BROWSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn spawn_queue<T: Send + 'static>(
-    serve: impl FnOnce(UnboundedReceiver<T>) -> BoxFuture<'static, ()>,
+    serve: impl FnOnce(Receiver<T>) -> BoxFuture<'static, ()>,
 ) -> TokioSender<T> {
-    let (sender, receiver) = unbounded_channel();
+    let (sender, receiver) = channel(QUEUE_LIMIT);
     match ssh::io_executor() {
         Ok(executor) => {
             executor.spawn(serve(receiver));
@@ -494,26 +520,80 @@ fn spawn_queue<T: Send + 'static>(
     sender
 }
 
-async fn serve(connector: SubsystemConnector, mut requests: UnboundedReceiver<Request>) {
+async fn execute(session: &Arc<RawSftpSession>, kind: &RequestKind) -> Result<Reply, SftpError> {
+    match kind {
+        RequestKind::Home => session.realpath(".").await.and_then(|name| {
+            name.files
+                .into_iter()
+                .next()
+                .map(|file| Reply::Home(file.filename))
+                .ok_or(SftpError::UnexpectedBehavior(
+                    "missing realpath entry".into(),
+                ))
+        }),
+        RequestKind::List(path) => list_dir(session, path).await.map(Reply::Entries),
+        RequestKind::CompletionList(path) => {
+            completion_dir(session, path).await.map(Reply::Entries)
+        }
+        RequestKind::CompletionRead(path) => read_bounded_file(session, path, 256 * 1024)
+            .await
+            .map(Reply::Bytes),
+        RequestKind::IsDir(path) => session
+            .stat(path)
+            .await
+            .map(|attrs| Reply::IsDir(attrs.attrs.is_dir())),
+        RequestKind::Stat(path) => session.stat(path).await.map(|attrs| {
+            Reply::Meta(RemoteMeta {
+                is_dir: attrs.attrs.is_dir(),
+                size: attrs.attrs.len(),
+            })
+        }),
+        RequestKind::Mkdir(path) => session
+            .mkdir(path, FileAttributes::empty())
+            .await
+            .map(|_| Reply::Done),
+        // ⚠️ **不能**用 `session.create(..)`:它带 `TRUNCATE`,同名文件会被静默清空成一个
+        // 空文件。建文件要的是「已存在就失败」,那正是 `EXCLUDE` 的语义
+        // (SFTPv3 规定它得与 `CREATE` 一起用)。
+        RequestKind::CreateFile(path) => {
+            let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+            match session.open(path, flags, FileAttributes::empty()).await {
+                // 建完立刻关:不关的话 handle 会一直占着(远端有上限)。
+                Ok(opened) => session.close(opened.handle).await.map(|_| Reply::Done),
+                Err(error) => Err(error),
+            }
+        }
+        RequestKind::Rename { from, to } => session.rename(from, to).await.map(|_| Reply::Done),
+    }
+}
+
+async fn serve(connector: SubsystemConnector, mut requests: Receiver<Request>) {
     let mut sftp: Option<Arc<RawSftpSession>> = None;
 
-    while let Some(request) = requests.recv().await {
+    while let Some(mut request) = requests.recv().await {
         if request.reply.is_canceled() {
             continue;
         }
+        let completion = matches!(
+            request.kind,
+            RequestKind::CompletionList(_) | RequestKind::CompletionRead(_)
+        );
+        let budget = if completion {
+            COMPLETION_TIMEOUT
+        } else {
+            BROWSE_TIMEOUT
+        };
+        if request.queued.elapsed() >= budget {
+            let _ = request.reply.send(Err(SshError::Sftp("排队超时".into())));
+            continue;
+        }
         if sftp.is_none() {
-            let connection = if matches!(
-                request.kind,
-                RequestKind::CompletionList(_) | RequestKind::CompletionRead(_)
-            ) {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    connect_browse(&connector),
-                )
-                .await
-                .unwrap_or_else(|_| Err(SshError::Sftp("补全连接超时".into())))
-            } else {
-                connect_browse(&connector).await
+            let timeout = CONNECT_TIMEOUT.min(budget.saturating_sub(request.queued.elapsed()));
+            let connection = tokio::select! {
+                biased;
+                _ = request.reply.cancellation() => continue,
+                result = tokio::time::timeout(timeout,connect_browse(&connector)) =>
+                    result.unwrap_or_else(|_|Err(SshError::Sftp("SFTP 连接超时".into()))),
             };
             match connection {
                 Ok(session) => sftp = Some(session),
@@ -525,67 +605,26 @@ async fn serve(connector: SubsystemConnector, mut requests: UnboundedReceiver<Re
         }
         let session = sftp.as_ref().expect("上面刚确认过");
 
-        let outcome = match &request.kind {
-            RequestKind::Home => session.realpath(".").await.and_then(|name| {
-                name.files
-                    .into_iter()
-                    .next()
-                    .map(|file| Reply::Home(file.filename))
-                    .ok_or(SftpError::UnexpectedBehavior(
-                        "missing realpath entry".into(),
-                    ))
-            }),
-            RequestKind::List(path) => list_dir(session, path).await.map(Reply::Entries),
-            RequestKind::CompletionList(path) => {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    completion_dir(session, path),
-                )
-                .await
-                {
-                    Ok(result) => result.map(Reply::Entries),
-                    Err(_) => Err(SftpError::Timeout),
-                }
+        let writable = matches!(
+            request.kind,
+            RequestKind::Mkdir(_) | RequestKind::CreateFile(_) | RequestKind::Rename { .. }
+        );
+        let remaining = budget.saturating_sub(request.queued.elapsed());
+        if remaining.is_zero() {
+            let _ = request.reply.send(Err(SshError::Sftp("请求超时".into())));
+            continue;
+        }
+        // Dropping a read may leave an open directory or file handle. Discard
+        // only that subsystem channel. Never replay or abort an issued mutation.
+        let outcome = tokio::select! {
+            biased;
+            _ = request.reply.cancellation(), if !writable => {
+                if let Some(old) = sftp.take() { let _ = old.close_session(); }
+                continue;
             }
-            RequestKind::CompletionRead(path) => {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    read_bounded_file(session, path, 256 * 1024),
-                )
-                .await
-                {
-                    Ok(result) => result.map(Reply::Bytes),
-                    Err(_) => Err(SftpError::Timeout),
-                }
-            }
-            RequestKind::IsDir(path) => session
-                .stat(path)
-                .await
-                .map(|attrs| Reply::IsDir(attrs.attrs.is_dir())),
-            RequestKind::Stat(path) => session.stat(path).await.map(|attrs| {
-                Reply::Meta(RemoteMeta {
-                    is_dir: attrs.attrs.is_dir(),
-                    size: attrs.attrs.len(),
-                })
-            }),
-            RequestKind::Mkdir(path) => session
-                .mkdir(path, FileAttributes::empty())
-                .await
-                .map(|_| Reply::Done),
-            // ⚠️ **不能**用 `session.create(..)`:它带 `TRUNCATE`,同名文件会被静默清空成一个
-            // 空文件。建文件要的是「已存在就失败」,那正是 `EXCLUDE` 的语义
-            // (SFTPv3 规定它得与 `CREATE` 一起用)。
-            RequestKind::CreateFile(path) => {
-                let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
-                match session.open(path, flags, FileAttributes::empty()).await {
-                    // 建完立刻关:不关的话 handle 会一直占着(远端有上限)。
-                    Ok(opened) => session.close(opened.handle).await.map(|_| Reply::Done),
-                    Err(error) => Err(error),
-                }
-            }
-            RequestKind::Rename { from, to } => session.rename(from, to).await.map(|_| Reply::Done),
+            result = tokio::time::timeout(remaining,execute(session,&request.kind)) =>
+                result.unwrap_or(Err(SftpError::Timeout)),
         };
-
         match outcome {
             Ok(reply) => {
                 let _ = request.reply.send(Ok(reply));
@@ -835,4 +874,84 @@ fn describe(error: &SftpError) -> SshError {
         SftpError::Limited(_) => format!("远端文件系统超出限制:{error}"),
     };
     SshError::Sftp(text)
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn fixture() -> SshFs {
+        SshFs::new(SshParams::new("example.invalid", 22, "test"))
+    }
+
+    #[tokio::test]
+    async fn full_queues_fail_without_replacing_workers_or_leaking_pending_transfers() {
+        let fs = fixture();
+        let (tx, mut rx) = channel(1);
+        *fs.0.worker.lock().unwrap() = Some(tx);
+        let first = fs.home_dir();
+        assert!(
+            fs.list_dir("/")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("队列已满")
+        );
+        assert!(
+            rx.recv()
+                .await
+                .unwrap()
+                .reply
+                .send(Ok(Reply::Home("/home".into())))
+                .is_ok()
+        );
+        assert_eq!(first.await.unwrap(), "/home");
+        let (tx, mut rx) = channel(1);
+        *fs.0.transfer.lock().unwrap() = Some(tx);
+        let _first = fs.download_one("a", "a");
+        let mut rejected = fs.download_one("b", "b");
+        assert!(matches!(
+            rejected.events.next().await,
+            Some(TransferEvent::Done(Err(SshError::Sftp(_))))
+        ));
+        drop(rx.recv().await.unwrap());
+        assert!(!fs.has_pending_transfers());
+    }
+
+    #[tokio::test]
+    async fn expired_request_does_not_connect() {
+        let (tx, rx) = channel(1);
+        let (reply, result) = oneshot::channel();
+        tx.try_send(Request {
+            kind: RequestKind::CompletionList("/".into()),
+            reply,
+            queued: std::time::Instant::now() - COMPLETION_TIMEOUT,
+        })
+        .unwrap();
+        drop(tx);
+        serve(fixture().0.connector.clone(), rx).await;
+        assert!(matches!(result.await.unwrap(),Err(SshError::Sftp(s)) if s.contains("排队超时")));
+    }
+
+    #[tokio::test]
+    async fn abandoned_handshake_releases_queue_for_next_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fs = SshFs::new(SshParams::new(
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            "test",
+        ));
+        let first = fs.home_dir();
+        let deadline = std::time::Duration::from_secs(3);
+        let _stalled = tokio::time::timeout(deadline, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(first);
+        let _second = fs.home_dir();
+        let _new = tokio::time::timeout(deadline, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }

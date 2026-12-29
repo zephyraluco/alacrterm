@@ -377,13 +377,17 @@ async fn run_session(
         Launch::Exec(_) => None,
     };
     sink.status(format!("正在连接 {} …", params.endpoint()));
-    let socket = tokio::net::TcpStream::connect((params.host.as_str(), params.port))
-        .await
-        .map_err(|source| SshError::Connect {
-            host: params.host.clone(),
-            port: params.port,
-            source,
-        })?;
+    let socket = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::net::TcpStream::connect((params.host.as_str(), params.port)),
+    )
+    .await
+    .map_err(|_| SshError::Timeout("TCP 连接"))?
+    .map_err(|source| SshError::Connect {
+        host: params.host.clone(),
+        port: params.port,
+        source,
+    })?;
 
     let config = Arc::new(client::Config {
         preferred: crate::compression::preferred(),
@@ -404,13 +408,24 @@ async fn run_session(
         Some(sink.clone()),
     );
     handler.x11 = x11.clone();
-    let mut handle = client::connect_stream(config, socket, handler).await?;
+    // Leave time for the interactive host-key and credential prompts.
+    let mut handle = tokio::time::timeout(
+        crate::HOST_KEY_TIMEOUT + Duration::from_secs(30),
+        client::connect_stream(config, socket, handler),
+    )
+    .await
+    .map_err(|_| SshError::Timeout("握手"))??;
 
-    auth::authenticate(&mut handle, params, sink, Some(unlocked_keys)).await?;
+    tokio::time::timeout(
+        crate::AUTH_PROMPT_TIMEOUT * 3 + Duration::from_secs(30),
+        auth::authenticate(&mut handle, params, sink, Some(unlocked_keys)),
+    )
+    .await
+    .map_err(|_| SshError::Timeout("认证"))??;
 
-    let mut channel = handle
-        .channel_open_session()
+    let mut channel = tokio::time::timeout(Duration::from_secs(15), handle.channel_open_session())
         .await
+        .map_err(|_| SshError::Timeout("打开会话通道"))?
         .map_err(|error| SshError::ChannelOpen(error.to_string()))?;
     if let Some(x11) = &x11 {
         // Declining X11 must not prevent a normal SSH terminal from opening.
