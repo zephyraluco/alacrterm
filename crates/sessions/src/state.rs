@@ -250,7 +250,7 @@ mod tests {
         assert!(
             !std::fs::read_to_string(&state)
                 .unwrap()
-                .contains("ciphertext")
+                .contains("\"password\"")
         );
         let loaded = load();
         assert_eq!(loaded.recent, [1]);

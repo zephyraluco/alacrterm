@@ -624,7 +624,8 @@ mod tests {
         let entries = [SessionEntry::Session(record)];
         SessionTree::persist_to_path(&path, 0, &entries, &[], &[]).unwrap();
         let json = std::fs::read_to_string(&path).unwrap();
-        assert!(json.contains("ciphertext") && json.contains("nonce"));
+        let stored: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(stored["entries"][0]["password"].is_string());
         assert!(!json.contains(password));
         let tree = SessionTree::new(SessionTree::load_from_path(&path).entries);
         let mut restored = tree.record_by_id(7).unwrap().clone();
@@ -707,7 +708,7 @@ mod tests {
         assert!(
             !std::fs::read_to_string(path)
                 .unwrap()
-                .contains("ciphertext")
+                .contains("\"password\"")
         );
     }
 

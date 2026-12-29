@@ -15,11 +15,13 @@ use zeroize::Zeroizing;
 
 use crate::session::SessionRecord;
 
+const NONCE_LEN: usize = 24;
+const TAG_LEN: usize = 16;
+
+/// Base64(nonce || ciphertext || authentication tag).
 #[derive(Clone, Serialize, Deserialize)]
-pub struct EncryptedPassword {
-    nonce: String,
-    ciphertext: String,
-}
+#[serde(transparent)]
+pub struct EncryptedPassword(String);
 
 pub(crate) fn key_path() -> Result<PathBuf> {
     let base = dirs::data_local_dir().context("无法定位本地数据目录")?;
@@ -112,7 +114,7 @@ impl SessionRecord {
     }
 
     pub(crate) fn seal(&mut self, cipher: &XChaCha20Poly1305, password: &str) -> Result<()> {
-        let mut nonce = [0; 24];
+        let mut nonce = [0; NONCE_LEN];
         getrandom::fill(&mut nonce)?;
         let ciphertext = cipher
             .encrypt(
@@ -123,22 +125,24 @@ impl SessionRecord {
                 },
             )
             .map_err(|_| anyhow::anyhow!("密码加密失败"))?;
-        self.password = Some(EncryptedPassword {
-            nonce: STANDARD.encode(nonce),
-            ciphertext: STANDARD.encode(ciphertext),
-        });
+        // Aead::encrypt already appends the authentication tag.
+        let mut data = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+        data.extend_from_slice(&nonce);
+        data.extend_from_slice(&ciphertext);
+        self.password = Some(EncryptedPassword(STANDARD.encode(data)));
         Ok(())
     }
 
     pub(crate) fn decrypt(&self, cipher: &XChaCha20Poly1305) -> Result<Zeroizing<Vec<u8>>> {
         let sealed = self.password.as_ref().context("未保存密码")?;
-        let nonce = STANDARD.decode(&sealed.nonce)?;
-        ensure!(nonce.len() == 24, "密码随机数长度无效");
+        let data = STANDARD.decode(&sealed.0).context("密码编码无效")?;
+        ensure!(data.len() >= NONCE_LEN + TAG_LEN, "加密密码长度无效");
+        let (nonce, ciphertext) = data.split_at(NONCE_LEN);
         let bytes = cipher
             .decrypt(
-                XNonce::from_slice(&nonce),
+                XNonce::from_slice(nonce),
                 Payload {
-                    msg: &STANDARD.decode(&sealed.ciphertext)?,
+                    msg: ciphertext,
                     aad: &self.aad()?,
                 },
             )
@@ -166,13 +170,24 @@ mod tests {
             key_file: None,
         };
         record.seal(&cipher, "saved").unwrap();
-        let sealed = record.password.as_mut().unwrap();
-        let mut data = STANDARD.decode(&sealed.ciphertext).unwrap();
-        data[0] ^= 1;
-        sealed.ciphertext = STANDARD.encode(data);
-        assert!(record.decrypt(&cipher).is_err());
-        record.password.as_mut().unwrap().nonce = STANDARD.encode([0; 23]);
-        assert!(record.decrypt(&cipher).is_err());
+        let data = STANDARD
+            .decode(&record.password.as_ref().unwrap().0)
+            .unwrap();
+        assert_eq!(data.len(), NONCE_LEN + "saved".len() + TAG_LEN);
+        for index in [0, NONCE_LEN, data.len() - 1] {
+            let mut damaged = data.clone();
+            damaged[index] ^= 1;
+            record.password = Some(EncryptedPassword(STANDARD.encode(damaged)));
+            assert!(record.decrypt(&cipher).is_err());
+        }
+        for invalid in [
+            "!".to_owned(),
+            String::new(),
+            STANDARD.encode(&data[..NONCE_LEN + TAG_LEN - 1]),
+        ] {
+            record.password = Some(EncryptedPassword(invalid));
+            assert!(record.decrypt(&cipher).is_err());
+        }
     }
 
     #[test]
