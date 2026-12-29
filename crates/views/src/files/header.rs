@@ -61,10 +61,12 @@ fn group_progress(tasks: &[TransferState], removal: bool) -> (usize, Option<f32>
         done += current.min(size) as f64;
         total += size as f64;
     }
-    (
-        count,
-        (known && total > 0.).then(|| (100. * done / total) as f32),
-    )
+    let progress = if known && total > 0. {
+        Some((100. * done / total) as f32)
+    } else {
+        None
+    };
+    (count, progress)
 }
 
 impl FileManagerPanel {
