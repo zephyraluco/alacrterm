@@ -104,6 +104,22 @@ mod tests {
     };
 
     #[test]
+    fn shutdown_drains_the_latest_coalesced_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let revision = SessionTree::persist_to_path(&path, 0, &[], &[], &[]).unwrap();
+        let mut writer = StateWriter::default();
+        for id in 1..=100 {
+            writer.enqueue_at(path.clone(), snapshot(revision, &[], &[], &[id]));
+        }
+        drop(writer);
+        assert_eq!(
+            SessionTree::load_from_path_with_store(&path, &MemorySecretStore::new()).recent,
+            [100]
+        );
+    }
+
+    #[test]
     fn concurrent_writers_reject_stale_profiles_and_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.json");
@@ -215,7 +231,13 @@ impl StateWriter {
         expanded: &[u64],
         recent: &[u64],
     ) {
-        let state = snapshot(revision, entries, expanded, recent);
+        self.enqueue_at(
+            crate::sessions_config_path(),
+            snapshot(revision, entries, expanded, recent),
+        );
+    }
+
+    fn enqueue_at(&mut self, path: std::path::PathBuf, state: State) {
         *self.pending.lock().unwrap() = Some(state);
         let (notify, _) = self.worker.get_or_insert_with(|| {
             let pending = self.pending.clone();
@@ -224,7 +246,7 @@ impl StateWriter {
                 while wake.recv().is_ok() {
                     let state = pending.lock().unwrap().take();
                     if let Some(state) = state
-                        && let Err(error) = state.save(&crate::sessions_config_path())
+                        && let Err(error) = state.save(&path)
                     {
                         eprintln!("[sessions] 保存会话状态失败：{error}");
                     }
