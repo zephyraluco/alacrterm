@@ -47,10 +47,10 @@ impl FileManagerPanel {
             if count == 0 {
                 return None;
             }
-            let (action, color, id, ring) = if removal {
-                ("删除", 0xef4444, "remove-indicator", "remove-progress")
+            let (action, id, ring) = if removal {
+                ("删除", "remove-indicator", "remove-progress")
             } else {
-                ("传输", 0x16b364, "transfer-indicator", "transfer-progress")
+                ("传输", "transfer-indicator", "transfer-progress")
             };
             let label = match progress {
                 Some(value) => format!("{action}中 · {count} 项 · {value:.0}%"),
@@ -65,7 +65,7 @@ impl FileManagerPanel {
                     .child(
                         ProgressCircle::new(ring)
                             .accessibility_label(label)
-                            .color(gpui::rgb(color))
+                            .color(ui::chrome::task_color(removal, cx))
                             .loading(progress.is_none())
                             .value(progress.unwrap_or_default()),
                     )

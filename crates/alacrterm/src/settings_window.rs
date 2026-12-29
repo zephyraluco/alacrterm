@@ -164,22 +164,20 @@ impl SettingsWindow {
         SettingPage::new("主题")
             .icon(ui::ui_icon(IconName::Moon))
             .group(
-            SettingGroup::new()
-                .item(
-                    SettingItem::new("深色主题", theme_mode_switch())
-                        .description("切换深色 / 浅色界面主题；终端配色在「终端」页单独选择。"),
-                )
-                .item(
-                    SettingItem::new("深色模式配色", theme_dropdown(cx, ThemeMode::Dark))
-                        .description("深色模式下用哪套主题；默认「跟随 gpui-kit」用内置配色。"),
-                )
-                .item(
-                    SettingItem::new("浅色模式配色", theme_dropdown(cx, ThemeMode::Light))
-                        .description(
-                            "同上，作用于浅色模式。主题文件在 themes/global/ 下，改完即刻热重载。",
-                        ),
-                ),
-        )
+                SettingGroup::new()
+                    .item(
+                        SettingItem::new("深色主题", theme_mode_switch())
+                            .description("终端配色可在「终端」中单独设置。"),
+                    )
+                    .item(
+                        SettingItem::new("深色模式配色", theme_dropdown(cx, ThemeMode::Dark))
+                            .description("选择深色模式下使用的配色。"),
+                    )
+                    .item(
+                        SettingItem::new("浅色模式配色", theme_dropdown(cx, ThemeMode::Light))
+                            .description("选择浅色模式下使用的配色。"),
+                    ),
+            )
     }
 
     /// 「终端」页。
@@ -563,11 +561,7 @@ fn update_page(root: WeakEntity<AppRoot>, cx: &App) -> SettingPage {
         let update = model.read(cx);
         let root = root.clone();
         Button::new("check-update")
-            .label(if update.phase.has_update() {
-                "查看更新"
-            } else {
-                "检查更新"
-            })
+            .label(updates::entry_label(cx))
             .with_size(options.size())
             .disabled(disabled || update.busy() || options.is_disabled())
             .on_click(move |_, window, cx| {
@@ -576,7 +570,7 @@ fn update_page(root: WeakEntity<AppRoot>, cx: &App) -> SettingPage {
             .into_any_element()
     });
     SettingPage::new("更新")
-        .icon(ui::ui_icon(IconName::CircleArrowUp))
+        .icon(ui::ui_icon(ui::chrome::UPDATE_ICON))
         .group(
             SettingGroup::new()
                 .item(SettingItem::new("当前版本", version))

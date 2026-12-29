@@ -27,6 +27,27 @@ use std::rc::Rc;
 
 use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, NoAction};
 
+/// 显示最后注册且未解绑的快捷键，保留多段按键序列。
+pub(crate) fn shortcut(action: &dyn Action, cx: &App) -> Option<String> {
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let binding = keymap.bindings_for_action(action).next_back()?;
+    Some(
+        binding
+            .keystrokes()
+            .iter()
+            .map(|key| {
+                gpui_kit::component::kbd::Kbd::format(&gpui::Keystroke {
+                    modifiers: *key.modifiers(),
+                    key: key.key().into(),
+                    key_char: None,
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
 /// 用户 keymap 文件的相对路径。
 const USER_KEYMAP_RELATIVE_PATH: &str = "config/keymap.json";
 /// 「标签栏 / 面板」的 key context（打在 [`crate::tab_bar`] 的标签栏上）。
@@ -97,6 +118,26 @@ fn build_binding(
 mod tests {
     use super::*;
     use gpui::{Keystroke, OperatingSystem};
+
+    #[gpui::test]
+    fn shortcut_respects_overrides_chords_and_unbinding(cx: &mut gpui::TestAppContext) {
+        use crate::actions::NewLocalTerminal;
+        cx.update(|cx| {
+            assert_eq!(shortcut(&NewLocalTerminal, cx), None);
+            cx.bind_keys([KeyBinding::new("ctrl-n", NewLocalTerminal, None)]);
+            let original = shortcut(&NewLocalTerminal, cx);
+            cx.bind_keys([KeyBinding::new("ctrl-k ctrl-n", NewLocalTerminal, None)]);
+            assert_eq!(
+                shortcut(&NewLocalTerminal, cx)
+                    .unwrap()
+                    .split_whitespace()
+                    .count(),
+                2
+            );
+            cx.bind_keys([KeyBinding::new("ctrl-k ctrl-n", NoAction, None)]);
+            assert_eq!(shortcut(&NewLocalTerminal, cx), original);
+        });
+    }
 
     /// 三个平台的内嵌默认 keymap 都要能解析出来（macOS 的资产本机跑不到，
     /// 只能靠这条测试兜底：键位 / context 必须合法，动作名必须带命名空间）。

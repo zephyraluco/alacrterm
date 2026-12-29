@@ -10,9 +10,9 @@ use gpui_kit::component::{
 };
 use ui::IconName;
 
-use super::super::empty_state;
 use super::super::row::{row_content, row_shell};
 use super::{FilePath, FileRow, FilesState, RowKind};
+use ui::chrome::empty_state;
 
 #[derive(Clone)]
 pub(in super::super) enum FilesItem {

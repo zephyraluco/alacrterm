@@ -11,7 +11,7 @@ use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, list::ListIt
 use ui::IconName;
 
 /// 树行高度。
-pub(super) const TREE_ROW_HEIGHT: Pixels = px(28.);
+pub(super) const TREE_ROW_HEIGHT: Pixels = ui::chrome::ROW_HEIGHT;
 
 /// 行内容的缩进。
 pub(super) fn indent(depth: usize) -> Pixels {

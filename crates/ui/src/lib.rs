@@ -6,12 +6,13 @@ use std::sync::Arc;
 use gpui::{
     AnyElement, App, AssetSource, DevicePixels, Global, ImageCacheError, Img, IntoElement,
     ObjectFit, ParsedSvg, Pixels, RenderImage, RenderOnce, Result, SharedString, Size, Styled as _,
-    StyledImage as _, SvgRenderer, SvgSize, Window, img, px,
+    StyledImage as _, SvgRenderer, SvgSize, Window, img,
 };
 use gpui_kit::component::{Icon, IconNamed, icon_named};
 use rust_embed::RustEmbed;
 
 pub mod chrome;
+pub mod dialog;
 pub mod file_icons;
 pub mod system_icons;
 
@@ -118,12 +119,12 @@ fn colored_svg(path: &'static str, size: Pixels) -> Img {
 /// File-manager-sized icon geometry, including slots resized by the UI toolkit.
 pub fn ui_icon(icon: impl Into<Icon>) -> Icon {
     Icon::new(icon)
-        .w(px(16.))
-        .h(px(16.))
-        .min_w(px(16.))
-        .min_h(px(16.))
-        .max_w(px(16.))
-        .max_h(px(16.))
+        .w(chrome::ICON_SIZE)
+        .h(chrome::ICON_SIZE)
+        .min_w(chrome::ICON_SIZE)
+        .min_h(chrome::ICON_SIZE)
+        .max_w(chrome::ICON_SIZE)
+        .max_h(chrome::ICON_SIZE)
         .flex_shrink_0()
 }
 
@@ -132,7 +133,7 @@ pub fn ui_icon(icon: impl Into<Icon>) -> Icon {
 /// 按当前窗口实际设备像素尺寸（`16px * scale_factor`）1:1 光栅化并缓存，
 /// 避免 1024×1024 大 viewBox SVG 经无 Mipmap 图集暴力缩小导致发虚。
 pub fn colored_icon(path: &'static str) -> Img {
-    colored_svg(path, px(16.))
+    colored_svg(path, chrome::ICON_SIZE)
 }
 
 /// 标题栏左上角使用的应用图标（保留原 SVG 渐变色彩并按目标设备像素精确光栅化）。

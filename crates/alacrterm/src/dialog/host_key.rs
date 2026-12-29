@@ -3,12 +3,7 @@
 use gpui::{
     App, Context, IntoElement, ParentElement as _, Styled as _, WeakEntity, Window, div, px,
 };
-use gpui_kit::component::{
-    ActiveTheme as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    dialog::{DialogAction, DialogClose, DialogFooter},
-    h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use views::terminal::HostKeyPromptHandler;
 use views::terminal::model::{HostKeyDecision, HostKeyPrompt};
 
@@ -38,11 +33,7 @@ impl AppRoot {
             let reject = prompt.clone();
             let body = host_key_body(&prompt, cx);
 
-            let footer = DialogFooter::new()
-                .child(DialogClose::new().child(Button::new("reject").label("不信任")))
-                .child(
-                    DialogAction::new().child(Button::new("accept").label("信任并继续").primary()),
-                );
+            let footer = ui::dialog::footer(Some("不信任"), "信任并继续", true);
 
             dialog
                 .title("未知主机密钥")

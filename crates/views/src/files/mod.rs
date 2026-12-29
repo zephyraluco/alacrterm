@@ -1,14 +1,10 @@
 //! 内嵌在终端容器右侧的可折叠 SFTP 文件管理器面板。
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Pixels,
-    Render, Styled as _, Subscription, Window, px,
+    AnyElement, App, AppContext as _, Context, Entity, IntoElement, Pixels, Render, Subscription,
+    Window, px,
 };
-use gpui_kit::component::{
-    empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
-    resizable::ResizableState,
-};
-use ui::IconName;
+use gpui_kit::component::resizable::ResizableState;
 
 mod header;
 mod list;
@@ -28,7 +24,7 @@ pub use transfer_manager::{
 pub const SIDEBAR_CONTEXT: &str = "Sidebar";
 
 /// 面板标题栏高度。
-pub(in crate::files) const PANEL_HEADER_HEIGHT: Pixels = px(28.);
+pub(in crate::files) const PANEL_HEADER_HEIGHT: Pixels = ui::chrome::ROW_HEIGHT;
 /// 侧边栏默认宽度。
 pub const SIDEBAR_DEFAULT_WIDTH: Pixels = px(220.);
 /// 窄到该宽度即折叠。
@@ -37,27 +33,6 @@ const SIDEBAR_COLLAPSE_WIDTH: Pixels = px(24.);
 /// 拖到所属窗口边缘（≤ [`SIDEBAR_COLLAPSE_WIDTH`]）时折叠面板。
 fn sidebar_width_after_drag(width: Pixels) -> Option<Pixels> {
     (width > SIDEBAR_COLLAPSE_WIDTH).then_some(width)
-}
-
-/// 视图内容为空时的占位(gpui-kit [`Empty`])。
-pub(in crate::files) fn empty_state(
-    icon: IconName,
-    title: &'static str,
-    description: Option<&'static str>,
-) -> Empty {
-    let header = EmptyHeader::new()
-        .media(
-            EmptyMedia::new()
-                .with_variant(EmptyMediaVariant::Icon)
-                .child(ui::ui_icon(icon)),
-        )
-        .title(EmptyTitle::new().child(title));
-    let header = match description {
-        Some(text) => header.description(EmptyDescription::new().child(text)),
-        None => header,
-    };
-
-    Empty::new().flex_none().p_3().header(header)
 }
 
 /// 内嵌在终端容器右侧的 SFTP 文件管理器面板。

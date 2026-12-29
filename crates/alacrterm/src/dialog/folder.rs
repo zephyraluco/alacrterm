@@ -1,16 +1,7 @@
 //! 「新建文件夹」对话框：给会话列表建一个文件夹。
 
-use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _,
-    Styled as _, Window, div, px,
-};
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    dialog::{DialogAction, DialogClose, DialogFooter},
-    input::{Input, InputState},
-    v_flex,
-};
+use gpui::{App, AppContext as _, Context, Entity, ParentElement as _, Window, px};
+use gpui_kit::component::{WindowExt as _, input::InputState};
 
 use crate::AppRoot;
 use crate::sessions::SessionPath;
@@ -51,16 +42,7 @@ impl AppRoot {
             let parent_for_ok = parent.clone();
             let valid = !form.trimmed_name(cx).is_empty();
 
-            let footer = DialogFooter::new()
-                .child(DialogClose::new().child(Button::new("folder-cancel").label("取消")))
-                .child(
-                    DialogAction::new().child(
-                        Button::new("folder-confirm")
-                            .label("创建")
-                            .primary()
-                            .disabled(!valid),
-                    ),
-                );
+            let footer = ui::dialog::footer(Some("取消"), "创建", valid);
 
             dialog
                 .title("新建文件夹")
@@ -76,21 +58,7 @@ impl AppRoot {
                         .update(cx, |state, cx| state.add_folder(name.into(), parent, cx));
                     true
                 })
-                .child(field(&form.name, cx))
+                .child(ui::dialog::field("名称", &form.name, cx))
         });
     }
-}
-
-/// 对话框唯一的字段。
-fn field(input: &Entity<InputState>, cx: &App) -> AnyElement {
-    v_flex()
-        .gap_1()
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("名称"),
-        )
-        .child(Input::new(input))
-        .into_any_element()
 }

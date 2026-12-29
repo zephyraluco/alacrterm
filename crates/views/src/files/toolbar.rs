@@ -7,8 +7,8 @@ use gpui::{
     IntoElement, ParentElement as _, PathPromptOptions, SharedString, Styled as _, Window, div, px,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Placement, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, Disableable as _,
+    button::Button,
     h_flex,
     menu::{ContextMenuExt as _, PopupMenuItem},
     v_flex,
@@ -252,12 +252,7 @@ fn tool_button(
     enabled: bool,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Button {
-    Button::new(id)
-        .ghost()
-        .xsmall()
-        .icon(ui::ui_icon(icon))
-        .tooltip(tooltip)
-        .tooltip_placement(Placement::Top)
+    ui::chrome::tool_button(id, icon, tooltip)
         .disabled(!enabled)
         .on_click(move |_, window, cx| on_click(window, cx))
 }

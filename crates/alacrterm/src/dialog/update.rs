@@ -9,13 +9,7 @@ use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, WeakEntity, Window, div, px,
 };
-use gpui_kit::component::{
-    ActiveTheme as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    progress::Progress,
-    v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _, progress::Progress, v_flex};
 
 #[derive(Default)]
 struct InstallIntent {
@@ -87,7 +81,15 @@ pub(crate) fn open(root: WeakEntity<AppRoot>, window: &mut Window, cx: &mut App)
             _subscription: subscription,
         }
     });
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let state = view.read(cx);
+        let update = state.updates.read(cx);
+        let busy = state.intent.active || update.busy();
+        let cancel = if failed(&update.phase) {
+            Some("关闭")
+        } else {
+            update.phase.has_update().then_some("稍后再说")
+        };
         let cancelling = view.clone();
         let updating = view.clone();
         dialog
@@ -95,6 +97,13 @@ pub(crate) fn open(root: WeakEntity<AppRoot>, window: &mut Window, cx: &mut App)
             .w(px(460.))
             .close_button(false)
             .overlay_closable(false)
+            .when(!busy, |dialog| {
+                dialog.footer(ui::dialog::footer(
+                    cancel,
+                    action_label(&update.phase),
+                    true,
+                ))
+            })
             .child(view.clone())
             .on_ok(move |_, window, cx| updating.update(cx, |this, cx| this.confirm(window, cx)))
             .on_cancel(move |_, _, cx| {
@@ -263,8 +272,6 @@ impl Render for UpdateDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let update = self.updates.read(cx);
         let available = update.phase.has_update();
-        let busy = update.busy() || self.intent.active;
-        let retry = failed(&update.phase);
         v_flex()
             .gap_3()
             .child(summary(update, cx))
@@ -290,34 +297,6 @@ impl Render for UpdateDialog {
                             ),
                     )
                 })
-            })
-            .when(!busy, |view| {
-                view.child(
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .gap_2()
-                        .when(available || retry, |row| {
-                            row.child(
-                                Button::new("postpone-software-update")
-                                    .label(if retry { "关闭" } else { "稍后再说" })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.cancel(cx);
-                                        window.close_dialog(cx);
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new("confirm-software-update")
-                                .label(action_label(&update.phase))
-                                .primary()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.confirm(window, cx) {
-                                        window.close_dialog(cx);
-                                    }
-                                })),
-                        ),
-                )
             })
     }
 }

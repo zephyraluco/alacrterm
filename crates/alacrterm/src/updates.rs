@@ -148,6 +148,14 @@ pub(crate) struct Updates {
 struct GlobalUpdates(Entity<Updates>);
 impl Global for GlobalUpdates {}
 
+pub(crate) fn entry_label(cx: &App) -> &'static str {
+    if model(cx).read(cx).phase.has_update() {
+        "查看更新"
+    } else {
+        "检查更新"
+    }
+}
+
 pub(crate) fn model(cx: &App) -> Entity<Updates> {
     cx.global::<GlobalUpdates>().0.clone()
 }
@@ -661,10 +669,7 @@ impl gpui::Render for Updates {
                     Button::new("update-status")
                         .ghost()
                         .small()
-                        .icon(
-                            ui::ui_icon(ui::IconName::CircleArrowUp)
-                                .text_color(gpui::rgb(0x35d04f)),
-                        )
+                        .icon(ui::ui_icon(ui::chrome::UPDATE_ICON).text_color(gpui::rgb(0x35d04f)))
                         .tooltip(format!(
                             "可更新至 {} · {}",
                             self.available_version().unwrap_or_default(),

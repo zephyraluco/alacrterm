@@ -1,17 +1,17 @@
-//! 「新建会话」对话框：收集 SSH 连接参数，只往会话列表加一条记录、不开终端。
+//! 「新建 SSH 会话」对话框：收集 SSH 连接参数，只往会话列表加一条记录、不开终端。
 
 use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, Context, Entity, IntoElement, ParentElement as _,
     PathPromptOptions, Styled as _, Window, div, px,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    dialog::{DialogAction, DialogClose, DialogFooter},
+    ActiveTheme as _, WindowExt as _,
+    button::Button,
     h_flex,
     input::{Input, InputState},
     v_flex,
 };
+use ui::dialog::{field, field_label};
 
 use crate::AppRoot;
 use crate::sessions::{SessionPath, SessionRecord};
@@ -211,23 +211,6 @@ fn field_hint(form: &ConnectionForm, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn field(label: &'static str, input: &Entity<InputState>, cx: &App) -> AnyElement {
-    v_flex()
-        .gap_1()
-        .child(field_label(label, cx))
-        .child(Input::new(input))
-        .into_any_element()
-}
-
-/// 字段标题。
-fn field_label(text: &'static str, cx: &App) -> AnyElement {
-    div()
-        .text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
-        .into_any_element()
-}
-
 impl AppRoot {
     pub(crate) fn open_edit_session_dialog(
         &mut self,
@@ -247,18 +230,7 @@ impl AppRoot {
             dialog
                 .title("编辑会话")
                 .w(px(420.))
-                .footer(
-                    DialogFooter::new()
-                        .child(DialogClose::new().child(Button::new("cancel").label("取消")))
-                        .child(
-                            DialogAction::new().child(
-                                Button::new("confirm")
-                                    .label("保存")
-                                    .primary()
-                                    .disabled(!form.is_valid(cx)),
-                            ),
-                        ),
-                )
+                .footer(ui::dialog::footer(Some("取消"), "保存", form.is_valid(cx)))
                 .on_ok(move |_, _, cx| {
                     let Some(record) = form_for_ok.build(cx) else {
                         return false;
@@ -271,7 +243,7 @@ impl AppRoot {
         });
     }
 
-    /// 弹出「新建会话」对话框。
+    /// 弹出「新建 SSH 会话」对话框。
     pub(crate) fn open_new_session_dialog(
         &mut self,
         folder: Option<SessionPath>,
@@ -287,19 +259,10 @@ impl AppRoot {
             let folder_for_ok = folder.clone();
             let valid = form.is_valid(cx);
 
-            let footer = DialogFooter::new()
-                .child(DialogClose::new().child(Button::new("cancel").label("取消")))
-                .child(
-                    DialogAction::new().child(
-                        Button::new("confirm")
-                            .label("添加")
-                            .primary()
-                            .disabled(!valid),
-                    ),
-                );
+            let footer = ui::dialog::footer(Some("取消"), "创建", valid);
 
             dialog
-                .title("新建会话")
+                .title(ui::chrome::NEW_SSH.title)
                 .w(px(420.))
                 .footer(footer)
                 .on_ok(move |_, _, cx| {
