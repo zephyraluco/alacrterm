@@ -482,9 +482,7 @@ impl Render for SettingsWindow {
                     Settings::new("app-settings")
                         .page(self.theme_page(cx))
                         .page(self.terminal_page(cx))
-                        .page(SettingPage::new("更新").group(SettingGroup::new().item(
-                            SettingItem::new("在线更新", update_field(self.app_root.clone())),
-                        ))),
+                        .page(update_page(self.app_root.clone(), cx)),
                 ),
             )
         // 覆盖层由 gpui-kit `Root` 渲染。
@@ -538,34 +536,54 @@ impl AppRoot {
     }
 }
 
-fn update_field(root: WeakEntity<AppRoot>) -> SettingField<SharedString> {
-    SettingField::render(move |_, _, cx| update_controls(root.clone(), cx).into_any_element())
-}
-
-fn update_controls(root: WeakEntity<AppRoot>, cx: &App) -> impl IntoElement {
+fn update_page(root: WeakEntity<AppRoot>, cx: &App) -> SettingPage {
     use crate::updates::{self, Phase};
-    let entity = updates::model(cx);
-    let update = entity.read(cx);
-    let automatic = entity.clone();
-    v_flex()
-        .gap_2()
-        .w_full()
-        .child(format!("当前版本：{}", env!("CARGO_PKG_VERSION")))
-        .child(update.status())
-        .child(
-            Switch::new("update-automatic")
-                .checked(update.automatic)
-                .label("自动检查更新")
-                .on_click(move |enabled, _, cx| {
-                    automatic.update(cx, |update, cx| update.set_automatic(*enabled, cx))
-                }),
-        )
-        .child(
-            Button::new("check-update")
-                .label("检查更新")
-                .disabled(update.busy() || matches!(update.phase, Phase::Disabled))
-                .on_click(move |_, window, cx| {
-                    crate::dialog::update::check(root.clone(), window, cx);
-                }),
+    let model = updates::model(cx);
+    let update = model.read(cx);
+    let disabled = matches!(update.phase, Phase::Disabled);
+    let version = SettingField::<SharedString>::render(|_, _, _| {
+        div()
+            .text_sm()
+            .child(env!("CARGO_PKG_VERSION"))
+            .into_any_element()
+    });
+    let automatic = SettingField::<SharedString>::render(move |options, _, cx| {
+        let model = updates::model(cx);
+        Switch::new("update-automatic")
+            .checked(!disabled && model.read(cx).automatic)
+            .disabled(disabled || options.is_disabled())
+            .with_size(options.size())
+            .on_click(move |enabled, _, cx| {
+                model.update(cx, |update, cx| update.set_automatic(*enabled, cx))
+            })
+            .into_any_element()
+    });
+    let check = SettingField::<SharedString>::render(move |options, _, cx| {
+        let model = updates::model(cx);
+        let update = model.read(cx);
+        let root = root.clone();
+        Button::new("check-update")
+            .label(if update.phase.has_update() {
+                "查看更新"
+            } else {
+                "检查更新"
+            })
+            .with_size(options.size())
+            .disabled(disabled || update.busy() || options.is_disabled())
+            .on_click(move |_, window, cx| {
+                crate::dialog::update::check(root.clone(), window, cx);
+            })
+            .into_any_element()
+    });
+    SettingPage::new("更新")
+        .icon(ui::ui_icon(IconName::Refresh))
+        .group(
+            SettingGroup::new()
+                .item(SettingItem::new("当前版本", version))
+                .item(
+                    SettingItem::new("自动检查更新", automatic)
+                        .description("启动时检查是否有新版本。"),
+                )
+                .item(SettingItem::new("软件更新", check).description(update.status())),
         )
 }

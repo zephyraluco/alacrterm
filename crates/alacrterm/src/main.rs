@@ -48,6 +48,7 @@ fn main() {
             })
             .detach();
             gpui_kit::init(cx);
+            gpui_kit::component::set_locale("zh-CN");
             app_config::install(cx);
             updates::install(cx);
             app_config::load_themes(cx);
