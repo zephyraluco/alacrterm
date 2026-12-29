@@ -15,7 +15,8 @@ def main():
     sha = os.environ['RELEASE_SHA']
     pages = resolve_ci.api(f'repos/{repo}/actions/runs/{run_id}')
     run = pages[0]
-    trusted_push = (Path(run['path']).name == 'package.yml' and run['conclusion'] == 'success')
+    trusted_push = (run['path'] == '.github/workflows/ci.yml'
+                    and run['head_branch'] == 'main' and run['conclusion'] == 'success')
     # A reusable rebuild belongs to this release run, whose publication is not complete yet.
     own_rebuild = (run_id == os.environ['GITHUB_RUN_ID'] and Path(run['path']).name == 'release.yml')
     if (run['head_sha'] != sha or run['head_repository']['full_name'] != repo

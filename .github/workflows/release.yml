@@ -26,7 +26,7 @@ jobs:
   checks:
     needs: validate
     runs-on: ubuntu-24.04
-    timeout-minutes: 65
+    timeout-minutes: 100
     permissions:
       contents: read
       actions: read
@@ -50,7 +50,9 @@ jobs:
   rebuild:
     needs: checks
     if: needs.checks.outputs.rebuild == 'true'
-    uses: ./.github/workflows/package.yml
+    uses: ./.github/workflows/ci.yml
+    with:
+      rebuild: true
   sign:
     needs: [checks, rebuild]
     if: ${{ !cancelled() && needs.checks.result == 'success' && (needs.rebuild.result == 'success' || needs.rebuild.result == 'skipped') }}
