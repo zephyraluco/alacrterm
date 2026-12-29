@@ -61,7 +61,21 @@ fn snapshot(revision: u64, entries: &[SessionEntry], expanded: &[u64], recent: &
 
 impl State {
     fn save(&self, path: &Path) -> io::Result<()> {
-        let _guard = crate::session::ProfileWrite::at(path, self.revision)?;
+        // Only the background writer retries. Never stall the UI or shutdown
+        // indefinitely behind an unrelated instance waiting on a keychain prompt.
+        let start = std::time::Instant::now();
+        let _guard = loop {
+            match crate::session::ProfileWrite::at(path, self.revision) {
+                Ok(guard) => break guard,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && start.elapsed() < std::time::Duration::from_secs(1) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => return Err(error),
+            }
+        };
         foundation::atomic_file::write(
             &path.with_extension("state.json"),
             &serde_json::to_vec(self)?,

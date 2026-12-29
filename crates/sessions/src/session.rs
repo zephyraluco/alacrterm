@@ -370,7 +370,13 @@ fn lock_profiles(path: &Path) -> std::io::Result<std::fs::File> {
         .create(true)
         .truncate(false)
         .open(path.with_extension("lock"))?;
-    file.lock()?;
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "会话文件正在写入，请稍后重试",
+        ),
+        std::fs::TryLockError::Error(error) => error,
+    })?;
     Ok(file)
 }
 
@@ -743,6 +749,45 @@ mod tests {
         delete_entry_passwords, sync_record_password,
     };
     use crate::secret_store::{MemorySecretStore, SecretStore, session_password_account};
+
+    #[test]
+    fn competing_process_cannot_block_or_overwrite_a_profile_edit() {
+        const KEY: &str = "ALACRTERM_TEST_COMPETING_PROFILE";
+        if let Some(path) = std::env::var_os(KEY) {
+            let err = SessionTree::persist_to_path(std::path::Path::new(&path), 0, &[], &[], &[])
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let mut guard = super::ProfileWrite::at(&path, 0).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session::tests::competing_process_cannot_block_or_overwrite_a_profile_edit",
+            ])
+            .env(KEY, &path)
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("competing writer blocked on the profile lock");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!path.exists());
+        assert_eq!(guard.commit(&[], &[], &[]).unwrap(), 1);
+        drop(guard);
+        assert!(SessionTree::persist_to_path(&path, 0, &[], &[], &[]).is_err());
+    }
 
     #[test]
     fn moving_into_later_sibling_adjusts_path_and_rejects_cycles() {
