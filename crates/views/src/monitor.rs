@@ -506,23 +506,21 @@ impl Render for SystemMonitor {
             );
             if self.error.is_some() && self.client.is_some() {
                 bar = bar.child(
-                    h_flex()
-                        .id("monitor-retry")
-                        .h(ui::chrome::STATUS_BAR_ITEM_HEIGHT)
-                        .px(px(2.))
-                        .flex_none()
-                        .items_center()
-                        .child(ui::ui_icon(IconName::Refresh))
-                        .tooltip(|window, cx| Tooltip::new("重新连接系统监控").build(window, cx))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(client) = this.client.clone() {
-                                this.task = None;
-                                this.error = None;
-                                this.history.clear();
-                                this.start_remote(client, cx);
-                                cx.notify();
-                            }
-                        })),
+                    ui::toolbar::tool_button(
+                        "monitor-retry",
+                        IconName::Refresh,
+                        "重新连接系统监控",
+                    )
+                    .h(ui::chrome::STATUS_BAR_ITEM_HEIGHT)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(client) = this.client.clone() {
+                            this.task = None;
+                            this.error = None;
+                            this.history.clear();
+                            this.start_remote(client, cx);
+                            cx.notify();
+                        }
+                    })),
                 );
             }
         }

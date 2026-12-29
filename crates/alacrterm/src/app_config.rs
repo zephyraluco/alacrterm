@@ -402,7 +402,7 @@ fn themes_dir() -> Option<PathBuf> {
         .find(|path| path.is_dir())
 }
 
-pub(crate) const FOLLOW_GPUI_KIT: &str = "跟随 gpui-kit（默认）";
+pub(crate) const FOLLOW_GPUI_KIT: &str = "内置配色（默认）";
 
 /// 主题下拉框候选项 `(值, 显示名)`；空串 = 跟随内置主题。
 pub(crate) fn theme_options(cx: &App, mode: ThemeMode) -> Vec<(SharedString, SharedString)> {

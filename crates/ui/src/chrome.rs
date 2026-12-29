@@ -25,7 +25,7 @@ pub const TAB_WIDTH: Pixels = px(200.);
 const TAB_PADDING_X: Pixels = px(8.);
 const TAB_GAP: Pixels = px(6.);
 /// 关闭按钮槽位（隐藏时占位）。
-const TAB_CLOSE_SLOT: Pixels = px(16.);
+const TAB_CLOSE_SLOT: Pixels = crate::metrics::ICON_SIZE;
 
 /// Shared presentation for terminal and editor tabs; behavior belongs to callers.
 pub fn tab_frame(

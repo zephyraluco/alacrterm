@@ -164,22 +164,20 @@ impl SettingsWindow {
         SettingPage::new("主题")
             .icon(ui::ui_icon(IconName::Moon))
             .group(
-            SettingGroup::new()
-                .item(
-                    SettingItem::new("深色主题", theme_mode_switch())
-                        .description("切换深色 / 浅色界面主题；终端配色在「终端」页单独选择。"),
-                )
-                .item(
-                    SettingItem::new("深色模式配色", theme_dropdown(cx, ThemeMode::Dark))
-                        .description("深色模式下用哪套主题；默认「跟随 gpui-kit」用内置配色。"),
-                )
-                .item(
-                    SettingItem::new("浅色模式配色", theme_dropdown(cx, ThemeMode::Light))
-                        .description(
-                            "同上，作用于浅色模式。主题文件在 themes/global/ 下，改完即刻热重载。",
-                        ),
-                ),
-        )
+                SettingGroup::new()
+                    .item(
+                        SettingItem::new("深色主题", theme_mode_switch())
+                            .description("终端配色可在「终端」中单独设置。"),
+                    )
+                    .item(
+                        SettingItem::new("深色模式配色", theme_dropdown(cx, ThemeMode::Dark))
+                            .description("选择深色模式下使用的配色。"),
+                    )
+                    .item(
+                        SettingItem::new("浅色模式配色", theme_dropdown(cx, ThemeMode::Light))
+                            .description("选择浅色模式下使用的配色。"),
+                    ),
+            )
     }
 
     /// 「终端」页。
@@ -280,6 +278,10 @@ fn number_field(
 
 fn suggestion_group() -> SettingGroup {
     type Read = fn(&views::terminal::SuggestionSettings) -> bool;
+    let manual = format!(
+        "关闭后使用 {} 手动查询。",
+        gpui_kit::component::kbd::Kbd::format(&views::terminal::SUGGESTION_KEY)
+    );
     let fields: &[(&str, &str, Read, &str)] = &[
         (
             "命令建议",
@@ -289,7 +291,7 @@ fn suggestion_group() -> SettingGroup {
         ),
         (
             "自动显示建议",
-            "关闭后使用 Ctrl+Space 手动查询。",
+            manual.as_str(),
             |s| s.automatic,
             "automatic",
         ),
@@ -435,10 +437,10 @@ fn terminal_color_dropdown(cx: &App) -> SettingField<SharedString> {
 /// 渲染参数项：包一层 description。
 fn render_item(
     title: &'static str,
-    description: &'static str,
+    description: &str,
     field: impl AnySettingField + 'static,
 ) -> SettingItem {
-    SettingItem::new(title, field).description(description)
+    SettingItem::new(title, field).description(description.to_owned())
 }
 
 fn cursor_shape_options() -> Vec<(SharedString, SharedString)> {
@@ -482,9 +484,7 @@ impl Render for SettingsWindow {
                     Settings::new("app-settings")
                         .page(self.theme_page(cx))
                         .page(self.terminal_page(cx))
-                        .page(SettingPage::new("更新").group(SettingGroup::new().item(
-                            SettingItem::new("在线更新", update_field(self.app_root.clone())),
-                        ))),
+                        .page(update_page(self.app_root.clone(), cx)),
                 ),
             )
         // 覆盖层由 gpui-kit `Root` 渲染。
@@ -538,34 +538,50 @@ impl AppRoot {
     }
 }
 
-fn update_field(root: WeakEntity<AppRoot>) -> SettingField<SharedString> {
-    SettingField::render(move |_, _, cx| update_controls(root.clone(), cx).into_any_element())
-}
-
-fn update_controls(root: WeakEntity<AppRoot>, cx: &App) -> impl IntoElement {
+fn update_page(root: WeakEntity<AppRoot>, cx: &App) -> SettingPage {
     use crate::updates::{self, Phase};
-    let entity = updates::model(cx);
-    let update = entity.read(cx);
-    let automatic = entity.clone();
-    v_flex()
-        .gap_2()
-        .w_full()
-        .child(format!("当前版本：{}", env!("CARGO_PKG_VERSION")))
-        .child(update.status())
-        .child(
-            Switch::new("update-automatic")
-                .checked(update.automatic)
-                .label("自动检查更新")
-                .on_click(move |enabled, _, cx| {
-                    automatic.update(cx, |update, cx| update.set_automatic(*enabled, cx))
-                }),
-        )
-        .child(
-            Button::new("check-update")
-                .label("检查更新")
-                .disabled(update.busy() || matches!(update.phase, Phase::Disabled))
-                .on_click(move |_, window, cx| {
-                    crate::dialog::update::check(root.clone(), window, cx);
-                }),
+    let model = updates::model(cx);
+    let update = model.read(cx);
+    let disabled = matches!(update.phase, Phase::Disabled);
+    let version = SettingField::<SharedString>::render(|_, _, _| {
+        div()
+            .text_sm()
+            .child(env!("CARGO_PKG_VERSION"))
+            .into_any_element()
+    });
+    let automatic = SettingField::<SharedString>::render(move |options, _, cx| {
+        let model = updates::model(cx);
+        Switch::new("update-automatic")
+            .checked(!disabled && model.read(cx).automatic)
+            .disabled(disabled || options.is_disabled())
+            .with_size(options.size())
+            .on_click(move |enabled, _, cx| {
+                model.update(cx, |update, cx| update.set_automatic(*enabled, cx))
+            })
+            .into_any_element()
+    });
+    let check = SettingField::<SharedString>::render(move |options, _, cx| {
+        let model = updates::model(cx);
+        let update = model.read(cx);
+        let root = root.clone();
+        Button::new("check-update")
+            .label(updates::entry_label(cx))
+            .with_size(options.size())
+            .disabled(!update.entry_enabled() || options.is_disabled())
+            .on_click(move |_, window, cx| {
+                crate::dialog::update::check(root.clone(), window, cx);
+            })
+            .into_any_element()
+    });
+    SettingPage::new("更新")
+        .icon(ui::ui_icon(ui::commands::UPDATE_ICON))
+        .group(
+            SettingGroup::new()
+                .item(SettingItem::new("当前版本", version))
+                .item(
+                    SettingItem::new("自动检查更新", automatic)
+                        .description("启动时检查是否有新版本。"),
+                )
+                .item(SettingItem::new("软件更新", check).description(update.status())),
         )
 }

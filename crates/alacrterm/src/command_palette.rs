@@ -42,7 +42,7 @@ struct CommandEntry {
     id: CommandId,
     title: &'static str,
     keywords: &'static str,
-    shortcut: Option<&'static str>,
+    shortcut: Option<String>,
     icon: IconName,
 }
 
@@ -149,7 +149,7 @@ impl CommandPalette {
                 )
             })
             .unwrap_or_default();
-        self.items = build_items(&self.query, &sessions, context);
+        self.items = filtered_items(&self.query, &sessions, context, Some(cx));
         if self.items.is_empty() {
             self.selected = 0;
         } else if self.selected >= self.items.len() {
@@ -267,30 +267,47 @@ impl CommandPalette {
     }
 
     /// 标题栏中间的 VS Code Command Center 风格搜索入口。
-    pub(crate) fn render_trigger(&self, entity: Entity<Self>, cx: &App) -> AnyElement {
+    pub(crate) fn render_trigger(
+        &self,
+        entity: Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
         let theme = cx.theme();
         let bg = theme.secondary.opacity(0.65);
         let hover_bg = theme.secondary;
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let shortcut = if cfg!(target_os = "macos") {
-            "⌘⇧P"
-        } else {
-            "Ctrl+Shift+P"
-        };
-
-        // 相对整个窗口宽度绝对居中，避免被右侧窗口控制按钮和工具按钮挤偏；
-        // 两侧对称留白在窗口变窄时自动收缩搜索框，防止与左右按钮重叠。
-        let side_guard = if cfg!(target_os = "macos") {
+        // 极窄窗口将搜索入口移向左侧，给更新和窗口按钮留出空间。
+        let width = window.viewport_size().width;
+        let right = if cfg!(target_os = "macos") {
             px(160.)
         } else {
             px(220.)
         };
+        let left = if cfg!(target_os = "macos") {
+            px(90.)
+        } else {
+            px(70.)
+        };
+        let guard = right.min(((width - px(40.)) / 2.).max(left));
+        let available = (width - guard - right).min(px(TRIGGER_MAX_WIDTH));
+        if available < px(36.) {
+            return div().into_any_element();
+        }
+        let prompt = if available >= px(155.) {
+            "搜索会话或命令…"
+        } else {
+            "搜索"
+        };
+        let shortcut = crate::keymap::shortcut(&actions::OpenCommandPalette, cx)
+            .filter(|text| available >= px(165. + text.chars().count() as f32 * 8.));
 
         h_flex()
             .absolute()
             .inset_0()
-            .px(side_guard)
+            .pl(guard)
+            .pr(right)
             .items_center()
             .justify_center()
             .child(
@@ -303,6 +320,12 @@ impl CommandPalette {
                     .child(
                         h_flex()
                             .id("command-center-trigger")
+                            .when(available < px(155.), |trigger| {
+                                trigger.tooltip(|window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new("搜索会话或命令")
+                                        .build(window, cx)
+                                })
+                            })
                             .w_full()
                             .h(px(TRIGGER_HEIGHT))
                             .px_2()
@@ -326,20 +349,24 @@ impl CommandPalette {
                                     .h(px(13.))
                                     .flex_shrink_0(),
                             )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child("搜索会话或命令…"),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_color(muted.opacity(0.75))
-                                    .child(shortcut),
-                            ),
+                            .when(available >= px(76.), |row| {
+                                row.child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(prompt),
+                                )
+                            })
+                            .when_some(shortcut, |row, shortcut| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(muted.opacity(0.75))
+                                        .child(shortcut),
+                                )
+                            }),
                     ),
             )
             .into_any_element()
@@ -380,15 +407,12 @@ impl CommandPalette {
 
         if list_children.is_empty() {
             list_children.push(
-                div()
-                    .px_3()
-                    .py_4()
-                    .flex()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("没有匹配的会话或命令")
-                    .into_any_element(),
+                ui::empty_state::empty_state(
+                    IconName::Search,
+                    "没有匹配的会话或命令",
+                    Some("请尝试其他关键词"),
+                )
+                .into_any_element(),
             );
         }
 
@@ -572,7 +596,7 @@ impl CommandPalette {
                         .text_sm()
                         .child(command.title),
                 )
-                .when_some(command.shortcut, |row, shortcut| {
+                .when_some(command.shortcut.clone(), |row, shortcut| {
                     row.child(
                         div()
                             .flex_none()
@@ -615,22 +639,23 @@ impl PaletteItem {
     }
 }
 
-fn available_commands(context: PaletteContext) -> Vec<CommandEntry> {
-    let mac = cfg!(target_os = "macos");
+fn available_commands(context: PaletteContext, cx: Option<&App>) -> Vec<CommandEntry> {
+    let shortcut =
+        |action: &dyn gpui::Action| cx.and_then(|cx| crate::keymap::shortcut(action, cx));
     let mut commands = vec![
         CommandEntry {
             id: CommandId::NewLocalTerminal,
-            title: "新建本地终端",
+            title: ui::commands::NEW_LOCAL.title,
             keywords: "new local terminal shell tab 新建 本地 终端",
-            shortcut: Some(if mac { "⌘N" } else { "Ctrl+Shift+N" }),
-            icon: IconName::SquareTerminal,
+            shortcut: shortcut(&actions::NewLocalTerminal),
+            icon: ui::commands::NEW_LOCAL.icon,
         },
         CommandEntry {
             id: CommandId::NewSshSession,
-            title: "新建 SSH 会话",
+            title: ui::commands::NEW_SSH.title,
             keywords: "new ssh session connect host remote 新建 远程 连接 会话",
-            shortcut: Some(if mac { "⌘⇧M" } else { "Ctrl+Shift+M" }),
-            icon: IconName::Plus,
+            shortcut: shortcut(&actions::NewSessionDialog),
+            icon: ui::commands::NEW_SSH.icon,
         },
     ];
     if context.remote_active {
@@ -642,7 +667,13 @@ fn available_commands(context: PaletteContext) -> Vec<CommandEntry> {
                 "显示 SFTP 文件管理器"
             },
             keywords: "sftp files file manager sidebar toggle 文件 管理器 隐藏 显示",
-            shortcut: Some(if mac { "⌘⇧G" } else { "Ctrl+Shift+G" }),
+            shortcut: shortcut(&actions::ToggleFilesSidebar).or_else(|| {
+                if context.files_visible {
+                    None
+                } else {
+                    shortcut(&actions::ShowFilesView)
+                }
+            }),
             icon: IconName::Folder,
         });
     }
@@ -651,45 +682,57 @@ fn available_commands(context: PaletteContext) -> Vec<CommandEntry> {
             id: CommandId::SearchTerminal,
             title: "在终端中查找",
             keywords: "search find grep terminal regex 查找 搜索 终端 正则",
-            shortcut: Some(if mac { "⌘F" } else { "Ctrl+Shift+F" }),
+            shortcut: shortcut(&actions::SearchTerminal),
             icon: IconName::Search,
         });
         commands.push(CommandEntry {
             id: CommandId::SplitRight,
             title: "向右分屏",
             keywords: "split right horizontal pane 向右 分屏",
-            shortcut: Some(if mac { "⌘D" } else { "Ctrl+Shift+D" }),
+            shortcut: shortcut(&actions::SplitSessionRight),
             icon: IconName::PanelRightOpen,
         });
         commands.push(CommandEntry {
             id: CommandId::SplitDown,
             title: "向下分屏",
             keywords: "split down vertical pane 向下 分屏",
-            shortcut: Some(if mac { "⌘⇧D" } else { "Ctrl+Shift+S" }),
+            shortcut: shortcut(&actions::SplitSessionDown),
             icon: IconName::PanelBottomOpen,
         });
     }
     commands.push(CommandEntry {
         id: CommandId::OpenSettings,
-        title: "打开设置",
+        title: ui::commands::SETTINGS.title,
         keywords: "settings preferences config theme font 设置 配置 偏好 主题 字体",
-        shortcut: Some(if mac { "⌘," } else { "Ctrl+," }),
-        icon: IconName::Settings,
+        shortcut: shortcut(&actions::OpenSettings),
+        icon: ui::commands::SETTINGS.icon,
     });
-    commands.push(CommandEntry {
-        id: CommandId::CheckUpdates,
-        title: "检查更新",
-        keywords: "update upgrade version release 检查 更新 升级",
-        shortcut: None,
-        icon: IconName::CircleArrowUp,
-    });
+    if cx.is_none_or(|cx| crate::updates::model(cx).read(cx).entry_enabled()) {
+        commands.push(CommandEntry {
+            id: CommandId::CheckUpdates,
+            title: cx.map(crate::updates::entry_label).unwrap_or("检查更新"),
+            keywords: "update upgrade version release 查看更新 检查更新 更新 升级",
+            shortcut: shortcut(&actions::CheckForUpdates),
+            icon: ui::commands::UPDATE_ICON,
+        });
+    }
     commands
 }
 
+#[cfg(test)]
 fn build_items(
+    query: &str,
+    sessions: &[SessionSummary],
+    context: PaletteContext,
+) -> Vec<PaletteItem> {
+    filtered_items(query, sessions, context, None)
+}
+
+fn filtered_items(
     raw_query: &str,
     sessions: &[SessionSummary],
     context: PaletteContext,
+    cx: Option<&App>,
 ) -> Vec<PaletteItem> {
     let trimmed = raw_query.trim_start();
     let (commands_only, query) = match trimmed.strip_prefix('>') {
@@ -719,7 +762,7 @@ fn build_items(
         );
     }
 
-    let commands = available_commands(context);
+    let commands = available_commands(context, cx);
     let mut matched_commands: Vec<(u8, usize, CommandEntry)> = commands
         .into_iter()
         .enumerate()
@@ -770,7 +813,11 @@ fn match_command(command: &CommandEntry, terms: &[String]) -> Option<u8> {
     let haystack = format!(
         "{title} {} {}",
         command.keywords.to_lowercase(),
-        command.shortcut.unwrap_or_default().to_lowercase()
+        command
+            .shortcut
+            .as_deref()
+            .unwrap_or_default()
+            .to_lowercase()
     );
     if !terms.iter().all(|term| haystack.contains(term)) {
         return None;

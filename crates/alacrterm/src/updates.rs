@@ -148,6 +148,14 @@ pub(crate) struct Updates {
 struct GlobalUpdates(Entity<Updates>);
 impl Global for GlobalUpdates {}
 
+pub(crate) fn entry_label(cx: &App) -> &'static str {
+    if model(cx).read(cx).phase.has_update() {
+        "查看更新"
+    } else {
+        "检查更新"
+    }
+}
+
 pub(crate) fn model(cx: &App) -> Entity<Updates> {
     cx.global::<GlobalUpdates>().0.clone()
 }
@@ -262,6 +270,10 @@ pub fn install(cx: &mut App) {
 }
 
 impl Updates {
+    pub(crate) fn entry_enabled(&self) -> bool {
+        !matches!(self.phase, Phase::Disabled) && !self.busy()
+    }
+
     pub(crate) fn busy(&self) -> bool {
         #[cfg(any(target_os = "macos", test))]
         if let Phase::Native(state) = self.phase {
@@ -377,6 +389,7 @@ impl Updates {
         self.poll(cx);
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
+        self.notice.clear();
         self.phase = Phase::Downloading { update, percent: 0 };
         let spawned = std::thread::Builder::new()
             .name("update-download".into())
@@ -548,6 +561,7 @@ impl Updates {
         let Phase::Ready { update, package } = self.phase.clone() else {
             return None;
         };
+        self.notice.clear();
         self.phase = Phase::Preparing {
             update: update.clone(),
             package: package.clone(),
@@ -644,7 +658,7 @@ impl Drop for Updates {
 }
 
 impl gpui::Render for Updates {
-    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         use gpui::{
             InteractiveElement as _, ParentElement as _, Styled as _, prelude::FluentBuilder as _,
         };
@@ -660,8 +674,8 @@ impl gpui::Render for Updates {
                         .ghost()
                         .small()
                         .icon(
-                            ui::ui_icon(ui::IconName::CircleArrowUp)
-                                .text_color(gpui::rgb(0x35d04f)),
+                            ui::ui_icon(ui::commands::UPDATE_ICON)
+                                .text_color(ui::progress::task_color(false, cx)),
                         )
                         .tooltip(format!(
                             "可更新至 {} · {}",
@@ -740,6 +754,24 @@ pub fn attach_sparkle_guard(
 }
 
 #[cfg(test)]
+pub(crate) fn test_release() -> SignedRelease {
+    SignedRelease {
+        release: updater::manifest::Release {
+            version: Version::new(2, 3, 4),
+            notes: String::new(),
+            asset: updater::manifest::Asset {
+                url: "https://example.com/update.deb".into(),
+                size: 5,
+                sha256: "0".repeat(64),
+                kind: updater::manifest::PackageKind::Deb,
+            },
+        },
+        #[cfg(not(target_os = "macos"))]
+        envelope: vec![],
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{Phase, UpdateOffer};
     use semver::Version;
@@ -776,20 +808,7 @@ mod tests {
 
     #[test]
     fn upgrade_version_is_available_for_manual_and_all_package_states() {
-        let update = super::SignedRelease {
-            release: updater::manifest::Release {
-                version: Version::new(2, 3, 4),
-                notes: String::new(),
-                asset: updater::manifest::Asset {
-                    url: "https://example.com/update.deb".into(),
-                    size: 5,
-                    sha256: "0".repeat(64),
-                    kind: updater::manifest::PackageKind::Deb,
-                },
-            },
-            #[cfg(not(target_os = "macos"))]
-            envelope: vec![],
-        };
+        let update = super::test_release();
         for phase in [
             Phase::Available(UpdateOffer::Signed(update.clone())),
             Phase::Downloading {

@@ -1,17 +1,18 @@
-//! 「新建会话」对话框：收集 SSH 连接参数，只往会话列表加一条记录、不开终端。
+//! 「新建 SSH 会话」对话框：收集 SSH 连接参数，只往会话列表加一条记录、不开终端。
 
 use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, Context, Entity, IntoElement, ParentElement as _,
     PathPromptOptions, Styled as _, Window, div, px,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    dialog::{DialogAction, DialogClose, DialogFooter},
+    ActiveTheme as _, WindowExt as _,
+    button::Button,
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     v_flex,
 };
+use std::{cell::Cell, rc::Rc};
+use ui::dialog::{field, field_label};
 
 use crate::AppRoot;
 use crate::sessions::{SessionPath, SessionRecord};
@@ -22,6 +23,7 @@ const DEFAULT_SSH_PORT: u16 = 22;
 #[derive(Clone)]
 pub(crate) struct ConnectionForm {
     host: Entity<InputState>,
+    touched: Rc<[Cell<bool>; 3]>,
     port: Entity<InputState>,
     name: Entity<InputState>,
     user: Entity<InputState>,
@@ -42,7 +44,20 @@ impl ConnectionForm {
             InputState::new(window, cx).placeholder("可选，留空自动尝试 ssh-agent 与 ~/.ssh")
         });
 
+        let touched = Rc::new([Cell::new(false), Cell::new(false), Cell::new(false)]);
+        for (index, input) in [&host, &name, &user].into_iter().enumerate() {
+            let fields = touched.clone();
+            cx.subscribe(input, move |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::Change)
+                    && !fields[index].replace(true)
+                {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         Self {
+            touched,
             host,
             port,
             name,
@@ -111,17 +126,29 @@ impl ConnectionForm {
         })
     }
 
+    fn required_error(
+        &self,
+        index: usize,
+        input: &Entity<InputState>,
+        message: &'static str,
+        cx: &App,
+    ) -> Option<gpui::Div> {
+        (self.touched[index].get() && self.trimmed(input, cx).is_empty())
+            .then(|| field_error(message, cx))
+    }
+
     fn render_fields(&self, cx: &mut App) -> AnyElement {
         let host_port_row = h_flex()
             .gap_3()
-            .items_end()
+            .items_start()
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .gap_1()
-                    .child(field_label("IP 地址", cx))
-                    .child(Input::new(&self.host)),
+                    .child(field_label("主机地址", cx))
+                    .child(Input::new(&self.host))
+                    .children(self.required_error(0, &self.host, "请输入主机地址", cx)),
             )
             .child(
                 v_flex()
@@ -129,7 +156,12 @@ impl ConnectionForm {
                     .flex_shrink_0()
                     .gap_1()
                     .child(field_label("端口", cx))
-                    .child(Input::new(&self.port)),
+                    .child(Input::new(&self.port))
+                    .children(
+                        self.port(cx)
+                            .is_none()
+                            .then(|| field_error("范围 1–65535", cx)),
+                    ),
             );
 
         let key_file_input = self.key_file.clone();
@@ -173,8 +205,20 @@ impl ConnectionForm {
         v_flex()
             .gap_3()
             .child(host_port_row)
-            .child(field("名称", &self.name, cx))
-            .child(field("用户名", &self.user, cx))
+            .child(field("名称", &self.name, cx).children(self.required_error(
+                1,
+                &self.name,
+                "请输入会话名称",
+                cx,
+            )))
+            .child(
+                field("用户名", &self.user, cx).children(self.required_error(
+                    2,
+                    &self.user,
+                    "请输入用户名",
+                    cx,
+                )),
+            )
             .child(field(
                 if self.password_unavailable {
                     "密码（未能读取，留空保留原密码）"
@@ -185,47 +229,19 @@ impl ConnectionForm {
                 cx,
             ))
             .child(key_file_row)
-            .child(field_hint(self, cx))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("密码保存在系统密钥链中。可使用 SSH 密钥或连接时交互认证。"),
+            )
             .into_any_element()
     }
 }
 
-/// 表单下方的说明行。
-fn field_hint(form: &ConnectionForm, cx: &App) -> AnyElement {
-    let (text, color) = if !form.is_valid(cx) {
-        if form.port(cx).is_none() {
-            ("端口必须是 1~65535 之间的数字", cx.theme().danger)
-        } else {
-            ("IP、名称、用户名不能为空", cx.theme().danger)
-        }
-    } else {
-        (
-            "密码将保存在系统密钥链中；留空则使用 SSH 密钥或连接时交互认证",
-            cx.theme().muted_foreground,
-        )
-    };
-    div()
-        .text_xs()
-        .text_color(color)
-        .child(text)
-        .into_any_element()
-}
-
-fn field(label: &'static str, input: &Entity<InputState>, cx: &App) -> AnyElement {
-    v_flex()
-        .gap_1()
-        .child(field_label(label, cx))
-        .child(Input::new(input))
-        .into_any_element()
-}
-
-/// 字段标题。
-fn field_label(text: &'static str, cx: &App) -> AnyElement {
-    div()
-        .text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
-        .into_any_element()
+/// 只在对应字段下方提示错误。
+fn field_error(message: &'static str, cx: &App) -> gpui::Div {
+    div().text_xs().text_color(cx.theme().danger).child(message)
 }
 
 impl AppRoot {
@@ -245,20 +261,9 @@ impl AppRoot {
             let form_for_ok = form.clone();
             let sessions_for_ok = sessions.clone();
             dialog
-                .title("编辑会话")
+                .title("编辑 SSH 会话")
                 .w(px(420.))
-                .footer(
-                    DialogFooter::new()
-                        .child(DialogClose::new().child(Button::new("cancel").label("取消")))
-                        .child(
-                            DialogAction::new().child(
-                                Button::new("confirm")
-                                    .label("保存")
-                                    .primary()
-                                    .disabled(!form.is_valid(cx)),
-                            ),
-                        ),
-                )
+                .footer(ui::dialog::footer(Some("取消"), "保存", form.is_valid(cx)))
                 .on_ok(move |_, _, cx| {
                     let Some(record) = form_for_ok.build(cx) else {
                         return false;
@@ -271,7 +276,7 @@ impl AppRoot {
         });
     }
 
-    /// 弹出「新建会话」对话框。
+    /// 弹出「新建 SSH 会话」对话框。
     pub(crate) fn open_new_session_dialog(
         &mut self,
         folder: Option<SessionPath>,
@@ -287,19 +292,10 @@ impl AppRoot {
             let folder_for_ok = folder.clone();
             let valid = form.is_valid(cx);
 
-            let footer = DialogFooter::new()
-                .child(DialogClose::new().child(Button::new("cancel").label("取消")))
-                .child(
-                    DialogAction::new().child(
-                        Button::new("confirm")
-                            .label("添加")
-                            .primary()
-                            .disabled(!valid),
-                    ),
-                );
+            let footer = ui::dialog::footer(Some("取消"), "创建", valid);
 
             dialog
-                .title("新建会话")
+                .title(ui::commands::NEW_SSH.title)
                 .w(px(420.))
                 .footer(footer)
                 .on_ok(move |_, _, cx| {

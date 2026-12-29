@@ -499,15 +499,15 @@ impl AppRoot {
                         let update_root = root.clone();
 
                         menu.item(
-                            PopupMenuItem::new("新建本地终端")
-                                .icon(ui::ui_icon(ui::IconName::SquareTerminal))
+                            PopupMenuItem::new(ui::commands::NEW_LOCAL.title)
+                                .icon(ui::ui_icon(ui::commands::NEW_LOCAL.icon))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(actions::NewLocalTerminal), cx);
                                 }),
                         )
                         .item(
-                            PopupMenuItem::new("新建 SSH 会话")
-                                .icon(ui::ui_icon(ui::IconName::Plus))
+                            PopupMenuItem::new(ui::commands::NEW_SSH.title)
+                                .icon(ui::ui_icon(ui::commands::NEW_SSH.icon))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(actions::NewSessionDialog), cx);
                                 }),
@@ -528,15 +528,16 @@ impl AppRoot {
                         )
                         .separator()
                         .item(
-                            PopupMenuItem::new("设置")
-                                .icon(ui::ui_icon(ui::IconName::Settings))
+                            PopupMenuItem::new(ui::commands::SETTINGS.title)
+                                .icon(ui::ui_icon(ui::commands::SETTINGS.icon))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(actions::OpenSettings), cx);
                                 }),
                         )
                         .item(
-                            PopupMenuItem::new("检查更新")
-                                .icon(ui::ui_icon(ui::IconName::CircleArrowUp))
+                            PopupMenuItem::new(updates::entry_label(cx))
+                                .disabled(!updates::model(cx).read(cx).entry_enabled())
+                                .icon(ui::ui_icon(ui::commands::UPDATE_ICON))
                                 .on_click(move |_, window, cx| {
                                     dialog::update::check(update_root.clone(), window, cx);
                                 }),
@@ -653,11 +654,11 @@ impl Render for AppRoot {
                                     .child(self.wayx_button(cx)),
                             ),
                     )
-                    .child(
-                        self.command_palette
-                            .read(cx)
-                            .render_trigger(self.command_palette.clone(), cx),
-                    ),
+                    .child(self.command_palette.read(cx).render_trigger(
+                        self.command_palette.clone(),
+                        window,
+                        cx,
+                    )),
             )
             .child(
                 div()

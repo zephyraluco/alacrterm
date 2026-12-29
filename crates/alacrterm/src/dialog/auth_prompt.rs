@@ -5,10 +5,7 @@ use gpui::{
     ParentElement as _, Styled as _, WeakEntity, Window, div, px,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    dialog::{DialogAction, DialogClose, DialogFooter},
-    h_flex,
+    ActiveTheme as _, WindowExt as _, h_flex,
     input::{Input, InputState},
     v_flex,
 };
@@ -87,11 +84,7 @@ impl AppRoot {
                 inputs.iter().map(|(_, input)| input.clone()).collect();
             let body = auth_prompt_body(&prompt, &inputs, cx);
 
-            let footer = DialogFooter::new()
-                .child(DialogClose::new().child(Button::new("auth-cancel").label("取消")))
-                .child(
-                    DialogAction::new().child(Button::new("auth-submit").label("确认").primary()),
-                );
+            let footer = ui::dialog::footer(Some("取消"), "确认", true);
 
             dialog
                 .title(title.clone())
@@ -169,7 +162,7 @@ fn auth_prompt_body(
         content = content.child(
             v_flex()
                 .gap_1()
-                .child(div().text_sm().text_color(muted).child(label.clone()))
+                .child(ui::dialog::field_label(label.clone(), cx))
                 .child(Input::new(input)),
         );
     }

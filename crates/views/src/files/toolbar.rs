@@ -3,12 +3,12 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, App, AsyncApp, Context, Entity, ExternalPaths, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, SharedString, Styled as _, Window, div, px,
+    AnyElement, App, AsyncApp, Context, Entity, ExternalPaths, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, SharedString, Styled as _, Window, div,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Placement, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, Disableable as _,
+    button::Button,
     h_flex,
     menu::{ContextMenuExt as _, PopupMenuItem},
     v_flex,
@@ -234,9 +234,9 @@ fn files_toolbar(files: Entity<FilesState>, cx: &mut Context<FileManagerPanel>) 
         .items_center()
         .gap_0p5()
         .children([up, download, upload, refresh])
-        .child(separator(&cx.theme().border))
+        .child(ui::toolbar::separator(cx))
         .children([new_dir, new_file])
-        .child(separator(&cx.theme().border))
+        .child(ui::toolbar::separator(cx))
         .child(rename)
         .into_any_element()
 }
@@ -252,25 +252,9 @@ fn tool_button(
     enabled: bool,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Button {
-    Button::new(id)
-        .ghost()
-        .xsmall()
-        .icon(ui::ui_icon(icon))
-        .tooltip(tooltip)
-        .tooltip_placement(Placement::Top)
+    ui::toolbar::tool_button(id, icon, tooltip)
         .disabled(!enabled)
         .on_click(move |_, window, cx| on_click(window, cx))
-}
-
-/// 工具栏和状态栏中划分按钮区域的细竖线。
-fn separator(color: &Hsla) -> AnyElement {
-    div()
-        .flex_none()
-        .w(px(1.))
-        .h(px(14.))
-        .mx_1()
-        .bg(*color)
-        .into_any_element()
 }
 
 /// 「文件管理器」面板:挂上传 / 刷新的右键菜单 + **拖入即上传**。

@@ -9,6 +9,11 @@
 //! - IME 组合文本状态
 //! - 高性能网格渲染（批量文本 / 背景矩形 / 块字符 / 光标 / 高亮）
 
+/// 在终端按键处理阶段匹配，避免在补全不可用时截获发往 PTY 的输入。
+pub static SUGGESTION_KEY: std::sync::LazyLock<gpui::Keystroke> = std::sync::LazyLock::new(|| {
+    gpui::Keystroke::parse("ctrl-space").expect("valid completion key")
+});
+
 mod completion_bridge;
 mod contrast;
 pub mod model;
@@ -614,8 +619,8 @@ impl TerminalView {
             self.completion.invalidate_input();
         }
         if allowed
-            && key == "space"
-            && control
+            && key == SUGGESTION_KEY.key
+            && control == SUGGESTION_KEY.modifiers.control
             && !e.keystroke.modifiers.alt
             && !e.keystroke.modifiers.platform
         {

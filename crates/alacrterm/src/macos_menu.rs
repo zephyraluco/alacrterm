@@ -35,10 +35,17 @@ actions!(
 pub(crate) struct MenuState {
     pub(crate) remote_active: bool,
     pub(crate) files_visible: bool,
+    has_update: bool,
+    update_disabled: bool,
 }
 
 /// 构造 macOS 系统顶部栏菜单结构。
 pub(crate) fn build_menus(state: MenuState) -> Vec<Menu> {
+    let update_label = if state.has_update {
+        "查看更新…"
+    } else {
+        "检查更新…"
+    };
     let files_item = if state.remote_active {
         let label = if state.files_visible {
             "隐藏 SFTP 文件管理器"
@@ -52,7 +59,11 @@ pub(crate) fn build_menus(state: MenuState) -> Vec<Menu> {
 
     vec![
         Menu::new("Alacrterm").items([
-            MenuItem::action("检查更新…", app_actions::CheckForUpdates),
+            if state.update_disabled {
+                MenuItem::action(update_label, UnavailableMenuAction).disabled(true)
+            } else {
+                MenuItem::action(update_label, app_actions::CheckForUpdates)
+            },
             MenuItem::separator(),
             MenuItem::action("设置…", app_actions::OpenSettings),
             MenuItem::separator(),
@@ -65,8 +76,8 @@ pub(crate) fn build_menus(state: MenuState) -> Vec<Menu> {
             MenuItem::action("退出 Alacrterm", Quit),
         ]),
         Menu::new("文件").items([
-            MenuItem::action("新建本地终端", app_actions::NewLocalTerminal),
-            MenuItem::action("新建 SSH 会话", app_actions::NewSessionDialog),
+            MenuItem::action(ui::commands::NEW_LOCAL.title, app_actions::NewLocalTerminal),
+            MenuItem::action(ui::commands::NEW_SSH.title, app_actions::NewSessionDialog),
             MenuItem::separator(),
             MenuItem::action("向右分屏", app_actions::SplitSessionRight),
             MenuItem::action("向下分屏", app_actions::SplitSessionDown),
@@ -105,6 +116,8 @@ impl AppRoot {
         MenuState {
             remote_active: self.right_sidebar.read(cx).files_view_available(cx),
             files_visible: self.is_files_sidebar_visible(cx),
+            has_update: crate::updates::model(cx).read(cx).phase.has_update(),
+            update_disabled: !crate::updates::model(cx).read(cx).entry_enabled(),
         }
     }
 
@@ -113,12 +126,16 @@ impl AppRoot {
     /// 必须在 [`crate::keymap::install`] 之后调用，以便菜单项自动附带 keymap 中的快捷键提示。
     pub fn install_macos_menus(&mut self, cx: &mut Context<Self>) {
         install_system_actions_and_bindings(cx);
+        cx.observe(&crate::updates::model(cx), |root, _, cx| {
+            root.sync_macos_menus(cx)
+        })
+        .detach();
         let state = self.current_macos_menu_state(cx);
         self.macos_menu_state = Some(state);
         cx.set_menus(build_menus(state));
     }
 
-    /// 侧栏可用性或显示状态变化时同步 macOS 顶部菜单栏。
+    /// 更新状态或侧栏状态变化时同步 macOS 顶部菜单栏。
     pub(crate) fn sync_macos_menus(&mut self, cx: &mut Context<Self>) {
         let Some(previous) = self.macos_menu_state else {
             return;
@@ -159,6 +176,22 @@ mod tests {
 
     #[test]
     fn macos_menu_bar_contains_all_app_menu_entries() {
+        let unavailable = build_menus(MenuState {
+            update_disabled: true,
+            ..Default::default()
+        });
+        assert!(
+            find_action_item(&unavailable, "Alacrterm", "检查更新…")
+                .unwrap()
+                .1
+        );
+        let available = build_menus(MenuState {
+            has_update: true,
+            ..Default::default()
+        });
+        let (view, disabled) = find_action_item(&available, "Alacrterm", "查看更新…").unwrap();
+        assert_eq!(view.name(), CheckForUpdates.name());
+        assert!(!disabled);
         let menus = build_menus(MenuState::default());
         let names: Vec<&str> = menus.iter().map(|menu| menu.name.as_ref()).collect();
         assert_eq!(names, vec!["Alacrterm", "文件", "视图"]);
@@ -189,6 +222,7 @@ mod tests {
         let menus = build_menus(MenuState {
             remote_active: false,
             files_visible: false,
+            ..Default::default()
         });
 
         let (action, disabled) = find_action_item(&menus, "视图", "显示 SFTP 文件管理器")
@@ -202,6 +236,7 @@ mod tests {
         let hidden = build_menus(MenuState {
             remote_active: true,
             files_visible: false,
+            ..Default::default()
         });
         let (action, disabled) = find_action_item(&hidden, "视图", "显示 SFTP 文件管理器")
             .expect("missing show SFTP item");
@@ -211,6 +246,7 @@ mod tests {
         let shown = build_menus(MenuState {
             remote_active: true,
             files_visible: true,
+            ..Default::default()
         });
         let (action, disabled) = find_action_item(&shown, "视图", "隐藏 SFTP 文件管理器")
             .expect("missing hide SFTP item");

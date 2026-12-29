@@ -35,86 +35,59 @@ impl EditorWindow {
         if let Some(text) = text {
             bar = bar
                 .child(
-                    Button::new("preview-save")
-                        .ghost()
-                        .xsmall()
-                        .icon(ui::ui_icon(IconName::Save))
-                        .tooltip("保存到远端 (Ctrl+S)")
+                    ui::toolbar::tool_button("preview-save", IconName::Save, "保存到远端")
+                        .tooltip_with_action("保存到远端", &SavePreviewFile, Some("Preview"))
                         .disabled(text.is_saving() || !text.is_dirty())
                         .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
                 )
                 .child(
-                    Button::new("preview-close")
-                        .ghost()
-                        .xsmall()
-                        .icon(ui::ui_icon(IconName::WindowClose))
-                        .tooltip("关闭标签 (Ctrl+W)")
+                    ui::toolbar::tool_button("preview-close", IconName::WindowClose, "关闭标签")
+                        .tooltip_with_action("关闭标签", &ClosePreviewWindow, Some("Preview"))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.request_close_self(window, cx)),
                         ),
                 )
-                .child(toolbar_separator(cx))
-                .child(action_button(
-                    "preview-undo",
-                    IconName::Undo2,
-                    "撤销 (Ctrl+Z)",
-                    Undo,
-                ))
-                .child(action_button(
-                    "preview-redo",
-                    IconName::Redo2,
-                    "重做 (Ctrl+Y)",
-                    Redo,
-                ))
-                .child(toolbar_separator(cx))
+                .child(ui::toolbar::separator(cx))
+                .child(action_button("preview-undo", IconName::Undo2, "撤销", Undo))
+                .child(action_button("preview-redo", IconName::Redo2, "重做", Redo))
+                .child(ui::toolbar::separator(cx))
                 .child(action_button(
                     "preview-cut",
                     IconName::Scissors,
-                    "剪切 (Ctrl+X)",
+                    "剪切",
                     Cut,
                 ))
-                .child(action_button(
-                    "preview-copy",
-                    IconName::Copy,
-                    "复制 (Ctrl+C)",
-                    Copy,
-                ))
+                .child(action_button("preview-copy", IconName::Copy, "复制", Copy))
                 .child(action_button(
                     "preview-paste",
                     IconName::ClipboardPaste,
-                    "粘贴 (Ctrl+V)",
+                    "粘贴",
                     Paste,
                 ))
-                .child(toolbar_separator(cx))
+                .child(ui::toolbar::separator(cx))
                 .child(action_button(
                     "preview-find",
                     IconName::Search,
-                    "查找 (Ctrl+F)",
+                    "查找",
                     Search,
                 ))
                 .child(action_button(
                     "preview-replace",
                     IconName::Replace,
-                    "替换 (Ctrl+H)",
+                    "替换",
                     Replace,
                 ))
                 .child(
-                    Button::new("preview-goto-line")
-                        .ghost()
-                        .xsmall()
-                        .icon(ui::ui_icon(IconName::Hash))
-                        .tooltip("跳转到行")
+                    ui::toolbar::tool_button("preview-goto-line", IconName::Hash, "跳转到行")
+                        .tooltip_with_action("跳转到行", &GotoPreviewLine, Some("Preview"))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.open_goto_line(window, cx)),
                         ),
                 )
-                .child(toolbar_separator(cx))
+                .child(ui::toolbar::separator(cx))
                 .child(
-                    Button::new("preview-soft-wrap")
-                        .ghost()
-                        .xsmall()
-                        .icon(ui::ui_icon(IconName::TextWrap))
-                        .tooltip("自动换行")
+                    ui::toolbar::tool_button("preview-soft-wrap", IconName::TextWrap, "自动换行")
+                        .tooltip_with_action("自动换行", &TogglePreviewWordWrap, Some("Preview"))
                         .selected(text.soft_wrap)
                         .on_click(
                             cx.listener(|this, _, window, cx| this.toggle_soft_wrap(window, cx)),
@@ -142,7 +115,7 @@ impl EditorWindow {
             let description = format!("{}:{}", tab.request.host, tab.request.remote_path);
             let close = if ix == self.active || self.hovered_tab == Some(id) {
                 tab_close_button(("preview-tab-close", id.0 as usize))
-                    .tooltip("关闭标签 (Ctrl+W)")
+                    .tooltip_with_action("关闭标签", &ClosePreviewWindow, Some("Preview"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         if let Some(ix) = this.tabs.iter().position(|tab| tab.id == id) {

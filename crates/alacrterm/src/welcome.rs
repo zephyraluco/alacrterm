@@ -9,23 +9,16 @@ use gpui_kit::base::h_flex;
 use gpui_kit::component::{ActiveTheme as _, IconNamed as _, v_flex};
 
 use crate::AppRoot;
-use crate::actions::NewLocalTerminal;
+use crate::actions::{NewLocalTerminal, NewSessionDialog, OpenSettings};
 use ui::IconName;
 use views::sessions::SessionSummary;
 
 const WELCOME_CONTENT_WIDTH: Pixels = px(420.);
 const LOGO_BOX_SIZE: Pixels = px(52.);
-const LOGO_ICON_SIZE: Pixels = px(16.);
-const ACTION_ROW_HEIGHT: Pixels = px(26.);
-const ACTION_ICON_SIZE: Pixels = px(16.);
+const LOGO_ICON_SIZE: Pixels = ui::metrics::ICON_SIZE;
+const ACTION_ROW_HEIGHT: Pixels = ui::metrics::ROW_HEIGHT;
+const ACTION_ICON_SIZE: Pixels = ui::metrics::ICON_SIZE;
 const WELCOME_RECENT_LIMIT: usize = 5;
-/// 「新建终端」的快捷键提示（与 `assets/keymaps/default-*.json` 里的绑定一致）。
-const NEW_TERMINAL_SHORTCUT: &str = if cfg!(target_os = "macos") {
-    "⌘ ⇧ N"
-} else {
-    "Ctrl Shift N"
-};
-
 impl AppRoot {
     pub(crate) fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
         let background = cx.theme().background;
@@ -41,12 +34,16 @@ impl AppRoot {
         v_flex()
             .size_full()
             .items_center()
-            .justify_center()
+            .id("welcome-scroll")
+            .overflow_y_scroll()
+            .py_4()
             .px(px(24.))
             .bg(background)
             .child(
                 v_flex()
                     .w_full()
+                    .flex_shrink_0()
+                    .my_auto()
                     .max_w(WELCOME_CONTENT_WIDTH)
                     .gap(px(22.))
                     .child(
@@ -61,7 +58,7 @@ impl AppRoot {
                                     .bg(muted)
                                     .child(
                                         svg()
-                                            .path(IconName::SquareTerminal.path())
+                                            .path(ui::commands::NEW_LOCAL.icon.path())
                                             .w(LOGO_ICON_SIZE)
                                             .h(LOGO_ICON_SIZE)
                                             .text_color(foreground),
@@ -74,14 +71,13 @@ impl AppRoot {
                                         div()
                                             .text_xl()
                                             .text_color(foreground)
-                                            .child("Welcome back to Alacrterm"),
+                                            .child("欢迎使用 Alacrterm"),
                                     )
                                     .child(
                                         div()
                                             .text_sm()
-                                            .italic()
                                             .text_color(muted_foreground)
-                                            .child("The terminal for what's next"),
+                                            .child("打开本地终端，或连接远程主机。"),
                                     ),
                             ),
                     )
@@ -92,7 +88,7 @@ impl AppRoot {
                                 div()
                                     .text_xs()
                                     .text_color(muted_foreground)
-                                    .child("GET STARTED"),
+                                    .child("快速开始"),
                             )
                             .child(div().h(px(1.)).w_full().bg(border))
                             .child(
@@ -100,19 +96,29 @@ impl AppRoot {
                                     .gap(px(2.))
                                     .child(self.welcome_action(
                                         "welcome-new-terminal",
-                                        IconName::Plus,
-                                        "新建终端",
-                                        Some(NEW_TERMINAL_SHORTCUT),
+                                        ui::commands::NEW_LOCAL.icon,
+                                        ui::commands::NEW_LOCAL.title,
+                                        crate::keymap::shortcut(&NewLocalTerminal, cx),
                                         cx,
                                         |_, window, cx| {
                                             window.dispatch_action(Box::new(NewLocalTerminal), cx)
                                         },
                                     ))
                                     .child(self.welcome_action(
+                                        "welcome-new-ssh",
+                                        ui::commands::NEW_SSH.icon,
+                                        ui::commands::NEW_SSH.title,
+                                        crate::keymap::shortcut(&NewSessionDialog, cx),
+                                        cx,
+                                        |_, window, cx| {
+                                            window.dispatch_action(Box::new(NewSessionDialog), cx)
+                                        },
+                                    ))
+                                    .child(self.welcome_action(
                                         "welcome-open-settings",
-                                        IconName::Settings,
-                                        "打开设置",
-                                        None,
+                                        ui::commands::SETTINGS.icon,
+                                        ui::commands::SETTINGS.title,
+                                        crate::keymap::shortcut(&OpenSettings, cx),
                                         cx,
                                         |this, window, cx| this.open_settings_window(window, cx),
                                     )),
@@ -139,7 +145,7 @@ impl AppRoot {
                     .items_center()
                     .text_xs()
                     .text_color(muted_foreground)
-                    .child("暂无最近打开的远程连接"),
+                    .child("暂无最近会话"),
             )
         } else {
             v_flex().gap(px(2.)).children(
@@ -151,7 +157,12 @@ impl AppRoot {
 
         v_flex()
             .gap(px(8.))
-            .child(div().text_xs().text_color(muted_foreground).child("RECENT"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted_foreground)
+                    .child("最近会话"),
+            )
             .child(div().h(px(1.)).w_full().bg(border))
             .child(list)
             .into_any_element()
@@ -214,10 +225,24 @@ impl AppRoot {
             )
             .child(
                 div()
-                    .flex_none()
+                    .min_w_0()
+                    .max_w(gpui::relative(0.42))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_xs()
                     .text_color(muted_foreground)
                     .child(endpoint),
+            )
+            .child(
+                ui::toolbar::tool_button("edit-recent", IconName::Settings2, "编辑 SSH 会话")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        let path = this.sessions.read(cx).path_by_id(id);
+                        if let Some(path) = path {
+                            this.open_edit_session_dialog(&path, window, cx);
+                        }
+                    })),
             )
             .into_any_element()
     }
@@ -228,7 +253,7 @@ impl AppRoot {
         id: &'static str,
         icon: IconName,
         label: &'static str,
-        shortcut: Option<&'static str>,
+        shortcut: Option<String>,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {

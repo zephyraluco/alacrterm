@@ -5,17 +5,8 @@
 
 use std::rc::Rc;
 
-use gpui::{
-    AnyElement, App, AppContext as _, Entity, IntoElement, ParentElement as _, Styled as _, Window,
-    div, px,
-};
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    dialog::{DialogAction, DialogClose, DialogFooter},
-    input::{Input, InputState},
-    v_flex,
-};
+use gpui::{App, AppContext as _, ParentElement as _, Window, px};
+use gpui_kit::component::{WindowExt as _, input::InputState};
 
 /// 弹一个「输入名字」的对话框。
 ///
@@ -40,16 +31,7 @@ pub(in crate::files) fn open_name_dialog(
 
     window.open_dialog(cx, move |dialog, _window, cx| {
         let valid = !input.read(cx).value().trim().is_empty();
-        let footer = DialogFooter::new()
-            .child(DialogClose::new().child(Button::new("name-cancel").label("取消")))
-            .child(
-                DialogAction::new().child(
-                    Button::new("name-confirm")
-                        .label(confirm)
-                        .primary()
-                        .disabled(!valid),
-                ),
-            );
+        let footer = ui::dialog::footer(Some("取消"), confirm, valid);
 
         let on_ok = on_ok.clone();
         let input_for_ok = input.clone();
@@ -65,20 +47,6 @@ pub(in crate::files) fn open_name_dialog(
                 on_ok(name, cx);
                 true
             })
-            .child(field(&input, cx))
+            .child(ui::dialog::field("名称", &input, cx))
     });
-}
-
-/// 对话框唯一的字段。
-fn field(input: &Entity<InputState>, cx: &App) -> AnyElement {
-    v_flex()
-        .gap_1()
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("名称"),
-        )
-        .child(Input::new(input))
-        .into_any_element()
 }

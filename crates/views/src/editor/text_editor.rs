@@ -4,9 +4,8 @@ use super::{Body, EditorTab, EditorWindow};
 use gpui::{App, AppContext as _, Context, Entity, Subscription, Window};
 use gpui::{ParentElement as _, px};
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    dialog::{DialogAction, DialogClose, DialogFooter},
+    WindowExt as _,
+    button::Button,
     input::{EditorState, Input, InputEvent, InputState, Position, Rope, RopeExt as _},
 };
 use ui::IconName;
@@ -195,11 +194,8 @@ pub(super) fn action_button(
     tooltip: &'static str,
     action: impl gpui::Action + Clone + 'static,
 ) -> Button {
-    Button::new(id)
-        .ghost()
-        .xsmall()
-        .icon(ui::ui_icon(icon))
-        .tooltip(tooltip)
+    ui::toolbar::tool_button(id, icon, tooltip)
+        .tooltip_with_action(tooltip, &action, None)
         .on_click(move |_, window, cx| window.dispatch_action(Box::new(action.clone()), cx))
 }
 
@@ -220,22 +216,9 @@ pub(super) fn open_goto_line_dialog(
         let entered = input.clone();
         let target = editor.clone();
         dialog
-            .title("跳转行")
+            .title("跳转到行")
             .w(px(320.))
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        DialogClose::new().child(Button::new("preview-goto-cancel").label("取消")),
-                    )
-                    .child(
-                        DialogAction::new().child(
-                            Button::new("preview-goto-confirm")
-                                .label("跳转")
-                                .primary()
-                                .disabled(!valid),
-                        ),
-                    ),
-            )
+            .footer(ui::dialog::footer(Some("取消"), "跳转", valid))
             .on_ok(move |_, window, cx| {
                 let line = entered.read(cx).value();
                 goto_line(&target, &line, window, cx);
