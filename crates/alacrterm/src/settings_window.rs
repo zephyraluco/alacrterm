@@ -550,7 +550,8 @@ fn update_controls(root: WeakEntity<AppRoot>, cx: &App) -> impl IntoElement {
     v_flex()
         .gap_2()
         .w_full()
-        .child(crate::dialog::update::summary(update, cx))
+        .child(format!("当前版本：{}", env!("CARGO_PKG_VERSION")))
+        .child(update.status())
         .child(
             Switch::new("update-automatic")
                 .checked(update.automatic)
@@ -561,11 +562,7 @@ fn update_controls(root: WeakEntity<AppRoot>, cx: &App) -> impl IntoElement {
         )
         .child(
             Button::new("check-update")
-                .label(if update.phase.has_update() {
-                    "查看更新"
-                } else {
-                    "检查更新"
-                })
+                .label("检查更新")
                 .disabled(update.busy() || matches!(update.phase, Phase::Disabled))
                 .on_click(move |_, window, cx| {
                     crate::dialog::update::check(root.clone(), window, cx);
