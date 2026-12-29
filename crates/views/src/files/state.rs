@@ -22,8 +22,7 @@
 //!
 //! ## 传输进度
 //!
-//! 应用级 [`TransferManager`] 持有传输任务。标题栏汇总下载进度，上传和删除
-//! 以 [`FilesItem::Transfer`] 显示在路径框下方。完成后只刷新来源会话的目录。
+//! 应用级 [`TransferManager`] 持有传输任务。标题栏分组显示传输和删除进度。完成后只刷新来源会话的目录。
 //! 切换或关闭终端不会丢掉在途任务;关闭主窗口时会等待这些任务完成或取消收尾。
 //! 预览窗口的文本保存另有关闭保护,尚未纳入同一个退出协调器。
 //!
@@ -1060,7 +1059,7 @@ impl FilesState {
         });
     }
 
-    /// 传完了(或被取消 / 失败):由管理器收掉任务行,这里执行相应的 UI 动作。
+    /// 传完了(或被取消 / 失败):由管理器移除任务,这里执行相应的 UI 动作。
     ///
     /// ⚠️ **成功不推通知**:进度行消失 + 列表重读一遍就是反馈(传上去的文件会自己出现在树里),
     /// 弹 toast 只会盖住用户正在看的东西。失败必须说 —— 不说用户不知道要重试。
@@ -1109,25 +1108,14 @@ impl FilesState {
 
     /// 侧边栏虚拟列表的全部内容项。
     pub(super) fn sidebar_items(&mut self, cx: &mut Context<Self>) -> Vec<FilesItem> {
-        let manager = self.transfers.read(cx);
-        let transfers = manager.transfers();
-        if transfers.is_empty()
-            && self.error.is_none()
+        if self.error.is_none()
             && (self.root.is_none() || self.entries.is_none() || !self.path_input_visible(cx))
         {
             return Vec::new();
         }
-
         let rows = self.rows();
-        let mut items = Vec::with_capacity(rows.len() + transfers.len() + 2);
-        // 下载进度由标题栏显示，上传和删除保留任务行。
+        let mut items = Vec::with_capacity(rows.len() + 2);
         let state = cx.entity().downgrade();
-        items.extend(transfers.iter().filter(|t| !t.is_download).map(|transfer| {
-            FilesItem::Transfer {
-                state: state.clone(),
-                id: transfer.id,
-            }
-        }));
         if self.target_fs != self.fs {
             return items;
         }

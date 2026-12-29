@@ -3,7 +3,7 @@ use crate::{CancelToken, SshFs, TransferProgress};
 
 #[derive(Clone)]
 pub struct TransferState {
-    pub is_download: bool,
+    pub is_removal: bool,
     pub id: u64,
     pub source: SshFs,
     pub cancelling: bool,
@@ -83,7 +83,7 @@ impl TransferBook {
         source: SshFs,
         label: String,
         cancel: CancelToken,
-        is_download: bool,
+        is_removal: bool,
     ) -> u64 {
         let id = self.next_id;
         self.next_id = self
@@ -93,7 +93,7 @@ impl TransferBook {
         self.transfers.insert(
             0,
             TransferState {
-                is_download,
+                is_removal,
                 id,
                 source,
                 cancelling: false,
@@ -131,7 +131,7 @@ mod tests {
 
     fn transfer() -> TransferState {
         TransferState {
-            is_download: true,
+            is_removal: true,
             id: 0,
             source: SshFs::new(ssh::SshParams::new("example.test", 22, "user")),
             cancelling: false,

@@ -44,9 +44,6 @@ impl TransferManager {
     pub fn transfers(&self) -> &[TransferState] {
         self.book.transfers()
     }
-    pub fn transfer(&self, id: u64) -> Option<TransferState> {
-        self.book.transfer(id)
-    }
     pub fn cancel_all(&mut self, cx: &mut Context<Self>) {
         self.book.cancel_all();
         cx.notify();
@@ -67,11 +64,11 @@ impl TransferManager {
         let Transfer {
             mut events,
             cancel,
-            is_download,
+            is_removal,
         } = transfer;
         let id = self
             .book
-            .start(source.clone(), label.to_string(), cancel, is_download);
+            .start(source.clone(), label.to_string(), cancel, is_removal);
         cx.notify();
 
         let task = cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
