@@ -15,7 +15,7 @@ def api(path):
 
 def select_run(pages, repo, sha):
     runs = [run for page in pages for run in page['workflow_runs']
-            if run['head_sha'] == sha and run['event'] == 'push'
+            if run['head_sha'] == sha and run['event'] == 'push' and run['head_branch'] == 'main'
             and run['head_repository']['full_name'] == repo]
     return max(runs, key=lambda run: run['id'], default=None)
 
@@ -35,29 +35,23 @@ def artifact_state(pages, now, updated):
     return 'reuse'
 
 
-def resolve(repo, sha, timeout=3600, missing_timeout=300):
+def resolve(repo, sha, timeout=5700, missing_timeout=300):
     started = time.monotonic()
     while True:
-        selected = {}
-        pending = False
-        for workflow in ['test.yml', 'package.yml']:
-            run = select_run(api(f'repos/{repo}/actions/workflows/{workflow}/runs?head_sha={sha}&event=push&per_page=100'), repo, sha)
-            if run is None:
-                if time.monotonic() - started >= missing_timeout:
-                    raise ValueError(f'{workflow} has no branch-push run for {sha}; merge the commit into main and tag the resulting main SHA')
-                pending = True
-                print(f'Waiting for {workflow} to appear at {sha}', flush=True)
-            elif run['status'] != 'completed':
-                pending = True
-                print(f'Waiting for {workflow}: {run["html_url"]}', flush=True)
-            elif run['conclusion'] != 'success':
-                raise ValueError(f'{workflow} did not succeed: {run["conclusion"]}; {run["html_url"]}')
-            else:
-                selected[workflow] = run
-        if not pending:
-            package = selected['package.yml']
-            state = artifact_state(api(f'repos/{repo}/actions/runs/{package["id"]}/artifacts?per_page=100'), datetime.now(timezone.utc), package['updated_at'])
-            return str(package['id']), state == 'rebuild'
+        runs = api(f'repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&branch=main&per_page=100')
+        run = select_run(runs, repo, sha)
+        if run is None:
+            if time.monotonic() - started >= missing_timeout:
+                raise ValueError(f'No main CI run for {sha}, merge the commit into main and tag the resulting main SHA')
+            print(f'Waiting for main CI at {sha}', flush=True)
+        elif run['status'] != 'completed':
+            print(f'Waiting for CI at {run["html_url"]}', flush=True)
+        elif run['conclusion'] != 'success':
+            raise ValueError(f'CI did not succeed ({run["conclusion"]}) at {run["html_url"]}')
+        else:
+            artifacts = api(f'repos/{repo}/actions/runs/{run["id"]}/artifacts?per_page=100')
+            state = artifact_state(artifacts, datetime.now(timezone.utc), run['updated_at'])
+            return str(run['id']), state == 'rebuild'
         if time.monotonic() - started >= timeout:
             raise TimeoutError('Timed out waiting for release commit CI')
         time.sleep(30)

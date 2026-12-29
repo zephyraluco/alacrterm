@@ -7,7 +7,7 @@ from test_package import module
 
 class ResolveTests(unittest.TestCase):
     def run_fixture(self, **changes):
-        run = {'id': 12, 'event': 'push', 'head_sha': 'sha', 'head_repository': {'full_name': 'owner/repo'},
+        run = {'id': 12, 'head_branch': 'main', 'event': 'push', 'head_sha': 'sha', 'head_repository': {'full_name': 'owner/repo'},
                'status': 'completed', 'conclusion': 'success', 'html_url': 'https://example/run',
                'updated_at': '2026-10-29T00:00:00Z'}
         return run | changes
@@ -16,6 +16,7 @@ class ResolveTests(unittest.TestCase):
         ci = module('resolve_ci')
         run = self.run_fixture()
         pages = [{'workflow_runs': [run, self.run_fixture(id=13, event='pull_request'),
+                                   self.run_fixture(id=16, head_branch='other'),
                                    self.run_fixture(id=14, head_sha='other'),
                                    self.run_fixture(id=15, head_repository={'full_name': 'fork/repo'})]}]
         self.assertEqual(ci.select_run(pages, 'owner/repo', 'sha')['id'], 12)
@@ -44,3 +45,21 @@ class ResolveTests(unittest.TestCase):
         with patch.object(ci, 'api', return_value=[{'workflow_runs': [self.run_fixture(status='in_progress')]}]):
             with self.assertRaisesRegex(TimeoutError, 'Timed out'):
                 ci.resolve('owner/repo', 'sha', timeout=0)
+
+    def test_release_uses_one_successful_main_run(self):
+        ci = module('resolve_ci')
+        items = [{'name': 'installer-' + p, 'expired': False} for p in ci.PLATFORMS]
+        with patch.object(ci, 'api', side_effect=[
+            [{'workflow_runs': [self.run_fixture()]}], [{'artifacts': items}]
+        ]) as api:
+            self.assertEqual(ci.resolve('owner/repo', 'sha'), ('12', False))
+            self.assertIn('/workflows/ci.yml/runs?', api.call_args_list[0].args[0])
+            self.assertIn('/runs/12/artifacts?', api.call_args_list[1].args[0])
+
+    def test_expired_main_artifact_requests_rebuild(self):
+        ci = module('resolve_ci')
+        items = [{'name': 'installer-' + p, 'expired': p == 'linux-x64'} for p in ci.PLATFORMS]
+        with patch.object(ci, 'api', side_effect=[
+            [{'workflow_runs': [self.run_fixture()]}], [{'artifacts': items}]
+        ]):
+            self.assertEqual(ci.resolve('owner/repo', 'sha'), ('12', True))

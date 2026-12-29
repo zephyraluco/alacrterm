@@ -3,8 +3,7 @@
 <h1>ALACRTERM</h1>
 
 <p>
-  <a href="https://github.com/zephyraluco/alacrterm/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/zephyraluco/alacrterm/test.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=Test" alt="Test"></a>
-  <a href="https://github.com/zephyraluco/alacrterm/actions/workflows/package.yml"><img src="https://img.shields.io/github/actions/workflow/status/zephyraluco/alacrterm/package.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=Package" alt="Package"></a>
+  <a href="https://github.com/zephyraluco/alacrterm/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/zephyraluco/alacrterm/ci.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=CI" alt="CI"></a>
   <a href="https://github.com/zephyraluco/alacrterm/releases"><img src="https://img.shields.io/github/v/release/zephyraluco/alacrterm?style=for-the-badge&color=2E8B57&logo=github" alt="GitHub Release"></a>
   <a href="https://github.com/zephyraluco/alacrterm/stargazers"><img src="https://img.shields.io/github/stars/zephyraluco/alacrterm?style=for-the-badge&logo=github&logoColor=white" alt="GitHub stars"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue?style=for-the-badge" alt="Apache-2.0 许可证"></a>
@@ -66,7 +65,7 @@ Linux 安装示例，将文件名替换为实际下载的文件：
 sudo apt install ./alacrterm-<版本>-linux-x64.deb
 ```
 
-尚无正式发布或需要体验分支版本时，可从 [Package Actions](https://github.com/zephyraluco/alacrterm/actions/workflows/package.yml) 的成功运行中下载安装包产物，保留时间为七天。Windows 安装器目前未做 Authenticode 签名。
+尚无正式发布或需要体验 `main` 分支版本时，可从 [CI](https://github.com/zephyraluco/alacrterm/actions/workflows/ci.yml) 的成功运行中下载安装包产物，保留时间为七天。Windows 安装器目前未做 Authenticode 签名。
 
 ## 创建终端与连接
 

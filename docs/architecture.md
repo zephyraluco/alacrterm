@@ -200,11 +200,11 @@ macOS 使用 Sparkle 原生流程，不使用 `sparklers`。推迟重启回调�
 
 `.github/workflows/` 仅编排命令和调用脚本；打包、签名与发布实现位于 `scripts/packaging/`，Python 回归测试位于 `scripts/test/`。
 
-- `test`：分支 push、PR，以及复用调用；先 fmt，再执行 Clippy、Python 与 C 状态回归；Linux、Windows、macOS 并行运行应用、库及 SSH 本地服务器测试。macOS 准备 Sparkle，覆盖原生桥接的构建路径。
-- `package`：分支 push、PR，以及复用调用；生成 Linux x64 deb、Windows x64 Inno 安装器、macOS ARM64 DMG/更新 ZIP，产物保留七天。每个平台附带构建清单，记录完整提交 SHA、版本、运行 ID/attempt、构建公钥指纹及每个文件的大小与 SHA-256。
-- `release`：tag 触发；校验 tag、版本与签名配置，选择同一完整 SHA 的本仓库分支 push Test、Package 成功运行；不使用 PR 合并构建。复用确定运行 ID 的三平台产物，完整校验后在独立 macOS job 签名 ZIP，再生成更新源、上传草稿并发布。只有产物过期时重新调用三平台 Package，不为正常发布重复编译。
+- `ci.yml` 在 PR 和 `main` 推送时并行启动 Format、Linux、Windows 和 macOS。Format 只执行格式检查。各平台在同一台 Runner 上依次执行 Clippy 和工作区测试。Linux 执行 Python 回归测试，Linux 和 macOS 执行 Sparkle 状态测试。
+- 推送到 `main` 时，各平台测试通过后独立打包，上传安装包、校验和与构建清单，保留七天。PR 更新会取消该 PR 的旧运行。
+- `release.yml` 校验标签、版本和签名配置，复用本仓库相同 SHA 的成功 `main` CI 运行。三平台产物过期时调用 `ci.yml` 重新打包。签名前检查来源、文件集合、摘要与公钥指纹。允许同一运行 ID 下不同重试次数的产物。
 
-CI 最长等待一小时；对应分支运行缺失五分钟后明确失败，失败/取消立即阻止发布。新产物缺平台、身份或摘要不符、公钥变化都报错，不能混用不同运行。失败重跑的不同 attempt 可共同提供同一 run ID 的完整平台集合。分支 push 保留检查记录，PR 则取消旧运行；检查/测试/打包超时分别为 30/45/60 分钟，签名与发布为 30 分钟。Rust 缓存按用途区分，Sparkle 缓存按下载脚本身份区分，读取时仍校验固定摘要。
+Format 限时 5 分钟，各平台限时 90 分钟。发布最多等待 CI 95 分钟，找不到对应运行时等待 5 分钟，失败或取消立即阻止发布。签名与发布各限时 30 分钟。
 
 发布阶段串行执行，按语义版本决定是否设为 latest；不假定 GitHub concurrency 是 FIFO 队列，取消的待发布运行可重跑。生成签名更新源后，一次调用 `gh release create --draft` 上传全部附件，再直接公开；不查找或恢复旧草稿，不重新下载远端附件校验，也不生成发布清单。同 tag 的 Release 已存在时创建失败，不覆盖既有附件；上传失败留下的草稿需要先手动清理再重试。安装包来源、摘要与签名的发布前校验保留，发布前后仍核对 tag 指向。
 

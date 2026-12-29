@@ -1,17 +1,35 @@
-name: package
+name: ci
 on:
   push:
     branches: [main]
   pull_request:
   workflow_call:
+    inputs:
+      rebuild:
+        description: Rebuild expired installers after release CI verification
+        type: boolean
+        required: true
 permissions:
   contents: read
 concurrency:
-  group: alacrterm-package-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  group: alacrterm-ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  package:
-    timeout-minutes: 60
+  format:
+    name: Format
+    if: ${{ !inputs.rebuild }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+
+  platform:
+    name: ${{ matrix.platform }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -24,6 +42,9 @@ jobs:
             platform: macos-arm64
     runs-on: ${{ matrix.runner }}
     env:
+      # Keep debug and release outputs on the same runner without debug symbols.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
       ALACRTERM_UPDATE_PUBLIC_KEYS: ${{ vars.ALACRTERM_UPDATE_PUBLIC_KEYS }}
       SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
       MACOSX_DEPLOYMENT_TARGET: '12.0'
@@ -35,9 +56,11 @@ jobs:
         with:
           python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2.9.3
         with:
-          shared-key: release-build
+          shared-key: ci-${{ matrix.platform }}
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y cmake clang libfontconfig1-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl1-mesa-dev libvulkan-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev libasound2-dev
@@ -49,15 +72,29 @@ jobs:
       - name: Prepare Sparkle
         if: runner.os == 'macOS'
         run: bash scripts/packaging/prepare_sparkle.sh
-      - name: Packaging regression tests
+      - name: Sparkle state regression tests
+        if: ${{ !inputs.rebuild && runner.os != 'Windows' }}
+        run: bash scripts/test/test_sparkle_state.sh
+      - name: Python regression tests
+        if: ${{ !inputs.rebuild && runner.os == 'Linux' }}
         run: python -m unittest discover -s scripts/test -p 'test_*.py'
+      - name: Clippy
+        if: ${{ !inputs.rebuild }}
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Test application and libraries
+        if: ${{ !inputs.rebuild }}
+        run: cargo test --workspace --all-features --locked
       - name: Build
+        if: github.event_name == 'push'
         run: cargo build --release --locked -p alacrterm -p updater
       - name: Create installer
+        if: github.event_name == 'push'
         run: python scripts/packaging/package.py
       - name: Write build identity and integrity manifest
+        if: github.event_name == 'push'
         run: python scripts/packaging/artifacts.py write --platform ${{ matrix.platform }}
       - uses: actions/upload-artifact@v7.0.2
+        if: github.event_name == 'push'
         with:
           name: installer-${{ matrix.platform }}
           path: dist/*

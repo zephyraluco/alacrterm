@@ -3,8 +3,7 @@
 <h1>ALACRTERM</h1>
 
 <p>
-  <a href="https://github.com/zephyraluco/alacrterm/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/zephyraluco/alacrterm/test.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=Test" alt="Test"></a>
-  <a href="https://github.com/zephyraluco/alacrterm/actions/workflows/package.yml"><img src="https://img.shields.io/github/actions/workflow/status/zephyraluco/alacrterm/package.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=Package" alt="Package"></a>
+  <a href="https://github.com/zephyraluco/alacrterm/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/zephyraluco/alacrterm/ci.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=CI" alt="CI"></a>
   <a href="https://github.com/zephyraluco/alacrterm/releases"><img src="https://img.shields.io/github/v/release/zephyraluco/alacrterm?style=for-the-badge&color=2E8B57&logo=github" alt="GitHub release"></a>
   <a href="https://github.com/zephyraluco/alacrterm/stargazers"><img src="https://img.shields.io/github/stars/zephyraluco/alacrterm?style=for-the-badge&logo=github&logoColor=white" alt="GitHub stars"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue?style=for-the-badge" alt="Apache-2.0 License"></a>
@@ -66,7 +65,7 @@ On Linux, replace the filename below with the package you downloaded:
 sudo apt install ./alacrterm-<version>-linux-x64.deb
 ```
 
-If a release is not yet available, or you want to try a branch build, download installer artifacts from a successful [Package Actions](https://github.com/zephyraluco/alacrterm/actions/workflows/package.yml) run. Artifacts are retained for seven days. Windows installers are currently not Authenticode signed.
+If a release is not yet available, or you want to try a build from `main`, download installer artifacts from a successful [CI](https://github.com/zephyraluco/alacrterm/actions/workflows/ci.yml) run. Artifacts are retained for seven days. Windows installers are currently not Authenticode signed.
 
 ## Open a terminal or connection
 
