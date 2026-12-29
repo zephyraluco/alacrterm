@@ -22,9 +22,8 @@
 //!
 //! ## 传输进度
 //!
-//! 上传 / 下载都是 [`SshFs`] 的 `Transfer`(见 `crates/ssh/src/fs.rs`):进度与结果走同一条
-//! `futures` 通道。应用级 [`TransferManager`] 持有任务与接收端,这里把任务摊成行
-//! ([`FilesItem::Transfer`])摆在路径框下面,传完只重读来源会话的目录。
+//! 应用级 [`TransferManager`] 持有传输任务。标题栏汇总下载进度，上传和删除
+//! 以 [`FilesItem::Transfer`] 显示在路径框下方。完成后只刷新来源会话的目录。
 //! 切换或关闭终端不会丢掉在途任务;关闭主窗口时会等待这些任务完成或取消收尾。
 //! 预览窗口的文本保存另有关闭保护,尚未纳入同一个退出协调器。
 //!
@@ -225,7 +224,7 @@ pub struct FilesState {
     /// 当前目录的可见行缓存（见 [`RowCache`]）。
     rows: RowCache<FileRow>,
     /// 应用级传输管理器（任务与会话生命周期无关，见 [`crate::files::transfer_manager`]）。
-    transfers: Entity<TransferManager>,
+    pub(super) transfers: Entity<TransferManager>,
     _transfer_sub: Subscription,
     callbacks: FilesCallbacks,
     _input_sub: Subscription,
@@ -1110,7 +1109,8 @@ impl FilesState {
 
     /// 侧边栏虚拟列表的全部内容项。
     pub(super) fn sidebar_items(&mut self, cx: &mut Context<Self>) -> Vec<FilesItem> {
-        let transfers = self.transfers.read(cx).transfers().to_vec();
+        let manager = self.transfers.read(cx);
+        let transfers = manager.transfers();
         if transfers.is_empty()
             && self.error.is_none()
             && (self.root.is_none() || self.entries.is_none() || !self.path_input_visible(cx))
@@ -1120,11 +1120,13 @@ impl FilesState {
 
         let rows = self.rows();
         let mut items = Vec::with_capacity(rows.len() + transfers.len() + 2);
-        // 传输行摆在路径框下面、文件列表上面，保持任务进度可见。
+        // 下载进度由标题栏显示，上传和删除保留任务行。
         let state = cx.entity().downgrade();
-        items.extend(transfers.iter().map(|transfer| FilesItem::Transfer {
-            state: state.clone(),
-            id: transfer.id,
+        items.extend(transfers.iter().filter(|t| !t.is_download).map(|transfer| {
+            FilesItem::Transfer {
+                state: state.clone(),
+                id: transfer.id,
+            }
         }));
         if self.target_fs != self.fs {
             return items;

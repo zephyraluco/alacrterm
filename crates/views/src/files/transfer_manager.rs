@@ -64,8 +64,14 @@ impl TransferManager {
         done: TransferDone,
         cx: &mut Context<Self>,
     ) {
-        let Transfer { mut events, cancel } = transfer;
-        let id = self.book.start(source.clone(), label.to_string(), cancel);
+        let Transfer {
+            mut events,
+            cancel,
+            is_download,
+        } = transfer;
+        let id = self
+            .book
+            .start(source.clone(), label.to_string(), cancel, is_download);
         cx.notify();
 
         let task = cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {

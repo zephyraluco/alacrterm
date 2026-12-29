@@ -358,6 +358,10 @@ impl SshFs {
     /// 结果走 [`TransferEvent::Done`],所以任务没起成也不会有回执 —— 而是 `events` 通道
     /// 直接读到 `None`(调用方按「任务已退出」处理)。
     fn send_transfer(&self, kind: TransferKind) -> Transfer {
+        let is_download = matches!(
+            kind,
+            TransferKind::Download { .. } | TransferKind::DownloadOne { .. }
+        );
         let (events, receiver) = futures_mpsc::channel(8);
         let cancel = CancelToken::default();
         {
@@ -384,6 +388,7 @@ impl SshFs {
             match sender.try_send(request) {
                 Ok(()) => {
                     return Transfer {
+                        is_download,
                         events: receiver,
                         cancel,
                     };
@@ -404,6 +409,7 @@ impl SshFs {
             }
         }
         Transfer {
+            is_download,
             events: receiver,
             cancel,
         }

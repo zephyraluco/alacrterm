@@ -576,7 +576,7 @@ fn update_page(root: WeakEntity<AppRoot>, cx: &App) -> SettingPage {
             .into_any_element()
     });
     SettingPage::new("更新")
-        .icon(ui::ui_icon(IconName::Refresh))
+        .icon(ui::ui_icon(IconName::CircleArrowUp))
         .group(
             SettingGroup::new()
                 .item(SettingItem::new("当前版本", version))

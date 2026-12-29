@@ -3,6 +3,7 @@ use crate::{CancelToken, SshFs, TransferProgress};
 
 #[derive(Clone)]
 pub struct TransferState {
+    pub is_download: bool,
     pub id: u64,
     pub source: SshFs,
     pub cancelling: bool,
@@ -77,7 +78,13 @@ impl TransferBook {
     }
 
     /// Register a worker; cancellation leaves it visible until completion.
-    pub fn start(&mut self, source: SshFs, label: String, cancel: CancelToken) -> u64 {
+    pub fn start(
+        &mut self,
+        source: SshFs,
+        label: String,
+        cancel: CancelToken,
+        is_download: bool,
+    ) -> u64 {
         let id = self.next_id;
         self.next_id = self
             .next_id
@@ -86,6 +93,7 @@ impl TransferBook {
         self.transfers.insert(
             0,
             TransferState {
+                is_download,
                 id,
                 source,
                 cancelling: false,
@@ -123,6 +131,7 @@ mod tests {
 
     fn transfer() -> TransferState {
         TransferState {
+            is_download: true,
             id: 0,
             source: SshFs::new(ssh::SshParams::new("example.test", 22, "user")),
             cancelling: false,
@@ -140,7 +149,7 @@ mod tests {
         let cancel = CancelToken::default();
         let mut book = TransferBook::default();
         let source = SshFs::new(ssh::SshParams::new("example.test", 22, "user"));
-        book.start(source, "active".into(), cancel.clone());
+        book.start(source, "active".into(), cancel.clone(), false);
         drop(book);
         assert!(cancel.is_cancelled());
     }
@@ -150,12 +159,12 @@ mod tests {
         let mut book = TransferBook::default();
         let cancel = CancelToken::default();
         let source = SshFs::new(ssh::SshParams::new("example.test", 22, "user"));
-        let first = book.start(source.clone(), "first".into(), cancel);
+        let first = book.start(source.clone(), "first".into(), cancel, false);
         book.cancel(first);
         assert!(book.transfer(first).unwrap().cancelling);
         assert_eq!(book.active_count(), 1);
         book.remove(first);
-        let next = book.start(source, "next".into(), CancelToken::default());
+        let next = book.start(source, "next".into(), CancelToken::default(), false);
         assert_ne!(first, next);
         book.progress(
             first,
