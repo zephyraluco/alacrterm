@@ -15,9 +15,9 @@ use views::sessions::SessionSummary;
 
 const WELCOME_CONTENT_WIDTH: Pixels = px(420.);
 const LOGO_BOX_SIZE: Pixels = px(52.);
-const LOGO_ICON_SIZE: Pixels = ui::chrome::ICON_SIZE;
-const ACTION_ROW_HEIGHT: Pixels = ui::chrome::ROW_HEIGHT;
-const ACTION_ICON_SIZE: Pixels = ui::chrome::ICON_SIZE;
+const LOGO_ICON_SIZE: Pixels = ui::metrics::ICON_SIZE;
+const ACTION_ROW_HEIGHT: Pixels = ui::metrics::ROW_HEIGHT;
+const ACTION_ICON_SIZE: Pixels = ui::metrics::ICON_SIZE;
 const WELCOME_RECENT_LIMIT: usize = 5;
 impl AppRoot {
     pub(crate) fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -58,7 +58,7 @@ impl AppRoot {
                                     .bg(muted)
                                     .child(
                                         svg()
-                                            .path(ui::chrome::NEW_LOCAL.icon.path())
+                                            .path(ui::commands::NEW_LOCAL.icon.path())
                                             .w(LOGO_ICON_SIZE)
                                             .h(LOGO_ICON_SIZE)
                                             .text_color(foreground),
@@ -96,8 +96,8 @@ impl AppRoot {
                                     .gap(px(2.))
                                     .child(self.welcome_action(
                                         "welcome-new-terminal",
-                                        ui::chrome::NEW_LOCAL.icon,
-                                        ui::chrome::NEW_LOCAL.title,
+                                        ui::commands::NEW_LOCAL.icon,
+                                        ui::commands::NEW_LOCAL.title,
                                         crate::keymap::shortcut(&NewLocalTerminal, cx),
                                         cx,
                                         |_, window, cx| {
@@ -106,8 +106,8 @@ impl AppRoot {
                                     ))
                                     .child(self.welcome_action(
                                         "welcome-new-ssh",
-                                        ui::chrome::NEW_SSH.icon,
-                                        ui::chrome::NEW_SSH.title,
+                                        ui::commands::NEW_SSH.icon,
+                                        ui::commands::NEW_SSH.title,
                                         crate::keymap::shortcut(&NewSessionDialog, cx),
                                         cx,
                                         |_, window, cx| {
@@ -116,8 +116,8 @@ impl AppRoot {
                                     ))
                                     .child(self.welcome_action(
                                         "welcome-open-settings",
-                                        ui::chrome::SETTINGS.icon,
-                                        ui::chrome::SETTINGS.title,
+                                        ui::commands::SETTINGS.icon,
+                                        ui::commands::SETTINGS.title,
                                         crate::keymap::shortcut(&OpenSettings, cx),
                                         cx,
                                         |this, window, cx| this.open_settings_window(window, cx),
@@ -225,10 +225,24 @@ impl AppRoot {
             )
             .child(
                 div()
-                    .flex_none()
+                    .min_w_0()
+                    .max_w(gpui::relative(0.42))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_xs()
                     .text_color(muted_foreground)
                     .child(endpoint),
+            )
+            .child(
+                ui::toolbar::tool_button("edit-recent", IconName::Settings2, "编辑 SSH 会话")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        let path = this.sessions.read(cx).path_by_id(id);
+                        if let Some(path) = path {
+                            this.open_edit_session_dialog(&path, window, cx);
+                        }
+                    })),
             )
             .into_any_element()
     }

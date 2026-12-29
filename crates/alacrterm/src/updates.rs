@@ -270,6 +270,10 @@ pub fn install(cx: &mut App) {
 }
 
 impl Updates {
+    pub(crate) fn entry_enabled(&self) -> bool {
+        !matches!(self.phase, Phase::Disabled) && !self.busy()
+    }
+
     pub(crate) fn busy(&self) -> bool {
         #[cfg(any(target_os = "macos", test))]
         if let Phase::Native(state) = self.phase {
@@ -654,7 +658,7 @@ impl Drop for Updates {
 }
 
 impl gpui::Render for Updates {
-    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         use gpui::{
             InteractiveElement as _, ParentElement as _, Styled as _, prelude::FluentBuilder as _,
         };
@@ -669,7 +673,10 @@ impl gpui::Render for Updates {
                     Button::new("update-status")
                         .ghost()
                         .small()
-                        .icon(ui::ui_icon(ui::chrome::UPDATE_ICON).text_color(gpui::rgb(0x35d04f)))
+                        .icon(
+                            ui::ui_icon(ui::commands::UPDATE_ICON)
+                                .text_color(ui::progress::task_color(false, cx)),
+                        )
                         .tooltip(format!(
                             "可更新至 {} · {}",
                             self.available_version().unwrap_or_default(),
@@ -747,6 +754,24 @@ pub fn attach_sparkle_guard(
 }
 
 #[cfg(test)]
+pub(crate) fn test_release() -> SignedRelease {
+    SignedRelease {
+        release: updater::manifest::Release {
+            version: Version::new(2, 3, 4),
+            notes: String::new(),
+            asset: updater::manifest::Asset {
+                url: "https://example.com/update.deb".into(),
+                size: 5,
+                sha256: "0".repeat(64),
+                kind: updater::manifest::PackageKind::Deb,
+            },
+        },
+        #[cfg(not(target_os = "macos"))]
+        envelope: vec![],
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{Phase, UpdateOffer};
     use semver::Version;
@@ -783,20 +808,7 @@ mod tests {
 
     #[test]
     fn upgrade_version_is_available_for_manual_and_all_package_states() {
-        let update = super::SignedRelease {
-            release: updater::manifest::Release {
-                version: Version::new(2, 3, 4),
-                notes: String::new(),
-                asset: updater::manifest::Asset {
-                    url: "https://example.com/update.deb".into(),
-                    size: 5,
-                    sha256: "0".repeat(64),
-                    kind: updater::manifest::PackageKind::Deb,
-                },
-            },
-            #[cfg(not(target_os = "macos"))]
-            envelope: vec![],
-        };
+        let update = super::test_release();
         for phase in [
             Phase::Available(UpdateOffer::Signed(update.clone())),
             Phase::Downloading {

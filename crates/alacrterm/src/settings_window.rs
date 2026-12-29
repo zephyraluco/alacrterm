@@ -278,6 +278,10 @@ fn number_field(
 
 fn suggestion_group() -> SettingGroup {
     type Read = fn(&views::terminal::SuggestionSettings) -> bool;
+    let manual = format!(
+        "关闭后使用 {} 手动查询。",
+        gpui_kit::component::kbd::Kbd::format(&views::terminal::SUGGESTION_KEY)
+    );
     let fields: &[(&str, &str, Read, &str)] = &[
         (
             "命令建议",
@@ -287,7 +291,7 @@ fn suggestion_group() -> SettingGroup {
         ),
         (
             "自动显示建议",
-            "关闭后使用 Ctrl+Space 手动查询。",
+            manual.as_str(),
             |s| s.automatic,
             "automatic",
         ),
@@ -433,10 +437,10 @@ fn terminal_color_dropdown(cx: &App) -> SettingField<SharedString> {
 /// 渲染参数项：包一层 description。
 fn render_item(
     title: &'static str,
-    description: &'static str,
+    description: &str,
     field: impl AnySettingField + 'static,
 ) -> SettingItem {
-    SettingItem::new(title, field).description(description)
+    SettingItem::new(title, field).description(description.to_owned())
 }
 
 fn cursor_shape_options() -> Vec<(SharedString, SharedString)> {
@@ -563,14 +567,14 @@ fn update_page(root: WeakEntity<AppRoot>, cx: &App) -> SettingPage {
         Button::new("check-update")
             .label(updates::entry_label(cx))
             .with_size(options.size())
-            .disabled(disabled || update.busy() || options.is_disabled())
+            .disabled(!update.entry_enabled() || options.is_disabled())
             .on_click(move |_, window, cx| {
                 crate::dialog::update::check(root.clone(), window, cx);
             })
             .into_any_element()
     });
     SettingPage::new("更新")
-        .icon(ui::ui_icon(ui::chrome::UPDATE_ICON))
+        .icon(ui::ui_icon(ui::commands::UPDATE_ICON))
         .group(
             SettingGroup::new()
                 .item(SettingItem::new("当前版本", version))

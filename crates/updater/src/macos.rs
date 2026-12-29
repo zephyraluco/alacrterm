@@ -14,6 +14,8 @@ unsafe extern "C" {
     fn alacrterm_sparkle_allow_restart() -> bool;
     fn alacrterm_sparkle_notes() -> *const std::ffi::c_char;
     fn alacrterm_sparkle_progress() -> f64;
+    fn alacrterm_sparkle_can_cancel_download() -> bool;
+    fn alacrterm_sparkle_cancel_download() -> bool;
     fn alacrterm_sparkle_install();
     fn alacrterm_sparkle_defer();
     fn alacrterm_sparkle_restart_cancelled();
@@ -162,6 +164,24 @@ pub fn progress() -> Option<f32> {
     }
     #[cfg(not(sparkle))]
     None
+}
+
+pub fn can_cancel_download() -> bool {
+    #[cfg(sparkle)]
+    unsafe {
+        alacrterm_sparkle_can_cancel_download()
+    }
+    #[cfg(not(sparkle))]
+    false
+}
+
+pub fn cancel_download() -> bool {
+    #[cfg(sparkle)]
+    unsafe {
+        alacrterm_sparkle_cancel_download()
+    }
+    #[cfg(not(sparkle))]
+    false
 }
 
 pub fn install() {

@@ -241,6 +241,18 @@ bool alacrterm_sparkle_allow_restart(void) {
 
 const char *alacrterm_sparkle_notes(void) { return releaseNotes.UTF8String; }
 double alacrterm_sparkle_progress(void) { return progress; }
+bool alacrterm_sparkle_can_cancel_download(void) {
+    return updateState == AlacrtermDownloading && downloadCancellation != nil;
+}
+bool alacrterm_sparkle_cancel_download(void) {
+    if (!alacrterm_sparkle_can_cancel_download()) { return false; }
+    void (^cancel)(void) = downloadCancellation;
+    downloadCancellation = nil;
+    installRequested = false;
+    updateStatus(@"正在取消下载…", AlacrtermDownloading);
+    cancel();
+    return true;
+}
 void alacrterm_sparkle_install(void) {
     installRequested = true;
     if (pendingInstallation != nil) {

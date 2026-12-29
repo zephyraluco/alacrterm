@@ -12,9 +12,14 @@ use gpui_kit::component::{Icon, IconNamed, icon_named};
 use rust_embed::RustEmbed;
 
 pub mod chrome;
+pub mod commands;
 pub mod dialog;
+pub mod empty_state;
 pub mod file_icons;
+pub mod metrics;
+pub mod progress;
 pub mod system_icons;
+pub mod toolbar;
 
 icon_named!(IconName, "../../assets/icons");
 
@@ -119,12 +124,12 @@ fn colored_svg(path: &'static str, size: Pixels) -> Img {
 /// File-manager-sized icon geometry, including slots resized by the UI toolkit.
 pub fn ui_icon(icon: impl Into<Icon>) -> Icon {
     Icon::new(icon)
-        .w(chrome::ICON_SIZE)
-        .h(chrome::ICON_SIZE)
-        .min_w(chrome::ICON_SIZE)
-        .min_h(chrome::ICON_SIZE)
-        .max_w(chrome::ICON_SIZE)
-        .max_h(chrome::ICON_SIZE)
+        .w(metrics::ICON_SIZE)
+        .h(metrics::ICON_SIZE)
+        .min_w(metrics::ICON_SIZE)
+        .min_h(metrics::ICON_SIZE)
+        .max_w(metrics::ICON_SIZE)
+        .max_h(metrics::ICON_SIZE)
         .flex_shrink_0()
 }
 
@@ -133,7 +138,7 @@ pub fn ui_icon(icon: impl Into<Icon>) -> Icon {
 /// 按当前窗口实际设备像素尺寸（`16px * scale_factor`）1:1 光栅化并缓存，
 /// 避免 1024×1024 大 viewBox SVG 经无 Mipmap 图集暴力缩小导致发虚。
 pub fn colored_icon(path: &'static str) -> Img {
-    colored_svg(path, chrome::ICON_SIZE)
+    colored_svg(path, metrics::ICON_SIZE)
 }
 
 /// 标题栏左上角使用的应用图标（保留原 SVG 渐变色彩并按目标设备像素精确光栅化）。

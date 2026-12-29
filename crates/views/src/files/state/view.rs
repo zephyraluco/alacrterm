@@ -12,7 +12,7 @@ use ui::IconName;
 
 use super::super::row::{row_content, row_shell};
 use super::{FilePath, FileRow, FilesState, RowKind};
-use ui::chrome::empty_state;
+use ui::empty_state::empty_state;
 
 #[derive(Clone)]
 pub(in super::super) enum FilesItem {

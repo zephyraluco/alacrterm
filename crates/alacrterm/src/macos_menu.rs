@@ -36,10 +36,16 @@ pub(crate) struct MenuState {
     pub(crate) remote_active: bool,
     pub(crate) files_visible: bool,
     has_update: bool,
+    update_disabled: bool,
 }
 
 /// 构造 macOS 系统顶部栏菜单结构。
 pub(crate) fn build_menus(state: MenuState) -> Vec<Menu> {
+    let update_label = if state.has_update {
+        "查看更新…"
+    } else {
+        "检查更新…"
+    };
     let files_item = if state.remote_active {
         let label = if state.files_visible {
             "隐藏 SFTP 文件管理器"
@@ -53,14 +59,11 @@ pub(crate) fn build_menus(state: MenuState) -> Vec<Menu> {
 
     vec![
         Menu::new("Alacrterm").items([
-            MenuItem::action(
-                if state.has_update {
-                    "查看更新…"
-                } else {
-                    "检查更新…"
-                },
-                app_actions::CheckForUpdates,
-            ),
+            if state.update_disabled {
+                MenuItem::action(update_label, UnavailableMenuAction).disabled(true)
+            } else {
+                MenuItem::action(update_label, app_actions::CheckForUpdates)
+            },
             MenuItem::separator(),
             MenuItem::action("设置…", app_actions::OpenSettings),
             MenuItem::separator(),
@@ -73,8 +76,8 @@ pub(crate) fn build_menus(state: MenuState) -> Vec<Menu> {
             MenuItem::action("退出 Alacrterm", Quit),
         ]),
         Menu::new("文件").items([
-            MenuItem::action(ui::chrome::NEW_LOCAL.title, app_actions::NewLocalTerminal),
-            MenuItem::action(ui::chrome::NEW_SSH.title, app_actions::NewSessionDialog),
+            MenuItem::action(ui::commands::NEW_LOCAL.title, app_actions::NewLocalTerminal),
+            MenuItem::action(ui::commands::NEW_SSH.title, app_actions::NewSessionDialog),
             MenuItem::separator(),
             MenuItem::action("向右分屏", app_actions::SplitSessionRight),
             MenuItem::action("向下分屏", app_actions::SplitSessionDown),
@@ -114,6 +117,7 @@ impl AppRoot {
             remote_active: self.right_sidebar.read(cx).files_view_available(cx),
             files_visible: self.is_files_sidebar_visible(cx),
             has_update: crate::updates::model(cx).read(cx).phase.has_update(),
+            update_disabled: !crate::updates::model(cx).read(cx).entry_enabled(),
         }
     }
 
@@ -172,6 +176,15 @@ mod tests {
 
     #[test]
     fn macos_menu_bar_contains_all_app_menu_entries() {
+        let unavailable = build_menus(MenuState {
+            update_disabled: true,
+            ..Default::default()
+        });
+        assert!(
+            find_action_item(&unavailable, "Alacrterm", "检查更新…")
+                .unwrap()
+                .1
+        );
         let available = build_menus(MenuState {
             has_update: true,
             ..Default::default()

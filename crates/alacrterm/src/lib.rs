@@ -499,15 +499,15 @@ impl AppRoot {
                         let update_root = root.clone();
 
                         menu.item(
-                            PopupMenuItem::new(ui::chrome::NEW_LOCAL.title)
-                                .icon(ui::ui_icon(ui::chrome::NEW_LOCAL.icon))
+                            PopupMenuItem::new(ui::commands::NEW_LOCAL.title)
+                                .icon(ui::ui_icon(ui::commands::NEW_LOCAL.icon))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(actions::NewLocalTerminal), cx);
                                 }),
                         )
                         .item(
-                            PopupMenuItem::new(ui::chrome::NEW_SSH.title)
-                                .icon(ui::ui_icon(ui::chrome::NEW_SSH.icon))
+                            PopupMenuItem::new(ui::commands::NEW_SSH.title)
+                                .icon(ui::ui_icon(ui::commands::NEW_SSH.icon))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(actions::NewSessionDialog), cx);
                                 }),
@@ -528,15 +528,16 @@ impl AppRoot {
                         )
                         .separator()
                         .item(
-                            PopupMenuItem::new(ui::chrome::SETTINGS.title)
-                                .icon(ui::ui_icon(ui::chrome::SETTINGS.icon))
+                            PopupMenuItem::new(ui::commands::SETTINGS.title)
+                                .icon(ui::ui_icon(ui::commands::SETTINGS.icon))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(actions::OpenSettings), cx);
                                 }),
                         )
                         .item(
                             PopupMenuItem::new(updates::entry_label(cx))
-                                .icon(ui::ui_icon(ui::chrome::UPDATE_ICON))
+                                .disabled(!updates::model(cx).read(cx).entry_enabled())
+                                .icon(ui::ui_icon(ui::commands::UPDATE_ICON))
                                 .on_click(move |_, window, cx| {
                                     dialog::update::check(update_root.clone(), window, cx);
                                 }),

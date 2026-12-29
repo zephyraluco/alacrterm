@@ -64,11 +64,11 @@ impl TransferManager {
         let Transfer {
             mut events,
             cancel,
-            is_removal,
+            operation,
         } = transfer;
         let id = self
             .book
-            .start(source.clone(), label.to_string(), cancel, is_removal);
+            .start(source.clone(), label.to_string(), cancel, operation);
         cx.notify();
 
         let task = cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {

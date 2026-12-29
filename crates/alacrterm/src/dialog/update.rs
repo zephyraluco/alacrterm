@@ -17,6 +17,23 @@ struct InstallIntent {
     owns_download: bool,
 }
 impl InstallIntent {
+    // Only the owner may stop a transfer. Extraction and handoff are not cancellable.
+    fn busy_dismiss_label(&self, phase: &Phase) -> Option<&'static str> {
+        match phase {
+            Phase::Downloading { .. } if self.owns_download => Some("取消下载"),
+            Phase::Checking | Phase::Downloading { .. } if !self.active => Some("关闭"),
+            #[cfg(any(target_os = "macos", test))]
+            Phase::Native(updater::macos::State::Downloading)
+                if self.active && updater::macos::can_cancel_download() =>
+            {
+                Some("取消下载")
+            }
+            #[cfg(any(target_os = "macos", test))]
+            Phase::Native(updater::macos::State::Checking) if !self.active => Some("关闭"),
+            _ => None,
+        }
+    }
+
     fn begin(&mut self, owns_download: bool) {
         self.active = true;
         self.owns_download = owns_download;
@@ -57,6 +74,9 @@ pub(crate) fn check(root: WeakEntity<AppRoot>, window: &mut Window, cx: &mut App
         return;
     }
     let model = updates::model(cx);
+    if !model.read(cx).entry_enabled() {
+        return;
+    }
     if !model.read(cx).phase.has_update() {
         model.update(cx, |update, cx| update.check(cx));
     }
@@ -65,6 +85,9 @@ pub(crate) fn check(root: WeakEntity<AppRoot>, window: &mut Window, cx: &mut App
 
 pub(crate) fn open(root: WeakEntity<AppRoot>, window: &mut Window, cx: &mut App) {
     if window.has_active_dialog(cx) {
+        return;
+    }
+    if matches!(updates::model(cx).read(cx).phase, Phase::Disabled) {
         return;
     }
     let view = cx.new(|cx| {
@@ -90,6 +113,7 @@ pub(crate) fn open(root: WeakEntity<AppRoot>, window: &mut Window, cx: &mut App)
         } else {
             update.phase.has_update().then_some("稍后再说")
         };
+        let dismiss = state.intent.busy_dismiss_label(&update.phase);
         let cancelling = view.clone();
         let updating = view.clone();
         dialog
@@ -97,6 +121,9 @@ pub(crate) fn open(root: WeakEntity<AppRoot>, window: &mut Window, cx: &mut App)
             .w(px(460.))
             .close_button(false)
             .overlay_closable(false)
+            .when_some(dismiss, |dialog, label| {
+                dialog.footer(ui::dialog::dismiss_footer(label))
+            })
             .when(!busy, |dialog| {
                 dialog.footer(ui::dialog::footer(
                     cancel,
@@ -108,8 +135,20 @@ pub(crate) fn open(root: WeakEntity<AppRoot>, window: &mut Window, cx: &mut App)
             .on_ok(move |_, window, cx| updating.update(cx, |this, cx| this.confirm(window, cx)))
             .on_cancel(move |_, _, cx| {
                 cancelling.update(cx, |this, cx| {
-                    if this.intent.active {
+                    let update = this.updates.read(cx);
+                    if (this.intent.active || update.busy())
+                        && this.intent.busy_dismiss_label(&update.phase).is_none()
+                    {
                         return false;
+                    }
+                    #[cfg(any(target_os = "macos", test))]
+                    if this.intent.active
+                        && matches!(
+                            update.phase,
+                            Phase::Native(updater::macos::State::Downloading)
+                        )
+                    {
+                        return updater::macos::cancel_download();
                     }
                     this.cancel(cx);
                     true
@@ -304,6 +343,31 @@ impl Render for UpdateDialog {
 #[cfg(test)]
 mod tests {
     use super::{InstallIntent, Phase, UpdateOffer, action_label};
+    #[test]
+    fn busy_dialog_only_cancels_its_own_download_and_locks_preparation() {
+        let mut intent = InstallIntent::default();
+        let update = crate::updates::test_release();
+        let download = Phase::Downloading {
+            update: update.clone(),
+            percent: 25,
+        };
+        assert_eq!(intent.busy_dismiss_label(&Phase::Checking), Some("关闭"));
+        assert_eq!(intent.busy_dismiss_label(&download), Some("关闭"));
+        intent.begin(true);
+        assert_eq!(intent.busy_dismiss_label(&download), Some("取消下载"));
+        assert_eq!(
+            intent.busy_dismiss_label(&Phase::Preparing {
+                update,
+                package: "file".into()
+            }),
+            None
+        );
+        assert_eq!(
+            intent.busy_dismiss_label(&Phase::Native(updater::macos::State::Installing)),
+            None
+        );
+    }
+
     #[test]
     fn actions_match_the_update_path() {
         let manual = Phase::Available(UpdateOffer::Manual(semver::Version::new(2, 0, 0)));

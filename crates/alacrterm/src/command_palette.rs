@@ -407,7 +407,7 @@ impl CommandPalette {
 
         if list_children.is_empty() {
             list_children.push(
-                ui::chrome::empty_state(
+                ui::empty_state::empty_state(
                     IconName::Search,
                     "没有匹配的会话或命令",
                     Some("请尝试其他关键词"),
@@ -645,17 +645,17 @@ fn available_commands(context: PaletteContext, cx: Option<&App>) -> Vec<CommandE
     let mut commands = vec![
         CommandEntry {
             id: CommandId::NewLocalTerminal,
-            title: ui::chrome::NEW_LOCAL.title,
+            title: ui::commands::NEW_LOCAL.title,
             keywords: "new local terminal shell tab 新建 本地 终端",
             shortcut: shortcut(&actions::NewLocalTerminal),
-            icon: ui::chrome::NEW_LOCAL.icon,
+            icon: ui::commands::NEW_LOCAL.icon,
         },
         CommandEntry {
             id: CommandId::NewSshSession,
-            title: ui::chrome::NEW_SSH.title,
+            title: ui::commands::NEW_SSH.title,
             keywords: "new ssh session connect host remote 新建 远程 连接 会话",
             shortcut: shortcut(&actions::NewSessionDialog),
-            icon: ui::chrome::NEW_SSH.icon,
+            icon: ui::commands::NEW_SSH.icon,
         },
     ];
     if context.remote_active {
@@ -702,18 +702,20 @@ fn available_commands(context: PaletteContext, cx: Option<&App>) -> Vec<CommandE
     }
     commands.push(CommandEntry {
         id: CommandId::OpenSettings,
-        title: ui::chrome::SETTINGS.title,
+        title: ui::commands::SETTINGS.title,
         keywords: "settings preferences config theme font 设置 配置 偏好 主题 字体",
         shortcut: shortcut(&actions::OpenSettings),
-        icon: ui::chrome::SETTINGS.icon,
+        icon: ui::commands::SETTINGS.icon,
     });
-    commands.push(CommandEntry {
-        id: CommandId::CheckUpdates,
-        title: cx.map(crate::updates::entry_label).unwrap_or("检查更新"),
-        keywords: "update upgrade version release 查看更新 检查更新 更新 升级",
-        shortcut: shortcut(&actions::CheckForUpdates),
-        icon: ui::chrome::UPDATE_ICON,
-    });
+    if cx.is_none_or(|cx| crate::updates::model(cx).read(cx).entry_enabled()) {
+        commands.push(CommandEntry {
+            id: CommandId::CheckUpdates,
+            title: cx.map(crate::updates::entry_label).unwrap_or("检查更新"),
+            keywords: "update upgrade version release 查看更新 检查更新 更新 升级",
+            shortcut: shortcut(&actions::CheckForUpdates),
+            icon: ui::commands::UPDATE_ICON,
+        });
+    }
     commands
 }
 

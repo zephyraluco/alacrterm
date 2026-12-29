@@ -6,7 +6,8 @@ mod transfer;
 mod types;
 
 pub use types::{
-    CancelToken, RemoteEntry, RemoteMeta, SessionId, Transfer, TransferEvent, TransferProgress,
+    CancelToken, RemoteEntry, RemoteMeta, SessionId, Transfer, TransferEvent, TransferOperation,
+    TransferProgress,
 };
 
 use std::path::PathBuf;
@@ -358,7 +359,16 @@ impl SshFs {
     /// 结果走 [`TransferEvent::Done`],所以任务没起成也不会有回执 —— 而是 `events` 通道
     /// 直接读到 `None`(调用方按「任务已退出」处理)。
     fn send_transfer(&self, kind: TransferKind) -> Transfer {
-        let is_removal = matches!(kind, TransferKind::Remove { .. });
+        let operation = match kind {
+            TransferKind::Remove { .. } => TransferOperation::Remove,
+            TransferKind::Upload { .. } | TransferKind::UploadOne { .. } => {
+                TransferOperation::Upload
+            }
+            TransferKind::Download { .. } | TransferKind::DownloadOne { .. } => {
+                TransferOperation::Download
+            }
+            TransferKind::Compare { .. } => TransferOperation::Compare,
+        };
         let (events, receiver) = futures_mpsc::channel(8);
         let cancel = CancelToken::default();
         {
@@ -385,7 +395,7 @@ impl SshFs {
             match sender.try_send(request) {
                 Ok(()) => {
                     return Transfer {
-                        is_removal,
+                        operation,
                         events: receiver,
                         cancel,
                     };
@@ -406,7 +416,7 @@ impl SshFs {
             }
         }
         Transfer {
-            is_removal,
+            operation,
             events: receiver,
             cancel,
         }

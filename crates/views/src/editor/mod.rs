@@ -11,8 +11,7 @@ use gpui::{
     WindowHandle, WindowKind, WindowOptions, actions, div, px, size,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Root, Selectable as _, Sizable as _, TitleBar,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Root, Selectable as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::DialogFooter,
     h_flex,
@@ -662,16 +661,6 @@ fn refresh_parent_dir(tab: &EditorTab, cx: &mut App) {
         return;
     };
     (tab.request.on_saved)(tab.request.session, dir.to_string(), cx);
-}
-
-/// 工具条上两组动作之间的分隔线。
-fn toolbar_separator(cx: &App) -> impl IntoElement {
-    div()
-        .flex_none()
-        .w(px(1.))
-        .h(px(16.))
-        .mx_1()
-        .bg(cx.theme().border)
 }
 
 /// 居中一块「图标 + 标题 + 说明」。

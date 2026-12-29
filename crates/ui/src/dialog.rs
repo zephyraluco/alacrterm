@@ -36,3 +36,7 @@ pub fn field(label: &'static str, input: &Entity<InputState>, cx: &App) -> Div {
         .child(field_label(label, cx))
         .child(Input::new(input))
 }
+
+pub fn dismiss_footer(label: &'static str) -> DialogFooter {
+    DialogFooter::new().child(DialogClose::new().child(Button::new("dismiss").label(label)))
+}

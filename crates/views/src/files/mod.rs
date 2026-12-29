@@ -24,7 +24,7 @@ pub use transfer_manager::{
 pub const SIDEBAR_CONTEXT: &str = "Sidebar";
 
 /// 面板标题栏高度。
-pub(in crate::files) const PANEL_HEADER_HEIGHT: Pixels = ui::chrome::ROW_HEIGHT;
+pub(in crate::files) const PANEL_HEADER_HEIGHT: Pixels = ui::metrics::ROW_HEIGHT;
 /// 侧边栏默认宽度。
 pub const SIDEBAR_DEFAULT_WIDTH: Pixels = px(220.);
 /// 窄到该宽度即折叠。

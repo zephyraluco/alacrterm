@@ -77,13 +77,21 @@ pub enum TransferEvent {
     Done(Result<(), SshError>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferOperation {
+    Download,
+    Upload,
+    Remove,
+    Compare,
+}
+
 /// 一次在跑的传输(上传 / 下载)。
 ///
 /// 宿主拿着 [`Transfer::events`] 一直读,直到读到 [`TransferEvent::Done`]。**把 `events`
 /// 丢掉就等于取消**(worker 发现没人要结果就停) —— 窗口关掉时不用专门清理。
 #[derive(Debug)]
 pub struct Transfer {
-    pub is_removal: bool,
+    pub operation: TransferOperation,
     pub events: futures_mpsc::Receiver<TransferEvent>,
     pub cancel: CancelToken,
 }

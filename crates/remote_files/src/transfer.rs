@@ -1,9 +1,9 @@
 //! UI-independent active transfer tracking and cancellation.
-use crate::{CancelToken, SshFs, TransferProgress};
+use crate::{CancelToken, SshFs, TransferOperation, TransferProgress};
 
 #[derive(Clone)]
 pub struct TransferState {
-    pub is_removal: bool,
+    pub operation: TransferOperation,
     pub id: u64,
     pub source: SshFs,
     pub cancelling: bool,
@@ -83,7 +83,7 @@ impl TransferBook {
         source: SshFs,
         label: String,
         cancel: CancelToken,
-        is_removal: bool,
+        operation: TransferOperation,
     ) -> u64 {
         let id = self.next_id;
         self.next_id = self
@@ -93,7 +93,7 @@ impl TransferBook {
         self.transfers.insert(
             0,
             TransferState {
-                is_removal,
+                operation,
                 id,
                 source,
                 cancelling: false,
@@ -131,7 +131,7 @@ mod tests {
 
     fn transfer() -> TransferState {
         TransferState {
-            is_removal: true,
+            operation: TransferOperation::Remove,
             id: 0,
             source: SshFs::new(ssh::SshParams::new("example.test", 22, "user")),
             cancelling: false,
@@ -149,7 +149,12 @@ mod tests {
         let cancel = CancelToken::default();
         let mut book = TransferBook::default();
         let source = SshFs::new(ssh::SshParams::new("example.test", 22, "user"));
-        book.start(source, "active".into(), cancel.clone(), false);
+        book.start(
+            source,
+            "active".into(),
+            cancel.clone(),
+            TransferOperation::Upload,
+        );
         drop(book);
         assert!(cancel.is_cancelled());
     }
@@ -159,12 +164,22 @@ mod tests {
         let mut book = TransferBook::default();
         let cancel = CancelToken::default();
         let source = SshFs::new(ssh::SshParams::new("example.test", 22, "user"));
-        let first = book.start(source.clone(), "first".into(), cancel, false);
+        let first = book.start(
+            source.clone(),
+            "first".into(),
+            cancel,
+            TransferOperation::Upload,
+        );
         book.cancel(first);
         assert!(book.transfer(first).unwrap().cancelling);
         assert_eq!(book.active_count(), 1);
         book.remove(first);
-        let next = book.start(source, "next".into(), CancelToken::default(), false);
+        let next = book.start(
+            source,
+            "next".into(),
+            CancelToken::default(),
+            TransferOperation::Upload,
+        );
         assert_ne!(first, next);
         book.progress(
             first,
