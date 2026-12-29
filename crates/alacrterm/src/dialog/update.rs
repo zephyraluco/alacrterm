@@ -92,19 +92,11 @@ pub(crate) fn open(root: WeakEntity<AppRoot>, window: &mut Window, cx: &mut App)
         let updating = view.clone();
         dialog
             .title("软件更新")
-            .w(px(420.))
+            .w(px(460.))
             .close_button(false)
             .overlay_closable(false)
             .child(view.clone())
-            .on_ok(move |_, window, cx| {
-                updating.update(cx, |this, cx| {
-                    if !this.updates.read(cx).phase.has_update() && !this.updates.read(cx).busy() {
-                        return true;
-                    }
-                    this.begin(window, cx);
-                    false
-                })
-            })
+            .on_ok(move |_, window, cx| updating.update(cx, |this, cx| this.confirm(window, cx)))
             .on_cancel(move |_, _, cx| {
                 cancelling.update(cx, |this, cx| {
                     if this.intent.active {
@@ -131,11 +123,14 @@ impl UpdateDialog {
         self.intent.owns_download = false;
     }
 
-    fn begin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.intent.active || self.updates.read(cx).busy() {
-            return;
+    // Both Enter and the primary button follow the same dismissal rules.
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let update = self.updates.read(cx);
+        if self.intent.active || update.busy() {
+            return false;
         }
-        match self.updates.read(cx).phase.clone() {
+        match &update.phase {
+            phase if failed(phase) => self.updates.update(cx, |update, cx| update.check(cx)),
             Phase::Available(UpdateOffer::Signed(_)) => {
                 self.intent.begin(true);
                 self.updates.update(cx, |update, cx| update.download(cx));
@@ -146,16 +141,17 @@ impl UpdateDialog {
             }
             Phase::Available(UpdateOffer::Manual(_)) => {
                 cx.open_url(updater::DOWNLOAD_PAGE);
-                window.close_dialog(cx);
+                return true;
             }
             #[cfg(any(target_os = "macos", test))]
-            Phase::Native(_) => {
+            Phase::Native(state) if state.has_update() => {
                 self.intent.begin(false);
                 updater::macos::install();
             }
-            _ => {}
+            _ => return true,
         }
         cx.notify();
+        false
     }
 
     fn advance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -195,110 +191,141 @@ impl UpdateDialog {
     }
 }
 
+fn failed(phase: &Phase) -> bool {
+    match phase {
+        Phase::Failed(_) => true,
+        #[cfg(any(target_os = "macos", test))]
+        Phase::Native(updater::macos::State::Failed) => true,
+        _ => false,
+    }
+}
+
+fn action_label(phase: &Phase) -> &'static str {
+    match phase {
+        Phase::Available(UpdateOffer::Manual(_)) => "前往下载页",
+        Phase::Ready { .. } => "安装并重启",
+        #[cfg(any(target_os = "macos", test))]
+        Phase::Native(updater::macos::State::WaitingRestart) => "立即重启",
+        _ if failed(phase) => "重新检查",
+        _ if phase.has_update() => "更新并重启",
+        _ => "完成",
+    }
+}
+
+pub(crate) fn summary(update: &updates::Updates, cx: &App) -> impl IntoElement {
+    let status = update.status();
+    let error = failed(&update.phase);
+    let version = env!("CARGO_PKG_VERSION");
+    let versions = match update.available_version().filter(|v| !v.is_empty()) {
+        Some(target) => format!("当前版本 {version}   →   {target}"),
+        None => format!("当前版本 {version}"),
+    };
+    let title = match update.phase {
+        Phase::Disabled => "更新不可用".to_owned(),
+        Phase::Available(UpdateOffer::Signed(_)) => "发现新版本".to_owned(),
+        Phase::Available(UpdateOffer::Manual(_)) => "需要手动更新".to_owned(),
+        _ if error => "更新失败".to_owned(),
+        _ => status.clone(),
+    };
+    super::detail_panel(cx)
+        .child(
+            div()
+                .text_base()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .when(error, |title| title.text_color(cx.theme().danger))
+                .child(title),
+        )
+        .child(super::field_label(versions, cx))
+        .when(update.busy(), |view| {
+            let progress = update.progress();
+            view.child(
+                Progress::new("update-progress")
+                    .loading(progress.is_none())
+                    .value(progress.unwrap_or_default()),
+            )
+        })
+        .when(error || matches!(update.phase, Phase::Disabled), |view| {
+            view.child(div().text_sm().child(status.clone()))
+        })
+        .when(
+            !update.notice.is_empty() && update.notice != status && !update.is_current(),
+            |view| view.child(div().text_sm().child(update.notice.clone())),
+        )
+}
+
 impl Render for UpdateDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let update = self.updates.read(cx);
         let available = update.phase.has_update();
         let busy = update.busy() || self.intent.active;
-        let current = update.is_current();
-        let notes = update.release_notes();
+        let retry = failed(&update.phase);
         v_flex()
             .gap_3()
-            .child(div().text_lg().child(if current {
-                "已是最新版本，暂无更新"
-            } else if available && !busy {
-                "有新版本发布"
-            } else {
-                "软件更新"
-            }))
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child("当前版本")
-                    .child(env!("CARGO_PKG_VERSION")),
-            )
+            .child(summary(update, cx))
             .when(available, |view| {
+                let notes = update.release_notes();
+                view.when(!notes.trim().is_empty(), |view| {
+                    view.child(
+                        v_flex()
+                            .gap_2()
+                            .child(super::field_label("更新内容", cx))
+                            .child(
+                                div()
+                                    .id("update-release-notes")
+                                    .max_h(px(200.))
+                                    .overflow_y_scroll()
+                                    .text_sm()
+                                    .child(notes),
+                            ),
+                    )
+                })
+            })
+            .when(!busy, |view| {
                 view.child(
                     h_flex()
-                        .justify_between()
-                        .child("可升级版本")
-                        .child(update.available_version().unwrap_or_default()),
-                )
-            })
-            .when(available, |view| {
-                view.child(
-                    v_flex().gap_2().child("本次更新").child(
-                        div()
-                            .id("update-release-notes")
-                            .max_h(px(240.))
-                            .overflow_y_scroll()
-                            .text_sm()
-                            .child(if notes.is_empty() {
-                                "暂无更新说明".into()
-                            } else {
-                                notes
-                            }),
-                    ),
-                )
-            })
-            .when(busy, |view| {
-                view.child(
-                    Progress::new("update-progress")
-                        .loading(update.progress().is_none())
-                        .value(update.progress().unwrap_or_default()),
-                )
-                .child(div().text_sm().child(update.status()))
-            })
-            .when(!busy && !current && !available, |view| {
-                view.child(update.status())
-            })
-            .when(!update.notice.is_empty() && !current, |view| {
-                view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(update.notice.clone()),
-                )
-            })
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .when(!available, |row| row.justify_center())
-                    .gap_2()
-                    .when(available && !busy, |row| {
-                        row.child(
-                            Button::new("postpone-software-update")
-                                .label("稍后更新")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.cancel(cx);
-                                    window.close_dialog(cx);
-                                })),
-                        )
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .when(available || retry, |row| {
+                            row.child(
+                                Button::new("postpone-software-update")
+                                    .label(if retry { "关闭" } else { "稍后再说" })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel(cx);
+                                        window.close_dialog(cx);
+                                    })),
+                            )
+                        })
                         .child(
-                            Button::new("install-software-update")
-                                .label("更新并重启")
-                                .primary()
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.begin(window, cx)),
-                                ),
-                        )
-                    })
-                    .when(!available && !busy, |row| {
-                        row.child(
                             Button::new("confirm-software-update")
-                                .label("确定")
+                                .label(action_label(&update.phase))
                                 .primary()
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                    }),
-            )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.confirm(window, cx) {
+                                        window.close_dialog(cx);
+                                    }
+                                })),
+                        ),
+                )
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::InstallIntent;
+    use super::{InstallIntent, Phase, UpdateOffer, action_label};
+    #[test]
+    fn actions_match_the_update_path() {
+        let manual = Phase::Available(UpdateOffer::Manual(semver::Version::new(2, 0, 0)));
+        assert_eq!(action_label(&manual), "前往下载页");
+        assert_eq!(action_label(&Phase::Failed("offline".into())), "重新检查");
+        assert_eq!(
+            action_label(&Phase::Native(updater::macos::State::Failed)),
+            "重新检查"
+        );
+        assert_eq!(action_label(&Phase::Current), "完成");
+        assert_eq!(action_label(&Phase::Disabled), "完成");
+    }
     #[test]
     fn another_window_cannot_defer_an_install_in_progress() {
         use super::{Phase, can_defer_native};

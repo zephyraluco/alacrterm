@@ -2,10 +2,10 @@
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _,
-    Styled as _, Window, div, px,
+    Styled as _, Window, px,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, WindowExt as _,
+    Disableable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::{DialogAction, DialogClose, DialogFooter},
     input::{Input, InputState},
@@ -85,12 +85,7 @@ impl AppRoot {
 fn field(input: &Entity<InputState>, cx: &App) -> AnyElement {
     v_flex()
         .gap_1()
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("名称"),
-        )
+        .child(super::field_label("名称", cx))
         .child(Input::new(input))
         .into_any_element()
 }
