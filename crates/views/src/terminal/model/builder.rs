@@ -5,7 +5,6 @@ use std::{
     time::Instant,
 };
 
-use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use anyhow::{Context as _, Result, bail};
 use foundation::{paths::PathStyle, shell::Shell};
 use futures::{FutureExt, StreamExt, channel::mpsc::unbounded};
@@ -209,7 +208,7 @@ impl TerminalBuilder {
 
                     let pty_tx = spawn_event_loop(
                         term.clone(),
-                        events_tx.clone(),
+                        events_tx,
                         pty,
                         pty_options.drain_on_exit,
                         resources,
@@ -231,10 +230,10 @@ impl TerminalBuilder {
             let parser_events = parser_events::ParserEvents::new(events_rx);
             let terminal = Terminal {
                 parser_events: parser_events.clone(),
-                parser_events_sender: events_tx,
                 backend,
                 ssh_events,
-                ssh_pending: None,
+                first_resize: None,
+                output_live: Default::default(),
                 remote_cwd: RemoteDirectory::default(),
                 resized_once: false,
                 lifecycle: Lifecycle::new(is_remote_terminal),
@@ -242,7 +241,6 @@ impl TerminalBuilder {
                 content_generation: 0,
                 term,
                 term_config: config,
-                output_processor: Processor::<StdSyncHandler>::new(),
                 title_override,
                 events: VecDeque::with_capacity(10),
                 last_content: Default::default(),
@@ -271,7 +269,6 @@ impl TerminalBuilder {
                 keyboard_input_sent: false,
                 event_loop_task: Task::ready(Ok(())),
                 backend_event_task: Task::ready(Ok(())),
-                sync_task: Task::ready(()),
                 background_executor,
                 path_style: if is_remote_terminal {
                     PathStyle::Posix
@@ -290,7 +287,10 @@ impl TerminalBuilder {
 
     pub fn subscribe(mut self, cx: &Context<Terminal>) -> Terminal {
         if let Some(ssh_events) = self.terminal.ssh_events.take() {
+            // The SSH pump delivers replies and control events in one ordered stream.
+            // A second reader here could dispatch replies before Connected or after a reconnect.
             self.terminal.start_ssh_events(ssh_events, cx);
+            return self.terminal;
         }
 
         self.terminal.backend_event_task = cx.spawn(async move |terminal, cx| {

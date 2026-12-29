@@ -6,7 +6,7 @@
 //!   通过 [`PtySender`] 往 PTY 里塞按键、改尺寸；另外有真实子进程可采样
 //!   （pid / 前台进程名 / cwd）。
 //! - **远端 SSH**：russh 只给字节，没有本地 PTY、没有本地子进程，也没人替我们喂 term ⇒
-//!   必须由 `Terminal` 自己把远端字节 `advance` 进模拟器（见 `Terminal::process_ssh_event`），
+//!   由后台 SSH 解析任务把远端字节写进模拟器，
 //!   于是 pid / cwd 这一类「本地进程」信息全部为 `None`。
 //!
 //! 所以这里抽象的是**三件必须分派的事**（写输入、改尺寸、关连接）与
@@ -119,7 +119,7 @@ impl TerminalBackend {
 ///
 /// 刻意不用 [`TerminalBounds::default()`]（100×6 的调试值）：远端 shell / readline 看到 6 行
 /// 会重排甚至清屏，而真实尺寸要等第一帧布局才报上去。80×24 是终端界的通用初值；这段时间里
-/// 远端可能已经发来的输出由 `Terminal::feed_remote_bytes` 先攒着，等首次重排后补写。
+/// 远端可能已经发来的输出由后台解析任务先攒着，等首次重排后补写。
 pub(in crate::terminal) const INITIAL_PTY_SIZE: SshSize = SshSize {
     cols: 80,
     rows: 24,

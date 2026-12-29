@@ -23,14 +23,12 @@ use runtime::directory;
 use runtime::prompt;
 mod parser_events;
 mod pty_info;
+mod remote_output;
 
 use anyhow::Result;
 use log::trace;
 
-use futures::{
-    FutureExt, StreamExt,
-    channel::mpsc::{UnboundedReceiver, unbounded},
-};
+use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 
 use mappings::mouse::{
     alt_scroll, grid_point, grid_point_and_side, mouse_button_report, mouse_moved_report,
@@ -418,19 +416,18 @@ pub struct Terminal {
     /// 谁在搬字节：本地 PTY 或远端 SSH（见 [`backend`]）。
     backend: TerminalBackend,
     parser_events: parser_events::ParserEvents,
-    parser_events_sender: futures::channel::mpsc::UnboundedSender<TerminalBackendEvent>,
     /// SSH 事件流（**只**在 SSH 后端下为 `Some`），[`Terminal::subscribe`] 会把它取走并
     /// 起一个任务把远端字节喂进模拟器 —— 本地 PTY 那条由 alacritty 事件循环代劳。
     ssh_events: Option<UnboundedReceiver<SshEvent>>,
-    /// 终端按真实尺寸重排之前攒下的远端输出（见 [`Terminal::feed_remote_bytes`]）。
-    ssh_pending: Option<Vec<u8>>,
+    first_resize: Option<futures::channel::oneshot::Sender<()>>,
+    output_live: Arc<std::sync::atomic::AtomicBool>,
     /// 远端 shell 上报的当前目录（标准报告或宿主解码的 Shell 元数据）。
     ///
     /// **只有远端会话**可能有：[`Terminal::working_directory`] 取的是本地 PTY 前台进程的
     /// cwd，远端没有本地进程可采样，所以那条路恒为 `None` —— 远端目录只能由远端 shell
     /// 自己说出来。
     remote_cwd: RemoteDirectory,
-    /// 是否已经按真实尺寸重排过一次（见 [`Terminal::feed_remote_bytes`]）。
+    /// 是否已经按真实尺寸重排过一次。
     resized_once: bool,
     /// 会话运行状态：本地 PTY 创建后运行，远端等待 Connected；退出后统一结束。
     ///
@@ -441,7 +438,6 @@ pub struct Terminal {
     content_generation: u64,
     term: Arc<AlacrittyTermLock>,
     term_config: AlacrittyTermConfig,
-    output_processor: Processor<StdSyncHandler>,
     events: VecDeque<InternalEvent>,
     /// This is only used for mouse mode cell change detection
     last_mouse: Option<(Point, SelectionSide)>,
@@ -469,7 +465,6 @@ pub struct Terminal {
     keyboard_input_sent: bool,
     event_loop_task: Task<Result<(), anyhow::Error>>,
     backend_event_task: Task<Result<(), anyhow::Error>>,
-    sync_task: Task<()>,
     background_executor: BackgroundExecutor,
     path_style: PathStyle,
 }
@@ -493,7 +488,7 @@ const FIND_HYPERLINK_THROTTLE_PX: Pixels = px(5.0);
 /// 会直接把剪贴板覆盖掉。取值对齐 gpui `div` 的拖拽阈值（zed 上游同为 `2.0`）。
 const SELECTION_DRAG_THRESHOLD: f64 = 2.0;
 
-/// 终端拿到真实尺寸之前最多攒多少远端字节（见 [`Terminal::feed_remote_bytes`]）。
+/// 终端拿到真实尺寸之前最多攒多少远端字节。
 ///
 /// 正常情况下这个窗口只有一两帧，攒不到 1 KiB；这个上限防的是「远端在首帧前猛吐输出」。
 const SSH_PENDING_LIMIT: usize = 256 * 1024;
@@ -587,98 +582,6 @@ fn remote_metadata_survives_fragmented_batches() {
 }
 
 impl Terminal {
-    fn start_ssh_events(&mut self, mut events: UnboundedReceiver<SshEvent>, cx: &Context<Self>) {
-        let epoch = self.lifecycle.epoch();
-        let decoder = self.template.options.osc_decoder;
-        let mut scanner = RemoteScanner::default();
-        self.event_loop_task = cx.spawn(async move |terminal, cx| {
-            while let Some(first) = events.next().await {
-                // Bound each UI update by both event count and bytes. Do not delay
-                // the first event; drain only output already available in the queue.
-                let mut batch = vec![(first, RemoteMetadata::default())];
-                let mut bytes = match &batch[0].0 {
-                    SshEvent::Data(data) => data.len(),
-                    _ => 0,
-                };
-                while batch.len() < 64 && bytes < 64 * 1024 {
-                    let Some(Some(event)) = events.next().now_or_never() else {
-                        break;
-                    };
-                    if let SshEvent::Data(data) = &event {
-                        bytes += data.len();
-                    }
-                    batch.push((event, RemoteMetadata::default()));
-                }
-                // Keep a single scanner per connection. Await each batch so permits,
-                // event ordering and reconnect cancellation follow the existing pump.
-                let scan = move || {
-                    for (event, metadata) in &mut batch {
-                        if let SshEvent::Data(data) = event {
-                            *metadata = scanner.scan(data, decoder);
-                        }
-                    }
-                    (scanner, batch)
-                };
-                let (next, batch) = if bytes >= 8192 {
-                    cx.background_spawn(async move { scan() }).await
-                } else {
-                    scan()
-                };
-                scanner = next;
-                let current = terminal.update(cx, |terminal, cx| {
-                    if !terminal.lifecycle.is_current(epoch) {
-                        return false;
-                    }
-                    for (event, metadata) in batch {
-                        for message in metadata.events {
-                            let _ = terminal.parser_events_sender.unbounded_send(message);
-                        }
-                        if let Some(report) = metadata.directory {
-                            terminal.remote_cwd.report(report);
-                        }
-                        terminal.process_ssh_event(event, cx);
-                    }
-                    terminal.schedule_sync_timeout(cx);
-                    cx.emit(Event::Wakeup);
-                    cx.notify();
-                    true
-                })?;
-                if !current {
-                    break;
-                }
-                yield_now().await;
-            }
-            anyhow::Ok(())
-        });
-    }
-
-    fn schedule_sync_timeout(&mut self, cx: &mut Context<Self>) {
-        let Some(deadline) = self.output_processor.sync_timeout().sync_timeout() else {
-            return;
-        };
-        self.sync_task = cx.spawn(async move |terminal, cx| {
-            cx.background_executor()
-                .timer(deadline.saturating_duration_since(std::time::Instant::now()))
-                .await;
-            let _ = terminal.update(cx, |terminal, cx| {
-                if terminal
-                    .output_processor
-                    .sync_timeout()
-                    .sync_timeout()
-                    .is_some_and(|deadline| deadline <= std::time::Instant::now())
-                {
-                    terminal
-                        .output_processor
-                        .stop_sync(&mut *terminal.term.lock());
-                    terminal.snapshot_dirty = true;
-                    terminal.drain_parser_events(cx);
-                    cx.emit(Event::Wakeup);
-                    cx.notify();
-                }
-            });
-        });
-    }
-
     fn drain_parser_events(&mut self, cx: &mut Context<Self>) {
         while let Some(event) = self.parser_events.try_next() {
             self.process_event(event, cx);
@@ -689,10 +592,7 @@ impl Terminal {
         self.process_event(event, cx);
     }
 
-    /// 处理一条 SSH 事件。
-    ///
-    /// 本地那条路是「alacritty 事件循环把字节写进 term，只发一条 `Wakeup` 告诉我们重绘」；
-    /// SSH 没有那层，所以**字节由本函数亲手写进 term**（顺手补一次重绘）。
+    /// Apply control events after the background parser has consumed preceding bytes.
     fn process_ssh_event(&mut self, event: SshEvent, cx: &mut Context<Self>) {
         // Connection progress belongs in logs, not in the remote terminal stream.
         if let SshEvent::Status(text) = &event {
@@ -702,9 +602,7 @@ impl Terminal {
         self.snapshot_dirty = true;
         match event {
             SshEvent::Status(_) => unreachable!("SSH status was handled above"),
-            SshEvent::Data(bytes) => {
-                self.feed_remote_bytes(&bytes);
-            }
+            SshEvent::Data(_) => unreachable!("data is consumed by the SSH parser"),
             // 连接可用了：文件管理器据此才敢去连远端文件系统（见 [`Self::remote_fs`]）。
             SshEvent::Connected => {
                 self.lifecycle.connected();
@@ -712,12 +610,10 @@ impl Terminal {
             // 首次连接某台主机：交给界面弹窗问用户（握手线程在等回答）。
             SshEvent::HostKeyPrompt(prompt) => {
                 cx.emit(Event::HostKeyPrompt(prompt));
-                return;
             }
             // 认证交互：加密私钥口令或 keyboard-interactive 质询（认证线程在等回答）。
             SshEvent::AuthPrompt(prompt) => {
                 cx.emit(Event::AuthPrompt(prompt));
-                return;
             }
             SshEvent::Closed {
                 exit_status,
@@ -727,7 +623,6 @@ impl Terminal {
                     // 断开原因必须留在网格里（面板不会关，用户要能回头看）。见
                     // [`TerminalView::handle_terminal_event`] 的 `CloseTerminal` 分支。
                     log::warn!("SSH 会话结束:{reason}");
-                    self.feed_remote_bytes(format!("\r\n\x1b[31m{reason}\x1b[0m\r\n").as_bytes());
                 }
                 // ⚠️ 这里只能传 `None`：那个参数要的是 `std::process::ExitStatus`（不透明类型，
                 // 只能由真进程拿到），远端的退出码没有对应的本地进程。传 `None` 不会改变
@@ -736,47 +631,6 @@ impl Terminal {
                 self.register_task_finished(None, cx);
             }
         }
-        self.drain_parser_events(cx);
-    }
-
-    /// 把远端字节**原样**喂给终端模拟器。
-    ///
-    /// ⚠️ 不做 LF→CRLF 改写：远端的输出来自真 PTY，换行本来就带着 CR，再改写会把画面弄乱。
-    ///
-    /// ⚠️ 另一个坑：建会话时终端还只有一个**占位尺寸**（[`TerminalBounds::default`]，见
-    /// [`TerminalBuilder::new`]），此时写进去的东西会被随后的第一次重排顶出可视区
-    /// （alacritty `Grid::grow_lines` 在没历史行时会把已有内容整体上滚）。所以先攒着，
-    /// 等第一次按真实尺寸重排时再一次性补写。
-    ///
-    /// SSH 元数据由事件泵在解析 ANSI 之前按顺序提取。
-    fn feed_remote_bytes(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        if !self.resized_once {
-            let pending = self.ssh_pending.get_or_insert_with(Vec::new);
-            if pending.len() + bytes.len() <= SSH_PENDING_LIMIT {
-                pending.extend_from_slice(bytes);
-                return;
-            }
-            // 首帧之前就攒了这么多（远端在猛吐输出）：别等了，连同攒下的一起写。
-            self.resized_once = true;
-        }
-
-        let pending = self.ssh_pending.take().unwrap_or_default();
-        let mut term = self.term.lock();
-        if !pending.is_empty() {
-            self.output_processor.advance(&mut *term, &pending);
-        }
-        if self
-            .output_processor
-            .sync_timeout()
-            .sync_timeout()
-            .is_some_and(|deadline| deadline <= std::time::Instant::now())
-        {
-            self.output_processor.stop_sync(&mut *term);
-        }
-        self.output_processor.advance(&mut *term, bytes);
     }
 
     fn process_event(&mut self, event: TerminalBackendEvent, cx: &mut Context<Self>) {
@@ -891,14 +745,9 @@ impl Terminal {
 
                 resize(term, new_bounds);
 
-                // 第一次拿到真实尺寸：把之前攒下的远端输出补写进去（见 `feed_remote_bytes`）。
-                // 放在 `resize` 之后，这样它们是写进**已重排过**的网格里，不会被顶掉。
                 self.resized_once = true;
-                if let Some(pending) = self.ssh_pending.take()
-                    && !pending.is_empty()
-                {
-                    self.output_processor.advance(term, &pending);
-                    cx.emit(Event::Wakeup);
+                if let Some(ready) = self.first_resize.take() {
+                    let _ = ready.send(());
                 }
 
                 // If there are matches we need to emit a wake up event to
@@ -1447,7 +1296,17 @@ impl Terminal {
             return;
         }
         let term = self.term.clone();
-        let mut terminal = term.lock_unfair();
+        let mut terminal = if self.is_remote_terminal && self.events.is_empty() {
+            // A render-only frame can reuse the previous snapshot while a chunk
+            // is being parsed. Queued input and resizes must still make progress.
+            let Some(grid) = term.try_lock_unfair() else {
+                window.request_animation_frame();
+                return;
+            };
+            grid
+        } else {
+            term.lock_unfair()
+        };
         //Note that the ordering of events matters for event processing
         self.snapshot_dirty |= !self.events.is_empty();
         while let Some(e) = self.events.pop_front() {
@@ -1986,15 +1845,19 @@ impl Terminal {
         ) else {
             return false;
         };
+        // Fence the previous worker before changing the destination of VT replies.
+        self.output_live
+            .store(false, std::sync::atomic::Ordering::Release);
+        drop(self.term.lock());
+        self.drain_parser_events(cx);
         self.backend.shutdown();
         self.backend = TerminalBackend::Ssh(session);
         self.lifecycle.reconnect();
         self.remote_cwd = RemoteDirectory::default();
-        self.sync_task = Task::ready(());
-        self.output_processor = Processor::new();
+
         self.child_exited = None;
         self.keyboard_input_sent = false;
-        self.feed_remote_bytes(b"\r\n\x1b[0m");
+
         // Replacing the retained task cancels the previous event pump, so late events
         // from the old connection cannot affect this terminal after reconnecting.
         self.start_ssh_events(events, cx);
@@ -2059,6 +1922,8 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        self.output_live
+            .store(false, std::sync::atomic::Ordering::Release);
         self.backend.shutdown();
         // 远端没有本地子进程要收尸（`SshSession::drop` 会断开连接）。
         let Some(info) = self.backend.local_process_info().cloned() else {
