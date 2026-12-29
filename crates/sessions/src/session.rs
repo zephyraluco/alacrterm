@@ -352,6 +352,86 @@ pub struct SessionTree {
     next_id: u64,
 }
 
+/// The lock lives on a stable sibling because profile writes replace the data file.
+/// Validate before touching the keychain and retain the guard through rollback.
+pub struct ProfileWrite {
+    _lock: std::fs::File,
+    path: std::path::PathBuf,
+    previous: PersistedSessions,
+}
+
+fn lock_profiles(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "会话文件正在写入，请稍后重试",
+        ),
+        std::fs::TryLockError::Error(error) => error,
+    })?;
+    Ok(file)
+}
+
+impl ProfileWrite {
+    pub fn begin(revision: u64) -> std::io::Result<Self> {
+        Self::at(&crate::sessions_config_path(), revision)
+    }
+
+    pub(crate) fn at(path: &Path, revision: u64) -> std::io::Result<Self> {
+        let lock = lock_profiles(path)?;
+        let previous: PersistedSessions = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PersistedSessions::default(),
+            Err(e) => return Err(e),
+        };
+        if previous.revision != revision {
+            return Err(std::io::Error::other(
+                "会话已被其他实例修改，请重新加载后再试",
+            ));
+        }
+        Ok(Self {
+            _lock: lock,
+            path: path.to_owned(),
+            previous,
+        })
+    }
+
+    pub fn commit(
+        &mut self,
+        entries: &[SessionEntry],
+        expanded: &[u64],
+        recent: &[u64],
+    ) -> std::io::Result<u64> {
+        if has_pending_migration(&self.previous.entries, entries) {
+            return Err(std::io::Error::other("密钥链迁移未完成，保留原会话文件"));
+        }
+        let revision = self
+            .previous
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| std::io::Error::other("session revision overflow"))?;
+        let stored = PersistedSessions {
+            revision,
+            entries: entries.iter().map(PersistedEntry::from).collect(),
+            expanded: expanded.to_vec(),
+            recent: recent.to_vec(),
+        };
+        let mut bytes = serde_json::to_vec_pretty(&stored)?;
+        bytes.push(b'\n');
+        foundation::atomic_file::write(&self.path, &bytes)?;
+        self.previous = stored;
+        Ok(revision)
+    }
+}
+
 impl SessionTree {
     pub fn entries(&self) -> &[SessionEntry] {
         &self.entries
@@ -498,19 +578,19 @@ impl SessionTree {
                     recent: stored.recent,
                 };
                 crate::state::restore(path, &mut loaded);
-                let (migrated, failed) = migrate_legacy_passwords(&mut loaded.entries, store);
-                if migrated > 0 && failed == 0 {
-                    match Self::persist_to_path(
-                        path,
-                        &loaded.entries,
-                        &loaded.expanded,
-                        &loaded.recent,
-                    ) {
-                        Ok(revision) => loaded.revision = revision,
-                        Err(error) => eprintln!(
-                            "[sessions] 迁移明文密码后重写 {} 失败：{error}",
-                            path.display()
-                        ),
+                // Only migrate a still-current legacy file under the same lock as normal edits.
+                if let Ok(mut write) = ProfileWrite::at(path, loaded.revision)
+                    && has_pending_migration(&write.previous.entries, &loaded.entries)
+                {
+                    let (migrated, failed) = migrate_legacy_passwords(&mut loaded.entries, store);
+                    if migrated > 0 && failed == 0 {
+                        match write.commit(&loaded.entries, &loaded.expanded, &loaded.recent) {
+                            Ok(revision) => loaded.revision = revision,
+                            Err(error) => eprintln!(
+                                "[sessions] 迁移明文密码后重写 {} 失败：{error}",
+                                path.display()
+                            ),
+                        }
                     }
                 }
                 loaded
@@ -533,67 +613,14 @@ impl SessionTree {
             .unwrap_or_default()
     }
 
-    pub fn persist_state(
-        &self,
-        revision: u64,
-        expanded: &[u64],
-        recent: &[u64],
-    ) -> std::io::Result<()> {
-        crate::state::save(
-            &crate::sessions_config_path(),
-            revision,
-            &self.entries,
-            expanded,
-            recent,
-        )
-    }
-
-    pub fn persist(
-        entries: &[SessionEntry],
-        expanded: &[u64],
-        recent: &[u64],
-    ) -> std::io::Result<u64> {
-        let path = crate::sessions_config_path();
-        Self::persist_to_path(&path, entries, expanded, recent)
-    }
-
     pub fn persist_to_path(
         path: &Path,
+        expected: u64,
         entries: &[SessionEntry],
         expanded: &[u64],
         recent: &[u64],
     ) -> std::io::Result<u64> {
-        let revision = match std::fs::read_to_string(path) {
-            Ok(text) => {
-                let previous = serde_json::from_str::<PersistedSessions>(&text)
-                    .map_err(std::io::Error::other)?;
-                if has_pending_migration(&previous.entries, entries) {
-                    return Err(std::io::Error::other("密钥链迁移未完成，保留原会话文件"));
-                }
-                previous
-                    .revision
-                    .checked_add(1)
-                    .ok_or_else(|| std::io::Error::other("session revision overflow"))?
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 1,
-            Err(error) => return Err(error),
-        };
-        let stored = PersistedSessions {
-            revision,
-            entries: entries.iter().map(PersistedEntry::from).collect(),
-            expanded: expanded.to_vec(),
-            recent: recent.to_vec(),
-        };
-
-        serde_json::to_string_pretty(&stored)
-            .map_err(std::io::Error::other)
-            .and_then(|mut text| {
-                text.push('\n');
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                foundation::atomic_file::write(path, text.as_bytes()).map(|()| revision)
-            })
+        ProfileWrite::at(path, expected)?.commit(entries, expanded, recent)
     }
 
     fn children_mut<'a>(
@@ -722,6 +749,45 @@ mod tests {
         delete_entry_passwords, sync_record_password,
     };
     use crate::secret_store::{MemorySecretStore, SecretStore, session_password_account};
+
+    #[test]
+    fn competing_process_cannot_block_or_overwrite_a_profile_edit() {
+        const KEY: &str = "ALACRTERM_TEST_COMPETING_PROFILE";
+        if let Some(path) = std::env::var_os(KEY) {
+            let err = SessionTree::persist_to_path(std::path::Path::new(&path), 0, &[], &[], &[])
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let mut guard = super::ProfileWrite::at(&path, 0).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session::tests::competing_process_cannot_block_or_overwrite_a_profile_edit",
+            ])
+            .env(KEY, &path)
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("competing writer blocked on the profile lock");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!path.exists());
+        assert_eq!(guard.commit(&[], &[], &[]).unwrap(), 1);
+        drop(guard);
+        assert!(SessionTree::persist_to_path(&path, 0, &[], &[], &[]).is_err());
+    }
 
     #[test]
     fn moving_into_later_sibling_adjusts_path_and_rejects_cycles() {
@@ -875,12 +941,16 @@ mod tests {
         ]}]}"#;
         std::fs::write(&path, original).unwrap();
         let loaded = SessionTree::load_from_path_with_store(&path, &Offline);
-        assert!(SessionTree::persist_to_path(&path, &loaded.entries, &[], &[2]).is_err());
+        assert!(
+            SessionTree::persist_to_path(&path, loaded.revision, &loaded.entries, &[], &[2])
+                .is_err()
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 
         let store = MemorySecretStore::new();
         let recovered = SessionTree::load_from_path_with_store(&path, &store);
-        SessionTree::persist_to_path(&path, &recovered.entries, &[], &[2]).unwrap();
+        SessionTree::persist_to_path(&path, recovered.revision, &recovered.entries, &[], &[2])
+            .unwrap();
         assert_eq!(
             store.get(&session_password_account(2)).unwrap().as_deref(),
             Some("legacy")

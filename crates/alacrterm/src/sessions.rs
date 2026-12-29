@@ -9,6 +9,7 @@ use crate::terminal_panel::SessionRequest;
 use sessions::secret_store::{OsKeyringStore, SecretStore, session_password_account};
 use sessions::session::{SessionEntry, SessionTree, delete_entry_passwords, sync_record_password};
 pub(crate) use sessions::session::{SessionPath, SessionRecord};
+use sessions::{StateWriter, session::ProfileWrite};
 
 use views::sessions::SessionSummary;
 
@@ -22,6 +23,7 @@ pub(crate) struct SessionsState {
     expanded: Vec<u64>,
     recent: Vec<u64>,
     recent_pending: bool,
+    writer: Arc<std::sync::Mutex<StateWriter>>,
     secrets: Arc<dyn SecretStore>,
 }
 
@@ -81,6 +83,7 @@ impl SessionsState {
             expanded: loaded.expanded,
             recent,
             recent_pending: false,
+            writer: Default::default(),
             secrets,
         }
     }
@@ -94,16 +97,16 @@ impl SessionsState {
 
     // Recent-session metadata is best effort. Structural edits must propagate errors.
     fn persist(&self) {
-        if let Err(error) = self
-            .tree
-            .persist_state(self.revision, &self.expanded, &self.recent)
-        {
-            log::warn!("保存最近会话失败：{error}");
-        }
+        self.writer.lock().unwrap().enqueue(
+            self.revision,
+            self.tree.entries(),
+            &self.expanded,
+            &self.recent,
+        );
     }
 
-    fn try_persist(&mut self) -> std::io::Result<()> {
-        self.revision = SessionTree::persist(self.tree.entries(), &self.expanded, &self.recent)?;
+    fn try_persist(&mut self, write: &mut ProfileWrite) -> std::io::Result<()> {
+        self.revision = write.commit(self.tree.entries(), &self.expanded, &self.recent)?;
         Ok(())
     }
 
@@ -118,7 +121,8 @@ impl SessionsState {
     }
 
     fn commit_tree(&mut self, mut next: Self, cx: &mut Context<Self>) -> bool {
-        let result = next.try_persist();
+        let result =
+            ProfileWrite::begin(self.revision).and_then(|mut write| next.try_persist(&mut write));
         self.publish(next, result.map_err(Into::into), cx)
     }
 
@@ -129,11 +133,15 @@ impl SessionsState {
         unavailable: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        let mut write = match ProfileWrite::begin(self.revision) {
+            Ok(write) => write,
+            Err(error) => return self.publish(next, Err(error.into()), cx),
+        };
         let result = commit_password(&mut record, unavailable, self.secrets.as_ref(), |record| {
             if !next.tree.update_record(record.id, record) {
                 return Err(std::io::Error::other("会话不存在"));
             }
-            next.try_persist()
+            next.try_persist(&mut write)
         });
         self.publish(next, result, cx)
     }
@@ -308,9 +316,12 @@ impl SessionsState {
         let mut next = self.clone();
         if let Some(removed) = next.tree.remove_entry(path) {
             next.prune_recent();
-            if self.commit_tree(next, cx) {
+            let result = ProfileWrite::begin(self.revision).and_then(|mut write| {
+                next.try_persist(&mut write)?;
                 delete_entry_passwords(&removed, self.secrets.as_ref());
-            }
+                Ok(())
+            });
+            self.publish(next, result.map_err(Into::into), cx);
         }
     }
 
@@ -455,6 +466,7 @@ mod menu_tests {
             expanded: vec![],
             recent: vec![],
             recent_pending: false,
+            writer: Default::default(),
             secrets: Arc::new(MemorySecretStore::new()),
         };
         assert_eq!(

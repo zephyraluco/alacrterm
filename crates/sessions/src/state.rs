@@ -18,13 +18,18 @@ struct Endpoint {
     system: String,
 }
 
-pub(crate) fn save(
+#[cfg(test)]
+fn save(
     path: &Path,
     revision: u64,
     entries: &[SessionEntry],
     expanded: &[u64],
     recent: &[u64],
 ) -> io::Result<()> {
+    snapshot(revision, entries, expanded, recent).save(path)
+}
+
+fn snapshot(revision: u64, entries: &[SessionEntry], expanded: &[u64], recent: &[u64]) -> State {
     fn collect(entries: &[SessionEntry], systems: &mut BTreeMap<u64, Endpoint>) {
         for entry in entries {
             match entry {
@@ -46,16 +51,36 @@ pub(crate) fn save(
     }
     let mut systems = BTreeMap::new();
     collect(entries, &mut systems);
-    let state = State {
+    State {
         revision,
         expanded: expanded.to_vec(),
         recent: recent.to_vec(),
         systems,
-    };
-    foundation::atomic_file::write(
-        &path.with_extension("state.json"),
-        &serde_json::to_vec(&state)?,
-    )
+    }
+}
+
+impl State {
+    fn save(&self, path: &Path) -> io::Result<()> {
+        // Only the background writer retries. Never stall the UI or shutdown
+        // indefinitely behind an unrelated instance waiting on a keychain prompt.
+        let start = std::time::Instant::now();
+        let _guard = loop {
+            match crate::session::ProfileWrite::at(path, self.revision) {
+                Ok(guard) => break guard,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && start.elapsed() < std::time::Duration::from_secs(1) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        foundation::atomic_file::write(
+            &path.with_extension("state.json"),
+            &serde_json::to_vec(self)?,
+        )
+    }
 }
 
 pub(crate) fn restore(path: &Path, loaded: &mut LoadedSessions) {
@@ -93,6 +118,50 @@ mod tests {
     };
 
     #[test]
+    fn shutdown_drains_the_latest_coalesced_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let revision = SessionTree::persist_to_path(&path, 0, &[], &[], &[]).unwrap();
+        let mut writer = StateWriter::default();
+        for id in 1..=100 {
+            writer.enqueue_at(path.clone(), snapshot(revision, &[], &[], &[id]));
+        }
+        drop(writer);
+        assert_eq!(
+            SessionTree::load_from_path_with_store(&path, &MemorySecretStore::new()).recent,
+            [100]
+        );
+    }
+
+    #[test]
+    fn concurrent_writers_reject_stale_profiles_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let jobs = [1, 2].map(|id| {
+                let path = &path;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    SessionTree::persist_to_path(path, 0, &[], &[], &[id])
+                })
+            });
+            assert_eq!(
+                jobs.map(|j| j.join().unwrap())
+                    .iter()
+                    .filter(|r| r.is_ok())
+                    .count(),
+                1
+            );
+        });
+        save(&path, 1, &[], &[], &[9]).unwrap();
+        assert!(save(&path, 0, &[], &[], &[7]).is_err());
+        let loaded = SessionTree::load_from_path_with_store(&path, &MemorySecretStore::new());
+        assert_eq!(loaded.recent, [9]);
+    }
+
+    #[test]
     fn metadata_survives_restart_without_rewriting_profiles_or_copying_credentials() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.json");
@@ -109,9 +178,14 @@ mod tests {
             key_file: None,
             system: None,
         };
-        let rev =
-            SessionTree::persist_to_path(&path, &[SessionEntry::Session(record.clone())], &[], &[])
-                .unwrap();
+        let rev = SessionTree::persist_to_path(
+            &path,
+            0,
+            &[SessionEntry::Session(record.clone())],
+            &[],
+            &[],
+        )
+        .unwrap();
         let original = std::fs::read(&path).unwrap();
         record.password = Some("never-store".into());
         record.system = Some("ubuntu".into());
@@ -149,9 +223,60 @@ mod tests {
                 .system
                 .is_none()
         );
-        SessionTree::persist_to_path(&path, &[], &[], &[]).unwrap();
+        SessionTree::persist_to_path(&path, rev, &[], &[], &[]).unwrap();
         assert!(load().recent.is_empty());
         std::fs::write(state, b"broken").unwrap();
         assert!(load().recent.is_empty());
+    }
+}
+
+/// A single writer and one replaceable pending snapshot. No secrets cross threads.
+#[derive(Default)]
+pub struct StateWriter {
+    pending: std::sync::Arc<std::sync::Mutex<Option<State>>>,
+    worker: Option<(std::sync::mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>,
+}
+
+impl StateWriter {
+    pub fn enqueue(
+        &mut self,
+        revision: u64,
+        entries: &[SessionEntry],
+        expanded: &[u64],
+        recent: &[u64],
+    ) {
+        self.enqueue_at(
+            crate::sessions_config_path(),
+            snapshot(revision, entries, expanded, recent),
+        );
+    }
+
+    fn enqueue_at(&mut self, path: std::path::PathBuf, state: State) {
+        *self.pending.lock().unwrap() = Some(state);
+        let (notify, _) = self.worker.get_or_insert_with(|| {
+            let pending = self.pending.clone();
+            let (notify, wake) = std::sync::mpsc::sync_channel(1);
+            let task = std::thread::spawn(move || {
+                while wake.recv().is_ok() {
+                    let state = pending.lock().unwrap().take();
+                    if let Some(state) = state
+                        && let Err(error) = state.save(&path)
+                    {
+                        eprintln!("[sessions] 保存会话状态失败：{error}");
+                    }
+                }
+            });
+            (notify, task)
+        });
+        // A full wake channel already guarantees the latest snapshot will be taken.
+        let _ = notify.try_send(());
+    }
+}
+impl Drop for StateWriter {
+    fn drop(&mut self) {
+        if let Some((notify, task)) = self.worker.take() {
+            drop(notify);
+            let _ = task.join();
+        }
     }
 }
