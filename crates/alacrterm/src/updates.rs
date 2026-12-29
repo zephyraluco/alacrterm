@@ -377,6 +377,7 @@ impl Updates {
         self.poll(cx);
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
+        self.notice.clear();
         self.phase = Phase::Downloading { update, percent: 0 };
         let spawned = std::thread::Builder::new()
             .name("update-download".into())
@@ -548,6 +549,7 @@ impl Updates {
         let Phase::Ready { update, package } = self.phase.clone() else {
             return None;
         };
+        self.notice.clear();
         self.phase = Phase::Preparing {
             update: update.clone(),
             package: package.clone(),

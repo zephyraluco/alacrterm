@@ -1,5 +1,6 @@
 //! 「新建会话」对话框：收集 SSH 连接参数，只往会话列表加一条记录、不开终端。
 
+use super::field_label;
 use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, Context, Entity, IntoElement, ParentElement as _,
     PathPromptOptions, Styled as _, Window, div, px,
@@ -216,15 +217,6 @@ fn field(label: &'static str, input: &Entity<InputState>, cx: &App) -> AnyElemen
         .gap_1()
         .child(field_label(label, cx))
         .child(Input::new(input))
-        .into_any_element()
-}
-
-/// 字段标题。
-fn field_label(text: &'static str, cx: &App) -> AnyElement {
-    div()
-        .text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
         .into_any_element()
 }
 
