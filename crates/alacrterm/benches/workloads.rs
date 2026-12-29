@@ -96,9 +96,11 @@ fn application(c: &mut Criterion) {
             })
         })
         .collect();
-    let persist = || SessionTree::persist_to_path(&path, &entries, &[], &[1]).unwrap();
+    let mut revision = 0;
+    let mut persist =
+        || revision = SessionTree::persist_to_path(&path, revision, &entries, &[], &[1]).unwrap();
     persist();
-    c.bench_function("save_sessions/1000", |b| b.iter(persist));
+    c.bench_function("save_sessions/1000", |b| b.iter(&mut persist));
 }
 
 fn runtime(c: &mut Criterion) {
