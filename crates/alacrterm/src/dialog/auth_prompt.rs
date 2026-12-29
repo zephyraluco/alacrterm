@@ -8,6 +8,7 @@ use gpui_kit::component::{
     ActiveTheme as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::{DialogAction, DialogClose, DialogFooter},
+    h_flex,
     input::{Input, InputState},
     v_flex,
 };
@@ -124,9 +125,19 @@ fn auth_prompt_body(
     let muted = cx.theme().muted_foreground;
     let danger = cx.theme().danger;
 
-    let mut content = v_flex()
-        .gap_3()
-        .child(super::detail_panel(cx).child(super::detail_row("主机", prompt.endpoint(), cx)));
+    let mut content = v_flex().gap_3().child(
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("主机"),
+            )
+            .child(div().text_sm().child(prompt.endpoint())),
+    );
 
     match &prompt.kind {
         AuthPromptKind::KeyPassphrase {
@@ -158,7 +169,7 @@ fn auth_prompt_body(
         content = content.child(
             v_flex()
                 .gap_1()
-                .child(super::field_label(label.clone(), cx))
+                .child(div().text_sm().text_color(muted).child(label.clone()))
                 .child(Input::new(input)),
         );
     }

@@ -7,7 +7,7 @@ use gpui_kit::component::{
     ActiveTheme as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::{DialogAction, DialogClose, DialogFooter},
-    v_flex,
+    h_flex, v_flex,
 };
 use views::terminal::HostKeyPromptHandler;
 use views::terminal::model::{HostKeyDecision, HostKeyPrompt};
@@ -68,18 +68,24 @@ impl AppRoot {
 /// 对话框正文。
 fn host_key_body(prompt: &HostKeyPrompt, cx: &App) -> gpui::AnyElement {
     let muted = cx.theme().muted_foreground;
+    let line = |label: &'static str, value: String| {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(div().flex_shrink_0().text_color(muted).child(label))
+            .child(value)
+            .into_any_element()
+    };
+
     v_flex()
-        .gap_3()
+        .gap_2()
+        .child(line("主机", prompt.endpoint()))
+        .child(line("密钥类型", prompt.key_type.clone()))
         .child(
-            super::detail_panel(cx)
-                .child(super::detail_row("主机", prompt.endpoint(), cx))
-                .child(super::detail_row("密钥类型", prompt.key_type.clone(), cx))
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(super::field_label("指纹", cx))
-                        .child(prompt.fingerprint.clone()),
-                ),
+            v_flex()
+                .gap_1()
+                .child(div().text_color(muted).child("指纹"))
+                .child(div().child(prompt.fingerprint.clone())),
         )
         .child(
             div()
