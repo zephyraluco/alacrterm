@@ -109,6 +109,57 @@ pub(crate) fn restore(path: &Path, loaded: &mut LoadedSessions) {
     }
 }
 
+/// A single writer and one replaceable pending snapshot. No secrets cross threads.
+#[derive(Default)]
+pub struct StateWriter {
+    pending: std::sync::Arc<std::sync::Mutex<Option<State>>>,
+    worker: Option<(std::sync::mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>,
+}
+
+impl StateWriter {
+    pub fn enqueue(
+        &mut self,
+        revision: u64,
+        entries: &[SessionEntry],
+        expanded: &[u64],
+        recent: &[u64],
+    ) {
+        self.enqueue_at(
+            crate::sessions_config_path(),
+            snapshot(revision, entries, expanded, recent),
+        );
+    }
+
+    fn enqueue_at(&mut self, path: std::path::PathBuf, state: State) {
+        *self.pending.lock().unwrap() = Some(state);
+        let (notify, _) = self.worker.get_or_insert_with(|| {
+            let pending = self.pending.clone();
+            let (notify, wake) = std::sync::mpsc::sync_channel(1);
+            let task = std::thread::spawn(move || {
+                while wake.recv().is_ok() {
+                    let state = pending.lock().unwrap().take();
+                    if let Some(state) = state
+                        && let Err(error) = state.save(&path)
+                    {
+                        eprintln!("[sessions] 保存会话状态失败：{error}");
+                    }
+                }
+            });
+            (notify, task)
+        });
+        // A full wake channel already guarantees the latest snapshot will be taken.
+        let _ = notify.try_send(());
+    }
+}
+impl Drop for StateWriter {
+    fn drop(&mut self) {
+        if let Some((notify, task)) = self.worker.take() {
+            drop(notify);
+            let _ = task.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,56 +278,5 @@ mod tests {
         assert!(load().recent.is_empty());
         std::fs::write(state, b"broken").unwrap();
         assert!(load().recent.is_empty());
-    }
-}
-
-/// A single writer and one replaceable pending snapshot. No secrets cross threads.
-#[derive(Default)]
-pub struct StateWriter {
-    pending: std::sync::Arc<std::sync::Mutex<Option<State>>>,
-    worker: Option<(std::sync::mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>,
-}
-
-impl StateWriter {
-    pub fn enqueue(
-        &mut self,
-        revision: u64,
-        entries: &[SessionEntry],
-        expanded: &[u64],
-        recent: &[u64],
-    ) {
-        self.enqueue_at(
-            crate::sessions_config_path(),
-            snapshot(revision, entries, expanded, recent),
-        );
-    }
-
-    fn enqueue_at(&mut self, path: std::path::PathBuf, state: State) {
-        *self.pending.lock().unwrap() = Some(state);
-        let (notify, _) = self.worker.get_or_insert_with(|| {
-            let pending = self.pending.clone();
-            let (notify, wake) = std::sync::mpsc::sync_channel(1);
-            let task = std::thread::spawn(move || {
-                while wake.recv().is_ok() {
-                    let state = pending.lock().unwrap().take();
-                    if let Some(state) = state
-                        && let Err(error) = state.save(&path)
-                    {
-                        eprintln!("[sessions] 保存会话状态失败：{error}");
-                    }
-                }
-            });
-            (notify, task)
-        });
-        // A full wake channel already guarantees the latest snapshot will be taken.
-        let _ = notify.try_send(());
-    }
-}
-impl Drop for StateWriter {
-    fn drop(&mut self) {
-        if let Some((notify, task)) = self.worker.take() {
-            drop(notify);
-            let _ = task.join();
-        }
     }
 }

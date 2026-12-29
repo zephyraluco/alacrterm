@@ -355,12 +355,24 @@ pub struct SessionTree {
 /// The lock lives on a stable sibling because profile writes replace the data file.
 /// Validate before touching the keychain and retain the guard through rollback.
 pub struct ProfileWrite {
-    _lock: std::fs::File,
+    _lock: ProfileLock,
     path: std::path::PathBuf,
     previous: PersistedSessions,
 }
 
-fn lock_profiles(path: &Path) -> std::io::Result<std::fs::File> {
+struct ProfileLock(std::fs::File);
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        // A concurrent fork may still hold a duplicate until exec. Release the
+        // lock at transaction end instead of waiting for the last descriptor.
+        if let Err(error) = self.0.unlock() {
+            eprintln!("[sessions] 释放会话文件锁失败：{error}");
+        }
+    }
+}
+
+fn lock_profiles(path: &Path) -> std::io::Result<ProfileLock> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -377,7 +389,7 @@ fn lock_profiles(path: &Path) -> std::io::Result<std::fs::File> {
         ),
         std::fs::TryLockError::Error(error) => error,
     })?;
-    Ok(file)
+    Ok(ProfileLock(file))
 }
 
 impl ProfileWrite {
@@ -749,6 +761,19 @@ mod tests {
         delete_entry_passwords, sync_record_password,
     };
     use crate::secret_store::{MemorySecretStore, SecretStore, session_password_account};
+
+    #[cfg(unix)]
+    #[test]
+    fn duplicate_descriptor_does_not_extend_the_transaction() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let guard = super::lock_profiles(&path).unwrap();
+        let inherited = guard.0.try_clone().unwrap();
+        drop(guard);
+        let next = super::lock_profiles(&path).unwrap();
+        drop(inherited);
+        drop(next);
+    }
 
     #[test]
     fn competing_process_cannot_block_or_overwrite_a_profile_edit() {
