@@ -84,7 +84,7 @@ pub(super) async fn serve_transfers(
 ) {
     let mut sftp: Option<FsConnection> = None;
 
-    while let Some(request) = requests.recv().await {
+    while let Some(mut request) = requests.recv().await {
         if sftp.is_none() {
             let connection = tokio::select! {
                 biased;
@@ -95,22 +95,28 @@ pub(super) async fn serve_transfers(
             match connection {
                 Ok(session) => sftp = Some(session),
                 Err(error) => {
-                    let _ = request
-                        .events
-                        .unbounded_send(TransferEvent::Done(Err(error)));
+                    let _ = request.events.try_send(TransferEvent::Done(Err(error)));
                     continue;
                 }
             }
         }
         let session = sftp.as_ref().expect("上面刚确认过");
 
-        let outcome = run_transfer(&request.kind, session, &request.events, &request.cancel).await;
+        // futures mpsc reserves one slot per sender. Keep the original sender
+        // exclusively for Done, even if the UI stops draining progress.
+        let outcome = run_transfer(
+            &request.kind,
+            session,
+            &mut request.events.clone(),
+            &request.cancel,
+        )
+        .await;
         if let Err(failure) = &outcome
             && failure.fatal
         {
             sftp = None;
         }
-        let _ = request.events.unbounded_send(TransferEvent::Done(
+        let _ = request.events.try_send(TransferEvent::Done(
             outcome.map_err(|failure| failure.error),
         ));
     }
@@ -124,7 +130,7 @@ pub(super) async fn serve_transfers(
 async fn run_transfer(
     kind: &TransferKind,
     session: &FsConnection,
-    events: &futures_mpsc::UnboundedSender<TransferEvent>,
+    events: &mut futures_mpsc::Sender<TransferEvent>,
     cancel: &CancelToken,
 ) -> Result<(), TransferFailure> {
     // 删除不搬字节,所以在「摊清单 + Job 循环」那套之前就分出去(它自己那套清单是
@@ -372,7 +378,7 @@ async fn collect_downloads(
 
 /// 进度上报。攒够 [`PROGRESS_STEP`] 才发一次,免得每个分块都惊动一次界面。
 struct Reporter<'a> {
-    events: &'a futures_mpsc::UnboundedSender<TransferEvent>,
+    events: &'a mut futures_mpsc::Sender<TransferEvent>,
     cancel: &'a CancelToken,
     files_total: u64,
     bytes_total: u64,
@@ -385,7 +391,7 @@ struct Reporter<'a> {
 
 impl<'a> Reporter<'a> {
     fn new(
-        events: &'a futures_mpsc::UnboundedSender<TransferEvent>,
+        events: &'a mut futures_mpsc::Sender<TransferEvent>,
         cancel: &'a CancelToken,
         jobs: &[Job],
     ) -> Self {
@@ -446,10 +452,47 @@ impl<'a> Reporter<'a> {
             bytes_total: self.bytes_total,
         };
         self.reported = self.bytes_done;
-        self.events
-            .unbounded_send(TransferEvent::Progress(progress))
-            .map_err(|_| TransferFailure::cancelled())
+        report_progress(self.events, progress)
     }
+}
+
+fn report_progress(
+    events: &mut futures_mpsc::Sender<TransferEvent>,
+    progress: TransferProgress,
+) -> Result<(), TransferFailure> {
+    match events.try_send(TransferEvent::Progress(progress)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.is_full() => Ok(()),
+        Err(_) => Err(TransferFailure::cancelled()),
+    }
+}
+
+#[tokio::test]
+async fn stalled_progress_consumer_still_receives_completion() {
+    use futures::StreamExt;
+    let (mut done, mut rx) = futures_mpsc::channel(1);
+    let mut progress = done.clone();
+    for i in 0..100 {
+        assert!(
+            report_progress(
+                &mut progress,
+                TransferProgress {
+                    label: String::new(),
+                    files_done: i,
+                    files_total: 100,
+                    bytes_done: 0,
+                    bytes_total: 0
+                }
+            )
+            .is_ok()
+        );
+    }
+    done.try_send(TransferEvent::Done(Ok(()))).unwrap();
+    drop(progress);
+    drop(done);
+    let events = rx.by_ref().collect::<Vec<_>>().await;
+    assert!(events.len() <= 3);
+    assert!(matches!(events.last(), Some(TransferEvent::Done(Ok(())))));
 }
 
 /// 删除一棵树(或者一个文件):先把要删的摊成清单,再一个个删。
@@ -460,7 +503,7 @@ async fn remove_tree(
     session: &SftpSession,
     path: &str,
     is_dir: bool,
-    events: &futures_mpsc::UnboundedSender<TransferEvent>,
+    events: &mut futures_mpsc::Sender<TransferEvent>,
     cancel: &CancelToken,
 ) -> Result<(), TransferFailure> {
     let mut targets: Vec<(String, bool)> = Vec::new();
@@ -479,15 +522,16 @@ async fn remove_tree(
         };
         outcome.map_err(TransferFailure::from_sftp)?;
         // 发不出去 = 宿主把行收掉了(取消了)⇒ 按取消算。
-        events
-            .unbounded_send(TransferEvent::Progress(TransferProgress {
+        report_progress(
+            events,
+            TransferProgress {
                 label: label.clone(),
                 files_done: ix as u64 + 1,
                 files_total: total,
                 bytes_done: 0,
                 bytes_total: 0,
-            }))
-            .map_err(|_| TransferFailure::cancelled())?;
+            },
+        )?;
     }
     Ok(())
 }
@@ -983,8 +1027,8 @@ mod staged_upload_tests {
             local_file: source.clone(),
             remote_file: destination.to_string_lossy().into_owned(),
         };
-        let (events, _receiver) = futures_mpsc::unbounded();
-        run_transfer(&kind, &connection, &events, &CancelToken::default())
+        let (mut events, _receiver) = futures_mpsc::channel(8);
+        run_transfer(&kind, &connection, &mut events, &CancelToken::default())
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.error));
         assert_eq!(std::fs::read(&destination).unwrap(), b"new document");
@@ -993,7 +1037,7 @@ mod staged_upload_tests {
         connection.posix_rename = false;
         std::fs::write(&source, b"must not replace").unwrap();
         assert!(
-            run_transfer(&kind, &connection, &events, &CancelToken::default())
+            run_transfer(&kind, &connection, &mut events, &CancelToken::default())
                 .await
                 .is_err()
         );

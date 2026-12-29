@@ -83,7 +83,7 @@ pub enum TransferEvent {
 /// 丢掉就等于取消**(worker 发现没人要结果就停) —— 窗口关掉时不用专门清理。
 #[derive(Debug)]
 pub struct Transfer {
-    pub events: futures_mpsc::UnboundedReceiver<TransferEvent>,
+    pub events: futures_mpsc::Receiver<TransferEvent>,
     pub cancel: CancelToken,
 }
 

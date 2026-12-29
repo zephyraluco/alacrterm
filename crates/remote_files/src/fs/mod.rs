@@ -358,7 +358,7 @@ impl SshFs {
     /// 结果走 [`TransferEvent::Done`],所以任务没起成也不会有回执 —— 而是 `events` 通道
     /// 直接读到 `None`(调用方按「任务已退出」处理)。
     fn send_transfer(&self, kind: TransferKind) -> Transfer {
-        let (events, receiver) = futures_mpsc::unbounded();
+        let (events, receiver) = futures_mpsc::channel(8);
         let cancel = CancelToken::default();
         {
             let mut pending = self.0.pending.lock().expect("transfer registry poisoned");
@@ -388,13 +388,12 @@ impl SshFs {
                         cancel,
                     };
                 }
-                Err(TrySendError::Full(request)) => {
-                    let _ =
-                        request
-                            .events
-                            .unbounded_send(TransferEvent::Done(Err(SshError::Sftp(
-                                "传输队列已满，请稍后重试".into(),
-                            ))));
+                Err(TrySendError::Full(mut request)) => {
+                    let _ = request
+                        .events
+                        .try_send(TransferEvent::Done(Err(SshError::Sftp(
+                            "传输队列已满，请稍后重试".into(),
+                        ))));
                     break;
                 }
                 // 任务已退出:请求原样还了回来,重起一个任务再发。
@@ -484,7 +483,7 @@ enum Reply {
 /// 一次传输请求。没有应答通道:进度与结果都走 `events`(见 [`TransferEvent`])。
 struct TransferRequest {
     kind: TransferKind,
-    events: futures_mpsc::UnboundedSender<TransferEvent>,
+    events: futures_mpsc::Sender<TransferEvent>,
     cancel: CancelToken,
 }
 
@@ -615,7 +614,7 @@ async fn serve(connector: SubsystemConnector, mut requests: Receiver<Request>) {
             continue;
         }
         // Dropping a read may leave an open directory or file handle. Discard
-        // only that subsystem channel. Never replay or abort an issued mutation.
+        // only that subsystem channel. Do not cancel an issued mutation on receiver drop or replay it on timeout.
         let outcome = tokio::select! {
             biased;
             _ = request.reply.cancellation(), if !writable => {
