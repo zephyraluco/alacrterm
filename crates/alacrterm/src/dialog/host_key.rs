@@ -1,4 +1,4 @@
-//! 「未知主机密钥」确认对话框：首次连接主机时让用户核对指纹。
+//! 首次连接或主机密钥变更时核对指纹。
 
 use gpui::{
     App, Context, IntoElement, ParentElement as _, Styled as _, WeakEntity, Window, div, px,
@@ -28,19 +28,32 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let changed = prompt.previous_fingerprint.is_some();
+
         window.open_dialog(cx, move |dialog, _window, cx| {
             let accept = prompt.clone();
             let reject = prompt.clone();
             let body = host_key_body(&prompt, cx);
-
-            let footer = ui::dialog::footer(Some("不信任"), "信任并继续", true);
+            let footer = if changed {
+                ui::dialog::footer(Some("取消"), "更新", true)
+            } else {
+                ui::dialog::footer(Some("不信任"), "信任并继续", true)
+            };
 
             dialog
-                .title("未知主机密钥")
-                .w(px(460.))
+                .title(if changed {
+                    "主机密钥已变更"
+                } else {
+                    "未知主机密钥"
+                })
+                .w(px(480.))
                 .footer(footer)
                 .on_ok(move |_, _, _| {
-                    accept.respond(HostKeyDecision::Accept);
+                    accept.respond(if changed {
+                        HostKeyDecision::Replace
+                    } else {
+                        HostKeyDecision::Accept
+                    });
                     true
                 })
                 .on_cancel(move |_, _, _| {
@@ -59,31 +72,38 @@ impl AppRoot {
 /// 对话框正文。
 fn host_key_body(prompt: &HostKeyPrompt, cx: &App) -> gpui::AnyElement {
     let muted = cx.theme().muted_foreground;
-    let line = |label: &'static str, value: String| {
+    let fingerprint = |label: &'static str, value: &str| {
+        v_flex()
+            .gap_1()
+            .child(div().text_color(muted).child(label))
+            .child(div().text_sm().child(value.to_owned()))
+    };
+    let body = v_flex().gap_2().child(
         h_flex()
             .gap_2()
+            .flex_wrap()
             .items_center()
-            .child(div().flex_shrink_0().text_color(muted).child(label))
-            .child(value)
+            .child(prompt.endpoint())
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(prompt.key_type.clone()),
+            ),
+    );
+    if let Some(old) = &prompt.previous_fingerprint {
+        body.child(fingerprint("旧指纹", old))
+            .child(fingerprint("新指纹", &prompt.fingerprint))
             .into_any_element()
-    };
-
-    v_flex()
-        .gap_2()
-        .child(line("主机", prompt.endpoint()))
-        .child(line("密钥类型", prompt.key_type.clone()))
-        .child(
-            v_flex()
-                .gap_1()
-                .child(div().text_color(muted).child("指纹"))
-                .child(div().child(prompt.fingerprint.clone())),
-        )
-        .child(
-            div()
-                .pt_1()
-                .text_xs()
-                .text_color(muted)
-                .child("请与服务器管理员核对指纹。信任后它会记进 known_hosts，下次不再询问。"),
-        )
-        .into_any_element()
+    } else {
+        body.child(fingerprint("指纹", &prompt.fingerprint))
+            .child(
+                div()
+                    .pt_1()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("请向管理员核对指纹。信任后将保存此密钥。"),
+            )
+            .into_any_element()
+    }
 }

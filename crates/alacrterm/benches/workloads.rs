@@ -1,4 +1,4 @@
-//! Deterministic workloads without a display, network or system keychain.
+//! Deterministic workloads without a display, network or local vault.
 use alacritty_terminal::{
     event::VoidListener,
     grid::Dimensions,
@@ -90,7 +90,6 @@ fn application(c: &mut Criterion) {
                 host: "example.invalid".into(),
                 port: 22,
                 password: None,
-                has_password: false,
                 system: None,
                 key_file: None,
             })
@@ -98,7 +97,7 @@ fn application(c: &mut Criterion) {
         .collect();
     let mut revision = 0;
     let mut persist =
-        || revision = SessionTree::persist_to_path(&path, revision, &entries, &[], &[1]).unwrap();
+        || revision = SessionTree::persist_to_path(&path, revision, &entries, &[1]).unwrap();
     persist();
     c.bench_function("save_sessions/1000", |b| b.iter(&mut persist));
 }

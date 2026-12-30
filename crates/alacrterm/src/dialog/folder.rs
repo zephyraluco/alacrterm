@@ -33,13 +33,19 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(parent) = self
+            .sessions
+            .read(cx)
+            .target(parent.as_deref().unwrap_or_default())
+        else {
+            return;
+        };
         let form = FolderForm::new(window, cx);
         let sessions = self.sessions.clone();
 
         window.open_dialog(cx, move |dialog, _window, cx| {
             let form_for_ok = form.clone();
             let sessions_for_ok = sessions.clone();
-            let parent_for_ok = parent.clone();
             let valid = !form.trimmed_name(cx).is_empty();
 
             let footer = ui::dialog::footer(Some("取消"), "创建", valid);
@@ -53,7 +59,6 @@ impl AppRoot {
                     if name.is_empty() {
                         return false;
                     }
-                    let parent = parent_for_ok.clone();
                     sessions_for_ok
                         .update(cx, |state, cx| state.add_folder(name.into(), parent, cx));
                     true

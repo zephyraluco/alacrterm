@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 use ssh::{
-    AuthPromptKind, AuthPromptResponse, HostKeyDecision, HostKeyPolicy, SshAuth, SshEvent,
+    AuthPromptKind, AuthPromptResponse, HostKeyDecision, HostKeyPolicy, LoginPassword, SshEvent,
     SshParams, SshSession, SshSize,
 };
 
@@ -50,7 +50,7 @@ async fn connect(
     futures::channel::mpsc::UnboundedReceiver<SshEvent>,
 ) {
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.password = LoginPassword::Saved(PASSWORD.into());
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts);
 
@@ -344,7 +344,7 @@ async fn strict_policy_rejects_an_unknown_host() {
     let known_hosts = temp_known_hosts("strict");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.password = LoginPassword::Saved(PASSWORD.into());
     params.host_key = HostKeyPolicy::Strict;
     params.known_hosts = Some(known_hosts.clone());
 
@@ -372,7 +372,7 @@ async fn ask_policy_connects_after_the_user_trusts() {
     let known_hosts = temp_known_hosts("ask-accept");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.password = LoginPassword::Saved(PASSWORD.into());
     // 不设 host_key = 用默认的 Ask。
     params.known_hosts = Some(known_hosts.clone());
 
@@ -405,7 +405,7 @@ async fn ask_policy_rejects_when_the_user_declines() {
     let known_hosts = temp_known_hosts("ask-reject");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.password = LoginPassword::Saved(PASSWORD.into());
     params.known_hosts = Some(known_hosts.clone());
 
     let (tx, mut events) = futures::channel::mpsc::unbounded();
@@ -434,7 +434,7 @@ async fn filesystem_lists_the_remote_directory() {
     let known_hosts = temp_known_hosts("fs-list");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.password = LoginPassword::Saved(PASSWORD.into());
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
 
@@ -480,7 +480,7 @@ async fn filesystem_upload_download_round_trip() {
     let known_hosts = temp_known_hosts("fs-transfer");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.password = LoginPassword::Saved(PASSWORD.into());
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
 
@@ -552,7 +552,7 @@ async fn filesystem_uploads_a_directory_recursively() {
     let known_hosts = temp_known_hosts("fs-upload-dir");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.password = LoginPassword::Saved(PASSWORD.into());
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
 
@@ -607,7 +607,7 @@ async fn filesystem_writes_back_a_single_file() {
     let known_hosts = temp_known_hosts("fs-write-back");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.password = LoginPassword::Saved(PASSWORD.into());
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
 
@@ -684,7 +684,7 @@ async fn filesystem_creates_renames_and_removes() {
     let known_hosts = temp_known_hosts("fs-edit");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.password = LoginPassword::Saved(PASSWORD.into());
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
 
@@ -779,7 +779,7 @@ async fn cancelled_transfer_reports_cancelled() {
     let known_hosts = temp_known_hosts("fs-cancel");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.password = LoginPassword::Saved(PASSWORD.into());
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
 
@@ -853,7 +853,7 @@ async fn filesystem_reports_when_it_has_no_prompt_channel() {
     let known_hosts = temp_known_hosts("fs-ask");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.password = LoginPassword::Saved(PASSWORD.into());
     params.known_hosts = Some(known_hosts.clone());
 
     let error = match SshFs::new(params).home_dir().await {
@@ -871,7 +871,7 @@ async fn wrong_password_fails_with_a_reason() {
     let known_hosts = temp_known_hosts("badpass");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password("definitely-not-it".to_string());
+    params.password = LoginPassword::Saved("definitely-not-it".into());
     // 这个用例只测认证失败 ⇒ 主机密钥用 accept-new,免得半路多一道确认。
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
@@ -1325,7 +1325,7 @@ async fn cancelling_active_upload_and_download_removes_partial_destinations() {
     let port = local_server::serve().await.unwrap();
     let known_hosts = temp_known_hosts("fs-cancel-cleanup");
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.password = LoginPassword::Saved(PASSWORD.into());
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
     let fs = SshFs::new(params);
@@ -1560,6 +1560,156 @@ async fn encrypted_private_key_prompts_for_passphrase_retries_and_shares_key_wit
 }
 
 #[tokio::test]
+async fn saved_password_only_tries_an_explicit_key_before_password() {
+    use std::sync::atomic::Ordering;
+    let (port, stats) = local_server::serve_counted().await.unwrap();
+    let known_hosts = temp_known_hosts("saved-password-order");
+    let key_path = temp_known_hosts("explicit-password-order");
+    std::fs::write(&key_path, ENCRYPTED_ED25519_KEY).unwrap();
+    let mut params = SshParams::new("127.0.0.1", port, "tester").with_password(PASSWORD);
+    params.host_key = HostKeyPolicy::AcceptNew;
+    params.known_hosts = Some(known_hosts.clone());
+    for explicit in [false, true] {
+        if explicit {
+            params = params.with_key_file(&key_path);
+        }
+        let (tx, mut events) = futures::channel::mpsc::unbounded();
+        let session = SshSession::connect(params.clone(), SshSize::cells(80, 24), tx).unwrap();
+        if explicit {
+            let prompt = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match events.next().await.unwrap() {
+                        SshEvent::AuthPrompt(prompt) => break prompt,
+                        SshEvent::Status(_) => {}
+                        event => panic!("expected key passphrase first, got {event:?}"),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(matches!(prompt.kind, AuthPromptKind::KeyPassphrase { .. }));
+            prompt.respond(AuthPromptResponse::Submit(vec!["test".into()]));
+        }
+        expect_text(&mut events, PROMPT).await;
+        assert_eq!(
+            stats.public_key_attempts.load(Ordering::SeqCst),
+            usize::from(explicit)
+        );
+        session.disconnect();
+    }
+    let _ = std::fs::remove_file(key_path);
+    let _ = std::fs::remove_file(known_hosts);
+}
+
+#[tokio::test]
+async fn rejected_public_key_falls_back_to_one_password_prompt() {
+    let port = local_server::serve().await.unwrap();
+    let known_hosts = temp_known_hosts("manual-password");
+    let key_path = temp_known_hosts("rejected-ed25519");
+    std::fs::write(&key_path, ENCRYPTED_ED25519_KEY).unwrap();
+    let mut params = SshParams::new("127.0.0.1", port, "tester").with_key_file(&key_path);
+    params.host_key = HostKeyPolicy::AcceptNew;
+    params.known_hosts = Some(known_hosts.clone());
+    params.prompt_password = true;
+    for cancel in [false, true] {
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let session = SshSession::connect(params.clone(), SshSize::cells(80, 24), tx).unwrap();
+        let mut confirmation = None;
+        let mut prompted = false;
+        let mut text = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            match tokio::time::timeout_at(deadline, rx.next())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                SshEvent::AuthPrompt(prompt) => match &prompt.kind {
+                    AuthPromptKind::KeyPassphrase { .. } => {
+                        prompt.respond(AuthPromptResponse::Submit(vec!["test".into()]))
+                    }
+                    AuthPromptKind::Password => {
+                        assert!(!prompted);
+                        prompted = true;
+                        if cancel {
+                            prompt.respond(AuthPromptResponse::Cancel)
+                        } else {
+                            confirmation = Some(prompt.submit_and_save(vec![PASSWORD.into()]));
+                        }
+                    }
+                    other => panic!("unexpected prompt {other:?}"),
+                },
+                SshEvent::Data(bytes) => {
+                    text.push_str(&String::from_utf8_lossy(&bytes));
+                    if text.contains(PROMPT) {
+                        assert!(!cancel);
+                        break;
+                    }
+                }
+                SshEvent::Closed { reason, .. } => {
+                    assert!(
+                        cancel
+                            && reason
+                                .as_deref()
+                                .is_some_and(|r| r.contains("已取消密码认证")),
+                        "{reason:?}"
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(prompted);
+        if !cancel {
+            assert_eq!(confirmation.unwrap().await.unwrap().expose(), PASSWORD);
+            let transport = session.subsystems().dedicated().await.unwrap();
+            let _stream = transport.open("sftp").await.unwrap();
+        }
+        session.disconnect();
+    }
+    let _ = std::fs::remove_file(key_path);
+    let _ = std::fs::remove_file(known_hosts);
+}
+
+#[tokio::test]
+async fn accepted_key_can_require_a_password_as_second_factor() {
+    let key = russh::keys::decode_secret_key(ENCRYPTED_ED25519_KEY, Some("test")).unwrap();
+    let port = local_server::serve_with_pubkey(key.public_key().clone())
+        .await
+        .unwrap();
+    let known = temp_known_hosts("key-mfa");
+    let path = temp_known_hosts("key-mfa-private");
+    std::fs::write(&path, ENCRYPTED_ED25519_KEY).unwrap();
+    let mut params = SshParams::new("127.0.0.1", port, "key-and-password")
+        .with_key_file(&path)
+        .with_password(PASSWORD);
+    params.known_hosts = Some(known.clone());
+    params.host_key = HostKeyPolicy::AcceptNew;
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let session = SshSession::connect(params, SshSize::cells(80, 24), tx).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.next().await.unwrap() {
+                SshEvent::Status(_) => {}
+                SshEvent::AuthPrompt(p) => {
+                    assert!(matches!(p.kind, AuthPromptKind::KeyPassphrase { .. }));
+                    p.respond(AuthPromptResponse::Submit(vec!["test".into()]));
+                    break;
+                }
+                e => panic!("{e:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    expect_text(&mut rx, PROMPT).await;
+    session.subsystems().dedicated().await.unwrap();
+    session.disconnect();
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(known);
+}
+
+#[tokio::test]
 async fn keyboard_interactive_handles_multi_prompt_and_cancel() {
     let port = local_server::serve_keyboard_interactive("654321")
         .await
@@ -1567,7 +1717,7 @@ async fn keyboard_interactive_handles_multi_prompt_and_cancel() {
     let known_hosts = temp_known_hosts("keyboard-interactive");
 
     // 1. 成功提交多字段质询（密码隐藏 + OTP 明文）。
-    let mut params = SshParams::new("127.0.0.1", port, "tester");
+    let mut params = SshParams::new("127.0.0.1", port, "tester").with_password(PASSWORD);
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
 
@@ -1593,6 +1743,8 @@ async fn keyboard_interactive_handles_multi_prompt_and_cancel() {
                 else {
                     panic!("expected KeyboardInteractive prompt, got {:?}", prompt.kind);
                 };
+                assert_eq!(prompt.password_prefill(), Some(PASSWORD));
+                assert_eq!(prompt.kind.password_index(), Some(0));
                 assert_eq!(name, "Bastion 2FA");
                 assert!(instructions.contains("one-time code"));
                 assert_eq!(prompts.len(), 2);
@@ -1621,7 +1773,29 @@ async fn keyboard_interactive_handles_multi_prompt_and_cancel() {
     assert!(text.contains(PROMPT));
     session.disconnect();
 
-    // 2. 用户取消质询时应立刻干净失败。
+    // OTP 错误时，即使请求保存登录密码也不能收到确认。
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let session = SshSession::connect(params.clone(), SshSize::cells(80, 24), tx).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut confirmation = None;
+        loop {
+            match rx.next().await.unwrap() {
+                SshEvent::Status(_) => {}
+                SshEvent::AuthPrompt(p) => {
+                    assert!(confirmation.is_none());
+                    confirmation = Some(p.submit_and_save(vec![PASSWORD.into(), "wrong".into()]));
+                }
+                SshEvent::Closed { .. } => break,
+                e => panic!("unexpected event: {e:?}"),
+            }
+        }
+        assert!(confirmation.unwrap().await.is_err());
+    })
+    .await
+    .unwrap();
+    session.disconnect();
+
+    // 用户取消质询时应立刻干净失败。
     let (tx, mut rx) = futures::channel::mpsc::unbounded();
     let session = SshSession::connect(params, SshSize::cells(80, 24), tx).unwrap();
     let mut cancel_reason = None;
@@ -1654,4 +1828,110 @@ async fn keyboard_interactive_handles_multi_prompt_and_cancel() {
     );
     session.disconnect();
     let _ = std::fs::remove_file(known_hosts);
+}
+
+#[tokio::test]
+async fn changed_host_key_requires_explicit_verified_replacement() {
+    let port = local_server::serve().await.unwrap();
+    let path = temp_known_hosts("changed");
+    let key = russh::keys::decode_secret_key(ENCRYPTED_ED25519_KEY, Some("test")).unwrap();
+    let old = key.public_key().to_openssh().unwrap();
+    let original = format!("# comment\nother,[127.0.0.1]:{port} {old} note\n");
+    let mut params = SshParams::new("127.0.0.1", port, "tester").with_password(PASSWORD);
+    params.known_hosts = Some(path.clone());
+    for policy in [HostKeyPolicy::Strict, HostKeyPolicy::AcceptNew] {
+        std::fs::write(&path, &original).unwrap();
+        params.host_key = policy;
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let _session = SshSession::connect(params.clone(), SshSize::cells(80, 24), tx).unwrap();
+        assert!(collect_failure(&mut rx).await.contains("已变更"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+    params.host_key = HostKeyPolicy::Ask;
+    for (decision, edit) in [
+        (HostKeyDecision::Reject, false),
+        (HostKeyDecision::Accept, false),
+        (HostKeyDecision::Replace, true),
+        (HostKeyDecision::Replace, false),
+    ] {
+        std::fs::write(&path, &original).unwrap();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let session = SshSession::connect(params.clone(), SshSize::cells(80, 24), tx).unwrap();
+        let prompt = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match rx.next().await.unwrap() {
+                    SshEvent::Status(_) => {}
+                    SshEvent::HostKeyPrompt(p) => break p,
+                    e => panic!("{e:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let fingerprint = key.public_key().fingerprint(Default::default()).to_string();
+        assert_eq!(prompt.previous_fingerprint.as_ref(), Some(&fingerprint));
+        assert_ne!(prompt.fingerprint, fingerprint);
+        let current = if edit {
+            format!("{original}# edited\n")
+        } else {
+            original.clone()
+        };
+        if edit {
+            std::fs::write(&path, &current).unwrap();
+        }
+        prompt.respond(decision);
+        if edit || decision != HostKeyDecision::Replace {
+            collect_failure(&mut rx).await;
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
+        } else {
+            expect_text(&mut rx, PROMPT).await;
+            assert!(
+                std::fs::read_to_string(&path)
+                    .unwrap()
+                    .starts_with(&format!("# comment\nother {old} note\n"))
+            );
+            session.subsystems().dedicated().await.unwrap();
+        }
+        session.disconnect();
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_key_unlock_stops_before_saved_password() {
+    let (port, stats) = local_server::serve_counted().await.unwrap();
+    let known = temp_known_hosts("cancel-key-known");
+    let path = temp_known_hosts("cancel-key");
+    std::fs::write(&path, ENCRYPTED_ED25519_KEY).unwrap();
+    let mut params = SshParams::new("127.0.0.1", port, "tester")
+        .with_key_file(&path)
+        .with_password(PASSWORD);
+    params.host_key = HostKeyPolicy::AcceptNew;
+    params.known_hosts = Some(known.clone());
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let _session = SshSession::connect(params, SshSize::cells(80, 24), tx).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.next().await.unwrap() {
+                SshEvent::Status(_) => {}
+                SshEvent::AuthPrompt(p) => {
+                    assert!(matches!(p.kind, AuthPromptKind::KeyPassphrase { .. }));
+                    p.respond(AuthPromptResponse::Cancel);
+                    break;
+                }
+                e => panic!("unexpected event {e:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(collect_failure(&mut rx).await.contains("已取消"));
+    assert_eq!(
+        stats
+            .authentications
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(known);
 }

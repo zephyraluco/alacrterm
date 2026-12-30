@@ -66,7 +66,7 @@ pub use remote_files::{
 /// 视图层与应用层不必自己依赖 `ssh`。
 pub use ssh::{
     AUTH_PROMPT_TIMEOUT, AuthPrompt, AuthPromptKind, AuthPromptResponse, HostKeyDecision,
-    HostKeyPrompt, KeyboardInteractiveChallenge, SshAuth, SshError, SshExec, SshParams,
+    HostKeyPrompt, KeyboardInteractiveChallenge, SshError, SshExec, SshParams,
 };
 
 use gpui::{

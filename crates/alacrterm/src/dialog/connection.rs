@@ -16,6 +16,7 @@ use ui::dialog::{field, field_label};
 
 use crate::AppRoot;
 use crate::sessions::{SessionPath, SessionRecord};
+use sessions::session::PasswordChange;
 
 const DEFAULT_SSH_PORT: u16 = 22;
 
@@ -28,7 +29,8 @@ pub(crate) struct ConnectionForm {
     name: Entity<InputState>,
     user: Entity<InputState>,
     password: Entity<InputState>,
-    password_unavailable: bool,
+    saved_password: bool,
+    clear_password: Rc<Cell<bool>>,
     key_file: Entity<InputState>,
 }
 
@@ -40,9 +42,8 @@ impl ConnectionForm {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("例如：生产服务器"));
         let user = cx.new(|cx| InputState::new(window, cx).placeholder("例如：root"));
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
-        let key_file = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("可选，留空自动尝试 ssh-agent 与 ~/.ssh")
-        });
+        let key_file =
+            cx.new(|cx| InputState::new(window, cx).placeholder("未填密码和私钥时尝试 SSH Agent"));
 
         let touched = Rc::new([Cell::new(false), Cell::new(false), Cell::new(false)]);
         for (index, input) in [&host, &name, &user].into_iter().enumerate() {
@@ -63,20 +64,20 @@ impl ConnectionForm {
             name,
             user,
             password,
-            password_unavailable: false,
+            saved_password: false,
+            clear_password: Rc::new(Cell::new(false)),
             key_file,
         }
     }
 
     fn from_record(record: &SessionRecord, window: &mut Window, cx: &mut Context<AppRoot>) -> Self {
         let mut form = Self::new(window, cx);
-        form.password_unavailable = record.has_password && record.password.is_none();
+        form.saved_password = record.password.is_some();
         for (input, value) in [
             (&form.host, record.host.clone()),
             (&form.port, record.port.to_string()),
             (&form.name, record.name.to_string()),
             (&form.user, record.user.clone()),
-            (&form.password, record.password.clone().unwrap_or_default()),
             (&form.key_file, record.key_file.clone().unwrap_or_default()),
         ] {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
@@ -111,7 +112,6 @@ impl ConnectionForm {
         if !self.is_valid(cx) {
             return None;
         }
-        let password = self.password.read(cx).value().to_string();
         let key_file = self.trimmed(&self.key_file, cx);
         Some(SessionRecord {
             id: 0,
@@ -119,8 +119,7 @@ impl ConnectionForm {
             user: self.trimmed(&self.user, cx),
             host: self.trimmed(&self.host, cx),
             port: self.port(cx)?,
-            has_password: false,
-            password: (!password.is_empty()).then_some(password),
+            password: None,
             key_file: (!key_file.is_empty()).then_some(key_file),
             system: None,
         })
@@ -220,20 +219,41 @@ impl ConnectionForm {
                 )),
             )
             .child(field(
-                if self.password_unavailable {
-                    "密码（未能读取，留空保留原密码）"
+                if self.saved_password {
+                    if self.clear_password.get() {
+                        "密码（留空将清除）"
+                    } else {
+                        "密码（留空保留原密码）"
+                    }
                 } else {
                     "密码"
                 },
                 &self.password,
                 cx,
             ))
+            .children(self.saved_password.then(|| {
+                let clear = self.clear_password.clone();
+                let password = self.password.clone();
+                Button::new("clear-saved-password")
+                    .label(if clear.get() {
+                        "撤销清除"
+                    } else {
+                        "清除已保存的密码"
+                    })
+                    .on_click(move |_, window, cx| {
+                        clear.set(!clear.get());
+                        if clear.get() {
+                            password.update(cx, |input, cx| input.set_value("", window, cx));
+                        }
+                        window.refresh();
+                    })
+            }))
             .child(key_file_row)
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("密码保存在系统密钥链中。可使用 SSH 密钥或连接时交互认证。"),
+                    .child("密码在本机加密并自动解锁。也可使用 SSH 密钥或交互认证。"),
             )
             .into_any_element()
     }
@@ -254,59 +274,100 @@ impl AppRoot {
         let Some(record) = self.sessions.read(cx).record(path) else {
             return;
         };
-        let id = record.id;
-        let form = ConnectionForm::from_record(&record, window, cx);
-        let sessions = self.sessions.clone();
-        window.open_dialog(cx, move |dialog, _window, cx| {
-            let form_for_ok = form.clone();
-            let sessions_for_ok = sessions.clone();
-            dialog
-                .title("编辑 SSH 会话")
-                .w(px(420.))
-                .footer(ui::dialog::footer(Some("取消"), "保存", form.is_valid(cx)))
-                .on_ok(move |_, _, cx| {
-                    let Some(record) = form_for_ok.build(cx) else {
-                        return false;
-                    };
-                    sessions_for_ok.update(cx, |state, cx| {
-                        state.update_record(id, record, form_for_ok.password_unavailable, cx)
-                    })
-                })
-                .child(form.render_fields(cx))
-        });
+        self.open_session_form(Some(record), None, window, cx);
     }
 
-    /// 弹出「新建 SSH 会话」对话框。
     pub(crate) fn open_new_session_dialog(
         &mut self,
         folder: Option<SessionPath>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let form = ConnectionForm::new(window, cx);
+        self.open_session_form(None, folder, window, cx);
+    }
+
+    fn open_session_form(
+        &mut self,
+        existing: Option<SessionRecord>,
+        folder: Option<SessionPath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder) = self
+            .sessions
+            .read(cx)
+            .target(folder.as_deref().unwrap_or_default())
+        else {
+            return;
+        };
+        let form = match &existing {
+            Some(record) => ConnectionForm::from_record(record, window, cx),
+            None => ConnectionForm::new(window, cx),
+        };
+        let (title, action) = if existing.is_some() {
+            ("编辑 SSH 会话", "保存")
+        } else {
+            (ui::commands::NEW_SSH.title, "创建")
+        };
         let sessions = self.sessions.clone();
-
-        window.open_dialog(cx, move |dialog, _window, cx| {
-            let form_for_ok = form.clone();
-            let sessions_for_ok = sessions.clone();
-            let folder_for_ok = folder.clone();
-            let valid = form.is_valid(cx);
-
-            let footer = ui::dialog::footer(Some("取消"), "创建", valid);
-
+        let saving = Rc::new(Cell::new(false));
+        let dialog_id = Rc::new(Cell::new(None));
+        let id = dialog_id.clone();
+        let opened = window.open_dialog(cx, move |dialog, _, cx| {
+            let busy = saving.get();
+            let saving = saving.clone();
+            let id = id.clone();
+            let sessions = sessions.clone();
+            let submit = form.clone();
+            let existing = existing.clone();
             dialog
-                .title(ui::commands::NEW_SSH.title)
+                .title(title)
                 .w(px(420.))
-                .footer(footer)
-                .on_ok(move |_, _, cx| {
-                    let form = form_for_ok.clone();
-                    let Some(record) = form.build(cx) else {
+                .keyboard(!busy)
+                .close_button(!busy)
+                .overlay_closable(!busy)
+                .footer(ui::dialog::footer(
+                    (!busy).then_some("取消"),
+                    if busy { "保存中…" } else { action },
+                    !busy && form.is_valid(cx),
+                ))
+                .on_ok(move |_, window, cx| {
+                    let Some(record) = submit.build(cx) else {
                         return false;
                     };
-                    let folder = folder_for_ok.clone();
-                    sessions_for_ok.update(cx, |state, cx| state.add_record(record, folder, cx))
+                    if saving.replace(true) {
+                        return false;
+                    }
+                    let task = sessions.update(cx, |state, cx| {
+                        let password = submit.password.read(cx).value();
+                        let change = if !password.is_empty() {
+                            PasswordChange::Set(password.as_str().into())
+                        } else if existing.is_none() || submit.clear_password.get() {
+                            PasswordChange::Clear
+                        } else {
+                            PasswordChange::Keep
+                        };
+                        state.commit_record(record, folder, existing.clone(), change, cx)
+                    });
+                    window.refresh();
+                    let handle = window.window_handle();
+                    let saving = saving.clone();
+                    let id = id.get();
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        let success = task.await;
+                        saving.set(false);
+                        let _ = handle.update(cx, |_, window, cx| {
+                            if success && let Some(id) = id {
+                                window.close_dialog_by_id(id, cx);
+                            }
+                            window.refresh();
+                        });
+                    })
+                    .detach();
+                    false
                 })
                 .child(form.render_fields(cx))
         });
+        dialog_id.set(Some(opened));
     }
 }

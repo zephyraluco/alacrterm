@@ -1,13 +1,10 @@
 //! 已保存会话记录的状态管理，入口 [`SessionsState`]，记录持久化到 `config/sessions.json`。
 
-use std::sync::Arc;
+use sessions::session::{PasswordChange, SaveTarget};
 
-use gpui::{Context, SharedString, Window};
+use gpui::{Context, SharedString, Task, Window};
 
-use crate::terminal_panel::SessionRequest;
-
-use sessions::secret_store::{OsKeyringStore, SecretStore, session_password_account};
-use sessions::session::{SessionEntry, SessionTree, delete_entry_passwords, sync_record_password};
+use sessions::session::{SessionEntry, SessionTree};
 pub(crate) use sessions::session::{SessionPath, SessionRecord};
 use sessions::{StateWriter, session::ProfileWrite};
 
@@ -15,135 +12,155 @@ use views::sessions::SessionSummary;
 
 const RECENT_SESSION_LIMIT: usize = 10;
 
-/// 已保存会话记录的状态。
-#[derive(Clone)]
-pub(crate) struct SessionsState {
-    tree: SessionTree,
-    revision: u64,
-    expanded: Vec<u64>,
-    recent: Vec<u64>,
-    recent_pending: bool,
-    writer: Arc<std::sync::Mutex<StateWriter>>,
-    secrets: Arc<dyn SecretStore>,
+/// 在打开表单或排队前捕获 ID，提交时再解析最新路径。
+#[derive(Clone, Copy)]
+pub(crate) enum Target {
+    Root,
+    Entry(u64),
 }
 
-// Stage edits in a private tree. Destructive keychain cleanup follows the file commit.
-fn commit_password(
-    record: &mut SessionRecord,
-    password_unavailable: bool,
-    store: &dyn SecretStore,
-    save: impl FnOnce(&SessionRecord) -> std::io::Result<()>,
-) -> anyhow::Result<()> {
-    let account = session_password_account(record.id);
-    if record.password.is_none() {
-        record.has_password = password_unavailable;
-        save(record)?;
-        if !password_unavailable && let Err(error) = store.delete(&account) {
-            log::warn!("清理会话 {} 密码失败：{error}", record.id);
+impl Target {
+    fn resolve(self, tree: &SessionTree) -> anyhow::Result<SessionPath> {
+        match self {
+            Self::Root => Ok(Vec::new()),
+            Self::Entry(id) => tree
+                .path_by_id(id)
+                .ok_or_else(|| anyhow::anyhow!("条目已删除")),
         }
-        return Ok(());
     }
+}
 
-    let previous = store.get(&account).map_err(anyhow::Error::msg)?;
-    if previous == record.password {
-        record.password = None;
-        record.has_password = true;
-        return Ok(save(record)?);
-    }
-    sync_record_password(record, store);
-    anyhow::ensure!(record.has_password, "系统密钥链写入失败");
-    if let Err(error) = save(record) {
-        let rollback = match previous {
-            Some(secret) => store.set(&account, &secret),
-            None => store.delete(&account),
-        };
-        if let Err(reason) = rollback {
-            anyhow::bail!("{error}，密钥链回滚失败：{reason}");
-        }
-        return Err(error.into());
-    }
-    Ok(())
+/// 已保存会话记录的状态。
+pub(crate) struct SessionsState {
+    path: std::path::PathBuf,
+    tree: SessionTree,
+    revision: u64,
+    pending_commit: Option<Task<()>>,
+    recent: Vec<u64>,
+    metadata_pending: bool,
+    writer: StateWriter,
+    system_revision: u64,
 }
 
 impl SessionsState {
     pub(crate) fn new() -> Self {
-        let secrets: Arc<dyn SecretStore> = Arc::new(OsKeyringStore);
-        let loaded = SessionTree::load_with_store(secrets.as_ref());
+        Self::load(settings::sessions_config_path())
+    }
+
+    fn load(path: std::path::PathBuf) -> Self {
+        let loaded = SessionTree::load_from_path(&path);
         let tree = SessionTree::new(loaded.entries);
         let mut recent = Vec::new();
         for id in loaded.recent {
-            if !recent.contains(&id) && Self::has_session(tree.entries(), id) {
+            if !recent.contains(&id) && tree.record_by_id(id).is_some() {
                 recent.push(id);
             }
         }
         recent.truncate(RECENT_SESSION_LIMIT);
         Self {
+            path,
             tree,
             revision: loaded.revision,
-            expanded: loaded.expanded,
+            pending_commit: None,
             recent,
-            recent_pending: false,
+            metadata_pending: false,
             writer: Default::default(),
-            secrets,
+            system_revision: 0,
         }
     }
 
-    fn has_session(entries: &[SessionEntry], id: u64) -> bool {
-        entries.iter().any(|entry| match entry {
-            SessionEntry::Session(record) => record.id == id,
-            SessionEntry::Folder(folder) => Self::has_session(&folder.children, id),
-        })
-    }
-
-    // Recent-session metadata is best effort. Structural edits must propagate errors.
-    fn persist(&self) {
-        self.writer.lock().unwrap().enqueue(
-            self.revision,
-            self.tree.entries(),
-            &self.expanded,
-            &self.recent,
-        );
-    }
-
-    fn try_persist(&mut self, write: &mut ProfileWrite) -> std::io::Result<()> {
-        self.revision = write.commit(self.tree.entries(), &self.expanded, &self.recent)?;
-        Ok(())
-    }
-
-    fn publish(&mut self, next: Self, result: anyhow::Result<()>, cx: &mut Context<Self>) -> bool {
-        if let Err(error) = result {
-            crate::app_config::report_error(format!("保存会话失败：{error}"), cx);
-            return false;
-        }
-        *self = next;
-        cx.notify();
-        true
-    }
-
-    fn commit_tree(&mut self, mut next: Self, cx: &mut Context<Self>) -> bool {
-        let result =
-            ProfileWrite::begin(self.revision).and_then(|mut write| next.try_persist(&mut write));
-        self.publish(next, result.map_err(Into::into), cx)
-    }
-
-    fn commit_record(
+    // 串行等待上一次发布后再取快照。调用方即使放弃等待，也不能取消已经开始的写入。
+    fn commit(
         &mut self,
-        mut next: Self,
-        mut record: SessionRecord,
-        unavailable: bool,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let mut write = match ProfileWrite::begin(self.revision) {
-            Ok(write) => write,
-            Err(error) => return self.publish(next, Err(error.into()), cx),
-        };
-        let result = commit_password(&mut record, unavailable, self.secrets.as_ref(), |record| {
-            if !next.tree.update_record(record.id, record) {
-                return Err(std::io::Error::other("会话不存在"));
+        edit: impl FnOnce(&mut SessionTree) -> anyhow::Result<()> + Send + 'static,
+    ) -> Task<bool> {
+        let path = self.path.clone();
+        let previous = self.pending_commit.take();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.pending_commit = Some(cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
             }
-            next.try_persist(&mut write)
-        });
-        self.publish(next, result, cx)
+            let Ok((mut tree, revision, system_revision, original_recent)) =
+                this.update(cx, |s, _| {
+                    (
+                        s.tree.clone(),
+                        s.revision,
+                        s.system_revision,
+                        s.recent.clone(),
+                    )
+                })
+            else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut write = ProfileWrite::begin(&path, revision)?;
+                    edit(&mut tree)?;
+                    let mut recent = original_recent.clone();
+                    recent.retain(|id| tree.record_by_id(*id).is_some());
+                    let version = write.commit(tree.entries(), &recent)?;
+                    Ok::<_, anyhow::Error>((tree, version, original_recent, recent))
+                })
+                .await;
+            let saved = this
+                .update(cx, |state, cx| {
+                    let (mut tree, version, original_recent, saved_recent) = match result {
+                        Ok(saved) => saved,
+                        Err(error) => {
+                            crate::app_config::report_error(format!("保存会话失败：{error:#}"), cx);
+                            return false;
+                        }
+                    };
+                    let changed = state.system_revision != system_revision;
+                    if changed {
+                        tree.merge_systems(&state.tree);
+                    }
+                    state.tree = tree;
+                    state.revision = version;
+                    let recent_changed = if state.recent == original_recent {
+                        state.recent = saved_recent;
+                        false
+                    } else {
+                        state.prune_recent();
+                        state.recent != saved_recent
+                    };
+                    if changed || recent_changed {
+                        state.schedule_metadata_save(cx);
+                    } else {
+                        state.metadata_pending = false;
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            let _ = tx.send(saved);
+        }));
+        cx.spawn(async move |_, _| rx.await.unwrap_or(false))
+    }
+
+    pub(crate) fn target(&self, path: &[usize]) -> Option<Target> {
+        if path.is_empty() {
+            Some(Target::Root)
+        } else {
+            self.entry(path).map(|entry| Target::Entry(entry.id()))
+        }
+    }
+
+    pub(crate) fn commit_record(
+        &mut self,
+        record: SessionRecord,
+        folder: Target,
+        expected: Option<SessionRecord>,
+        change: PasswordChange,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        self.commit(cx, move |tree| match &expected {
+            Some(original) => tree.save_record(record, SaveTarget::Edit(original), change),
+            None => tree.save_record(record, SaveTarget::New(&folder.resolve(tree)?), change),
+        })
     }
 
     fn entry(&self, path: &[usize]) -> Option<&SessionEntry> {
@@ -156,15 +173,10 @@ impl SessionsState {
 
     /// 返回最近打开过的已保存远程连接摘要（按最近打开先后排序，最多 `limit` 条）。
     pub(crate) fn recent_summaries(&self, limit: usize) -> Vec<SessionSummary> {
-        if limit == 0 || self.recent.is_empty() {
-            return Vec::new();
-        }
-        let all = self.summaries();
-        self.recent
-            .iter()
-            .filter_map(|id| all.iter().find(|summary| summary.id == *id).cloned())
-            .take(limit)
-            .collect()
+        SessionSummary::recent(
+            self.tree.entries(),
+            &self.recent[..limit.min(self.recent.len())],
+        )
     }
 
     /// 记录最近打开的会话 ID，并持久化到 `config/sessions.state.json`。
@@ -173,11 +185,11 @@ impl SessionsState {
             return;
         }
         cx.notify();
-        self.schedule_state_save(cx);
+        self.schedule_metadata_save(cx);
     }
 
-    fn schedule_state_save(&mut self, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.recent_pending, true) {
+    fn schedule_metadata_save(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.metadata_pending, true) {
             return;
         }
         // A fixed deadline prevents continuous activity from postponing the save.
@@ -185,19 +197,20 @@ impl SessionsState {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(250))
                 .await;
-            let _ = state.update(cx, |state, _| state.flush_recent());
+            let _ = state.update(cx, |state, _| state.flush_metadata());
         })
         .detach();
     }
 
-    pub(crate) fn flush_recent(&mut self) {
-        if std::mem::take(&mut self.recent_pending) {
-            self.persist();
+    pub(crate) fn flush_metadata(&mut self) {
+        if std::mem::take(&mut self.metadata_pending) {
+            self.writer
+                .enqueue(&self.path, self.revision, self.tree.entries(), &self.recent);
         }
     }
 
     fn record_recent(&mut self, id: u64) -> bool {
-        if self.recent.first() == Some(&id) || !Self::has_session(self.tree.entries(), id) {
+        if self.recent.first() == Some(&id) || self.tree.record_by_id(id).is_none() {
             return false;
         }
         self.recent.retain(|existing| *existing != id);
@@ -207,62 +220,63 @@ impl SessionsState {
     }
 
     fn prune_recent(&mut self) {
-        let entries = self.tree.entries();
-        self.recent.retain(|id| Self::has_session(entries, *id));
+        self.recent
+            .retain(|id| self.tree.record_by_id(*id).is_some());
     }
 
     pub(crate) fn path_by_id(&self, id: u64) -> Option<SessionPath> {
-        fn find(entries: &[SessionEntry], id: u64, path: &mut SessionPath) -> bool {
-            for (ix, entry) in entries.iter().enumerate() {
-                path.push(ix);
-                match entry {
-                    SessionEntry::Session(record) if record.id == id => return true,
-                    SessionEntry::Folder(folder) if find(&folder.children, id, path) => {
-                        return true;
-                    }
-                    _ => {}
-                }
-                path.pop();
-            }
-            false
-        }
-        let mut path = SessionPath::new();
-        find(self.tree.entries(), id, &mut path).then_some(path)
-    }
-
-    pub(crate) fn request_by_id(&self, id: u64) -> Option<SessionRequest> {
-        self.tree
-            .record_by_id(id)
-            .map(|record| record.request_with_store(self.secrets.as_ref()))
+        self.tree.path_by_id(id)
     }
 
     pub(crate) fn record(&self, path: &[usize]) -> Option<SessionRecord> {
         match self.entry(path)? {
-            SessionEntry::Session(record) => {
-                let mut cloned = record.clone();
-                cloned.password = record.resolve_password(self.secrets.as_ref());
-                Some(cloned)
-            }
+            SessionEntry::Session(record) => Some(record.clone()),
             SessionEntry::Folder(_) => None,
         }
     }
 
-    pub(crate) fn update_record(
+    pub(crate) fn save_login_password(
         &mut self,
-        id: u64,
-        mut record: SessionRecord,
-        password_unavailable: bool,
+        expected: SessionRecord,
+        password: &str,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(existing) = self.tree.record_by_id(id) else {
-            return false;
+    ) {
+        let change = if expected.password.is_some() {
+            PasswordChange::Repair(password.into())
+        } else {
+            PasswordChange::Set(password.into())
         };
-        // 编辑名称/凭据等字段时保留已识别的系统图标；若主机或端口变了则重置以便重新探测。
-        if record.system.is_none() && existing.host == record.host && existing.port == record.port {
-            record.system = existing.system.clone();
-        }
-        record.id = id;
-        self.commit_record(self.clone(), record, password_unavailable, cx)
+        self.commit(cx, move |tree| {
+            tree.save_record(expected.clone(), SaveTarget::Edit(&expected), change)
+        })
+        .detach();
+    }
+
+    pub(crate) fn current_connection(&self, expected: &SessionRecord) -> Option<&SessionRecord> {
+        self.tree
+            .record_by_id(expected.id)
+            .filter(|r| r.same_connection(expected))
+    }
+
+    pub(crate) fn login_candidate(
+        &self,
+        id: u64,
+        params: &ssh::SshParams,
+    ) -> Option<SessionRecord> {
+        let r = self.tree.record_by_id(id)?;
+        let matches = matches!(
+            (&params.password, r.password.is_some()),
+            (ssh::LoginPassword::Absent, false) | (ssh::LoginPassword::Unavailable, true)
+        );
+        (matches
+            && r.host == params.host
+            && r.port == params.port
+            && r.user == params.user
+            && r.key_file
+                .iter()
+                .map(std::path::Path::new)
+                .eq(params.key_files.iter().map(|p| p.as_path())))
+        .then(|| r.clone())
     }
 
     /// 记录连接探测到的远端系统标识（仅在变更时落盘并刷新 UI）。
@@ -275,70 +289,52 @@ impl SessionsState {
         cx: &mut Context<Self>,
     ) {
         if self.tree.set_record_system(id, host, port, system) {
-            self.schedule_state_save(cx);
+            self.system_revision += 1;
+            self.schedule_metadata_save(cx);
             cx.notify();
         }
-    }
-
-    /// 往列表里加一条记录。
-    pub(crate) fn add_record(
-        &mut self,
-        mut record: SessionRecord,
-        folder: Option<SessionPath>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let target = folder.unwrap_or_default();
-        let mut next = self.clone();
-        let Some(id) = next.tree.add_record(record.clone(), &target) else {
-            return false;
-        };
-        record.id = id;
-        next.expand_folder(&target);
-        self.commit_record(next, record, false, cx)
     }
 
     pub(crate) fn add_folder(
         &mut self,
         name: SharedString,
-        parent: Option<SessionPath>,
+        parent: Target,
         cx: &mut Context<Self>,
     ) {
-        let target = parent.unwrap_or_default();
-        let mut next = self.clone();
-        if next.tree.add_folder(name.to_string(), &target) {
-            next.expand_folder(&target);
-            self.commit_tree(next, cx);
-        }
+        self.commit(cx, move |tree| {
+            let path = parent.resolve(tree)?;
+            anyhow::ensure!(tree.add_folder(name.to_string(), &path), "会话目录已变更");
+            Ok(())
+        })
+        .detach();
     }
 
-    /// 删除一个条目(文件夹连带内容)，并同步清理系统密钥链中的关联密码。
     pub(crate) fn remove_entry(&mut self, path: &[usize], cx: &mut Context<Self>) {
-        let mut next = self.clone();
-        if let Some(removed) = next.tree.remove_entry(path) {
-            next.prune_recent();
-            let result = ProfileWrite::begin(self.revision).and_then(|mut write| {
-                next.try_persist(&mut write)?;
-                delete_entry_passwords(&removed, self.secrets.as_ref());
-                Ok(())
-            });
-            self.publish(next, result.map_err(Into::into), cx);
-        }
+        let Some(target) = self.target(path) else {
+            return;
+        };
+        self.commit(cx, move |tree| {
+            let path = target.resolve(tree)?;
+            anyhow::ensure!(tree.remove(&path).is_some(), "条目不存在");
+            Ok(())
+        })
+        .detach();
     }
 
     pub(crate) fn move_entry(&mut self, from: &[usize], into: &[usize], cx: &mut Context<Self>) {
-        let mut next = self.clone();
-        if let Some(path) = next.tree.move_entry(from, into) {
-            next.expand_folder(&path);
-            self.commit_tree(next, cx);
-        }
-    }
-
-    fn expand_folder(&mut self, path: &[usize]) {
-        if let Some(id) = self.entry(path).map(SessionEntry::id)
-            && !self.expanded.contains(&id)
-        {
-            self.expanded.push(id);
-        }
+        let (Some(source), Some(target)) = (self.target(from), self.target(into)) else {
+            return;
+        };
+        self.commit(cx, move |tree| {
+            let from = source.resolve(tree)?;
+            let into = target.resolve(tree)?;
+            anyhow::ensure!(
+                tree.move_entry(&from, &into).is_some(),
+                "无法移动到目标目录"
+            );
+            Ok(())
+        })
+        .detach();
     }
 
     /// 按路径取会话 ID；非会话返回 `None`。
@@ -358,12 +354,44 @@ impl crate::AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(request) = self.sessions.read(cx).request_by_id(id) else {
+        let Some(record) = self.sessions.read(cx).tree.record_by_id(id).cloned() else {
             return;
         };
-        self.sessions
-            .update(cx, |sessions, cx| sessions.record_opened(id, cx));
-        self.spawn_session(request, window, cx);
+        if record.password.is_none() {
+            let request = record.request_with_password(sessions::session::LoginPassword::Absent);
+            self.sessions.update(cx, |s, cx| s.record_opened(id, cx));
+            self.spawn_session(request, window, cx);
+            return;
+        }
+
+        cx.spawn_in(window, async move |root, cx| {
+            let (record, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = record.request();
+                    (record, result)
+                })
+                .await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                let Some(current) = root.sessions.read(cx).current_connection(&record).cloned()
+                else {
+                    crate::app_config::report_error("会话配置已变更，请重新连接".into(), cx);
+                    return;
+                };
+                let mut request = result.unwrap_or_else(|error| {
+                    crate::app_config::report_error(
+                        format!("无法使用保存的密码：{error:#}，请手动认证"),
+                        cx,
+                    );
+                    record.request_with_password(sessions::session::LoginPassword::Unavailable)
+                });
+                request.name = Some(current.name);
+                request.system = current.system;
+                root.sessions.update(cx, |s, cx| s.record_opened(id, cx));
+                root.spawn_session(request, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// 按记录开一个终端。
@@ -383,7 +411,6 @@ impl crate::AppRoot {
 #[cfg(test)]
 mod menu_tests {
     use super::*;
-    use sessions::secret_store::MemorySecretStore;
     use sessions::session::SessionFolder;
 
     fn record(id: u64, name: &str) -> SessionEntry {
@@ -394,66 +421,80 @@ mod menu_tests {
             host: "example.invalid".into(),
             port: 22,
             password: None,
-            has_password: false,
             key_file: None,
             system: None,
         })
     }
 
-    #[test]
-    fn failed_file_save_preserves_prior_credentials() {
-        let store = MemorySecretStore::new();
-        let account = session_password_account(7);
-        for (old, new) in [
-            (None, Some("new")),
-            (Some("old"), Some("new")),
-            (Some("old"), None),
-        ] {
-            if let Some(secret) = old {
-                store.set(&account, secret).unwrap();
-            }
-            let SessionEntry::Session(mut session) = record(7, "Dev") else {
-                unreachable!()
-            };
-            session.password = new.map(String::from);
-            assert!(
-                commit_password(&mut session, false, &store, |_| Err(std::io::Error::other(
-                    "disk full"
-                )))
-                .is_err()
-            );
-            assert_eq!(store.get(&account).unwrap().as_deref(), old);
-        }
+    #[gpui::test]
+    fn queued_edits_resolve_shifted_paths_and_publish_once_per_edit(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let entries = [
+            record(1, "remove"),
+            record(2, "move"),
+            SessionEntry::Folder(SessionFolder::new(3, "group".into())),
+        ];
+        SessionTree::persist_to_path(&path, 0, &entries, &[1, 2]).unwrap();
+        let state = cx.new(|_| SessionsState::load(path.clone()));
+        state.update(cx, |s, cx| {
+            s.remove_entry(&[0], cx);
+            s.move_entry(&[1], &[2], cx);
+            s.add_folder("nested".into(), Target::Entry(3), cx);
+        });
+        cx.run_until_parked();
+        let loaded = SessionTree::load_from_path(&path);
+        assert_eq!(loaded.revision, 4);
+        assert_eq!(loaded.recent, vec![2]);
+        let tree = SessionTree::new(loaded.entries);
+        assert_eq!(tree.path_by_id(2), Some(vec![0, 0]));
+        assert_eq!(tree.path_by_id(4), Some(vec![0, 1]));
+        assert!(!path.with_extension("state.json").exists());
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.revision, 4);
+            assert!(!s.metadata_pending);
+            assert!(Target::Entry(1).resolve(&s.tree).is_err());
+        });
     }
 
     #[test]
-    fn editing_with_an_unavailable_password_preserves_the_secret_until_replaced_or_cleared() {
-        let store = MemorySecretStore::new();
-        let SessionEntry::Session(mut session) = record(7, "Dev") else {
-            unreachable!()
+    fn login_snapshot_ignores_other_edits_but_rejects_changed_target() {
+        let mut state = SessionsState {
+            path: Default::default(),
+            tree: SessionTree::new(vec![record(1, "A"), record(2, "B")]),
+            revision: 0,
+            pending_commit: None,
+            recent: vec![],
+            metadata_pending: false,
+            writer: Default::default(),
+            system_revision: 0,
         };
-        session.password = Some("original".into());
-        sync_record_password(&mut session, &store);
-
-        session.name = "Renamed".into();
-        session.has_password = false;
-        commit_password(&mut session, true, &store, |_| Ok(())).unwrap();
-        assert!(session.has_password);
-        assert_eq!(
-            session.resolve_password(&store).as_deref(),
-            Some("original")
-        );
-
-        session.password = Some("replacement".into());
-        commit_password(&mut session, true, &store, |_| Ok(())).unwrap();
-        assert_eq!(
-            session.resolve_password(&store).as_deref(),
-            Some("replacement")
-        );
-
-        session.has_password = false;
-        commit_password(&mut session, false, &store, |_| Ok(())).unwrap();
-        assert!(store.is_empty());
+        let params = ssh::SshParams::new("example.invalid", 22, "test");
+        let snapshot = state.login_candidate(1, &params).unwrap();
+        state.tree.remove(&[1]);
+        state.revision += 1;
+        let mut current = snapshot.clone();
+        current.name = "renamed".into();
+        state
+            .tree
+            .save_record(
+                current.clone(),
+                SaveTarget::Edit(&snapshot),
+                PasswordChange::Keep,
+            )
+            .unwrap();
+        assert_eq!(state.current_connection(&snapshot).unwrap().name, "renamed");
+        let renamed = current.clone();
+        current.host = "different.invalid".into();
+        state
+            .tree
+            .save_record(current, SaveTarget::Edit(&renamed), PasswordChange::Keep)
+            .unwrap();
+        assert!(state.current_connection(&snapshot).is_none());
+        assert!(state.login_candidate(1, &params).is_none());
+        state.tree.remove(&[0]);
+        assert!(state.current_connection(&snapshot).is_none());
     }
 
     #[test]
@@ -461,13 +502,14 @@ mod menu_tests {
         let mut folder = SessionFolder::new(1, "Servers".into());
         folder.children.push(record(2, "Nested"));
         let mut state = SessionsState {
+            path: Default::default(),
             tree: SessionTree::new(vec![SessionEntry::Folder(folder), record(3, "Root")]),
             revision: 0,
-            expanded: vec![],
+            pending_commit: None,
             recent: vec![],
-            recent_pending: false,
+            metadata_pending: false,
             writer: Default::default(),
-            secrets: Arc::new(MemorySecretStore::new()),
+            system_revision: 0,
         };
         assert_eq!(
             state.summaries(),
@@ -505,15 +547,17 @@ mod menu_tests {
                 .collect::<Vec<_>>(),
             vec![3, 2]
         );
+        assert_eq!(
+            state.recent_summaries(1),
+            vec![state.summaries()[1].clone()]
+        );
+        assert_eq!(
+            state.recent_summaries(2)[1].folder.as_deref(),
+            Some("Servers")
+        );
         assert!(state.tree.move_entry(&[0, 0], &[]).is_some());
-        assert_eq!(
-            state.request_by_id(2).unwrap().name.as_deref(),
-            Some("Nested")
-        );
-        assert_eq!(
-            state.request_by_id(3).unwrap().name.as_deref(),
-            Some("Root")
-        );
+        assert_eq!(state.tree.record_by_id(2).unwrap().name.as_str(), "Nested");
+        assert_eq!(state.tree.record_by_id(3).unwrap().name.as_str(), "Root");
         assert_eq!(state.tree.entry(&[2]).unwrap().id(), 2);
         assert_eq!(state.path_by_id(2), Some(vec![2]));
         assert_eq!(
@@ -549,8 +593,8 @@ mod menu_tests {
                 .collect::<Vec<_>>(),
             vec![3]
         );
-        assert!(state.request_by_id(2).is_none());
+        assert!(state.tree.record_by_id(2).is_none());
         assert!(state.path_by_id(2).is_none());
-        assert!(state.request_by_id(1).is_none());
+        assert!(state.tree.record_by_id(1).is_none());
     }
 }

@@ -11,7 +11,7 @@ Alacrterm 是基于 Rust、GPUI 和 gpui-kit 的桌面终端，支持本地 Shel
 | `foundation` | 原子写入、缓存、日志、资源监视、路径与 Shell 工具 |
 | `platform` | Windows ConPTY 初始化、WayX 进程和显示端点 |
 | `settings` | 配置路径、偏好、校验、按键和配色 |
-| `sessions` | 会话树、稳定 ID、状态持久化、旧密码迁移和密钥链 |
+| `sessions` | 会话树、稳定 ID、状态持久化、本地凭据加密和自动解锁 |
 | `terminal_core` | 网格快照、脏行复用、选区、搜索和 Vi 操作 |
 | `shell` | Shell 集成脚本、本地安装、OSC 与目录协议 |
 | `completion` | 补全来源、缓存、排序和只读远端查询接口 |
@@ -38,7 +38,6 @@ Alacrterm 是基于 Rust、GPUI 和 gpui-kit 的桌面终端，支持本地 Shel
 flowchart TD
     alacrterm --> views
     alacrterm --> sessions & platform & updater
-    sessions --> settings
     views --> terminal_core & runtime & ui & remote_files
     runtime --> completion & host_info & remote_files & ssh
     completion --> shell & settings
@@ -113,7 +112,9 @@ GPUI 先派发匹配上下文的 Action，再进入终端按键处理。`Termina
 
 脚本通过 OSC 上报命令阶段、工作目录、Shell 类型和可用命令，`protocol.rs` 解码应用扩展，终端核心统一维护集成脚本上报的 cwd、OSC 7 与标题目录线索，文件管理器读取同一目录状态跟随远端 `cd`；精确上报不被标题中的缩写路径覆盖。未启用集成时仍可利用远端已有的 OSC 输出和目录线索，但信息完整程度取决于 Shell。
 
-SSH 认证支持 agent、密钥与配置的密码。默认主机密钥策略对未知主机请求用户确认并保存到 `known_hosts`，已知主机密钥变化时拒绝连接。浏览和补全优先在已认证连接上打开专用 SFTP 通道，无法复用时回退到独立连接。长传输使用独立连接，可以在终端关闭后继续。
+SSH 先尝试指定的私钥，再尝试保存的密码。已保存密码无法解密时只允许手动认证。两者都没配置时才尝试 SSH Agent（最多三个身份），不扫描默认私钥。按服务器允许的方式继续多因素认证。手动输入的登录密码在认证成功后供同会话的独立连接复用，只有主动选择保存才写入加密存储。验证码不缓存。交互终端支持服务端质询和手动输入密码。默认主机密钥策略对未知主机请求用户确认并保存到 `known_hosts`，已知主机密钥变化时仅允许交互式 Ask 在用户选择更新后替换，其他策略和后台连接拒绝变更。同一台机器上的 Alacrterm 进程通过同目录的 `known_hosts.alacrterm.lock` 协调新增和更新操作。此锁不约束外部编辑器或 OpenSSH。
+
+浏览和补全优先在已认证连接上打开专用 SFTP 通道，无法复用时回退到独立连接。独立连接优先尝试同一会话已成功认证的 Agent 身份，仍最多尝试三个身份。长传输使用独立连接，可以在终端关闭后继续。
 
 浏览、补全与传输各有 32 个排队位置。满载时立即返回错误。浏览请求的排队、建连和执行共用 30 秒预算，补全共用 5 秒，SFTP 建连最多 20 秒。取消读取会释放对应子系统通道，已提交的写操作不会自动重放。长传输按请求等待响应，不限制整个文件的传输时长。拥塞时可跳过中间进度，完成事件保留独立位置。
 
@@ -139,11 +140,25 @@ SSH 认证支持 agent、密钥与配置的密码。默认主机密钥策略对�
 | macOS | `~/Library/Application Support/Alacrterm` |
 | Linux | `$XDG_CONFIG_HOME/alacrterm`，默认 `~/.config/alacrterm` |
 
-最近会话与系统图标按 250 毫秒合并，由后台串行写入 `sessions.state.json`，退出时等待最后一次写入。会话编辑和状态写入使用同一把跨进程文件锁，依据主文件版本拒绝过期写入。凭据变更前先校验版本，提交或回滚后再释放锁。结构变更原子写入 `sessions.json` 并递增版本号。状态文件缺失、损坏或版本过期时使用主文件快照。旧版主文件默认版本为 0。
+最近会话与系统图标按 250 毫秒合并，由后台串行写入 `sessions.state.json`，退出时等待最后一次写入。会话编辑和状态写入使用同一把跨进程文件锁，依据主文件版本拒绝过期写入。凭据变更前先校验版本，提交或回滚后再释放锁。同一实例按提交顺序处理结构变更，按稳定 ID 重新定位条目。结构变更原子写入 `sessions.json` 并递增版本号。主文件已包含最新最近记录和系统图标时，提交后跳过额外的状态写入。状态文件缺失、损坏或版本过期时使用主文件快照。旧版主文件默认版本为 0。
 
 主要文件为 `settings.json`、`sessions.json`、可选 `keymap.json` 和独立的 `update.json`。`settings.json` 顶层保存应用偏好，`terminal` 子项保存终端参数。Debug 构建使用仓库根目录下被 Git 忽略的 `config/`，不与发布配置互相回退。按需创建配置目录。缺少 `settings.json` 时会将同目录的 `app.json` 与 `terminal.json` 合并迁移并保留未知字段，成功写入、校验后删除旧文件；已有有效的 `settings.json` 时仅以新文件为准，并清理残留旧文件。迁移解析失败时不创建新文件，也不覆盖原配置。应用使用统一配置快照与补丁入口：先校验并原子保存，再更新运行时主题和终端；保存失败保持原设置并提示。设置窗口和字号快捷键使用同一套 `Preference` 操作，只写入修改的键。补全开关按 `terminal.suggestions` 内的单个字段更新，保留未知字段和省略的默认值。字号、字重、行高和对比度范围由解析与控件共用。监听配置父目录以支持原子替换，防抖后在后台解析；无效外部修改保留最后有效配置，相同内容（包括自身保存、仅格式变化）不重复应用。
 
 `SettingsStore` 按字段合并，保留未知字段；损坏 JSON 不直接覆盖。配置与会话使用同目录临时文件和原子替换，保存错误返回调用方；终端数值配置集中校验。安装包不携带用户配置。
+
+### SSH 凭据
+
+密码的读取、加密和保存都在后台执行。读取完成后只复核目标会话的连接字段和密文，重命名或修改其他会话不会中断连接。若密码无法解密，用户可选择在手动认证成功后替换。替换前须确认原记录仍匹配，且当前密钥能解密至少一条其他记录。
+
+首次保存密码时，应用生成 32 字节随机密钥。每次写入密码时，XChaCha20-Poly1305 使用新的 24 字节随机 nonce，将 nonce、密文和 16 字节认证标签依次拼接，统一编码为 Base64 字符串，写入 `sessions.json` 中对应会话的 `password` 字段。认证数据绑定格式版本、会话 ID、主机、端口和用户名。重命名和移动会话不需要解密。更换连接目标时，需要重新输入或明确清除已保存的密码。
+
+| 平台 | 发布版自动解锁密钥 |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\alacrterm-keys\vault.key` |
+| macOS | `~/Library/Application Support/alacrterm-keys/vault.key` |
+| Linux | `$XDG_DATA_HOME/alacrterm-keys/vault.key`，默认 `~/.local/share/alacrterm-keys/vault.key` |
+
+Debug 构建使用 `alacrterm-dev-keys`。Unix 密钥文件权限为 `0600`，Windows 继承用户本地数据目录权限。自动解锁无法防止同一账户的其他程序读取密码。请单独安全备份密钥。若密钥丢失，可恢复原密钥，或先在会话编辑器中清除所有旧密码后再重新保存。旧版系统凭据不会被读取、迁移或删除。
 
 ### 资源
 

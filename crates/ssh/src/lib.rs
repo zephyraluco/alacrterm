@@ -22,16 +22,15 @@
 //!
 //! ## 认证
 //!
-//! 按 OpenSSH 的习惯**依次尝试**,任一成功即停(见 [`auth`]):
-//! ssh-agent → 私钥文件([`SshParams::key_files`] 指定的,再是 `~/.ssh/id_{ed25519,ecdsa,rsa}`)
-//! → 密码(仅当 [`SshAuth::Password`] 给了密码)。
+//! 按顺序尝试显式指定的私钥和已保存的密码。两者都未配置时，尝试 ssh-agent。
+//! 交互终端支持服务端质询，启用 [`SshParams::prompt_password`] 时还可按需手动输入登录密码。
 //!
 //! ## 主机密钥
 //!
 //! 默认 [`HostKeyPolicy::Ask`](params::HostKeyPolicy::Ask)(与 `ssh -o StrictHostKeyChecking=ask` 同):
 //! **没见过的**主机把指纹当 [`SshEvent::HostKeyPrompt`](session::SshEvent::HostKeyPrompt) 交给宿主,
 //! 由用户决定要不要信任(同意才记进 `~/.ssh/known_hosts`,之后按 TOFU 比对);
-//! **密钥变了**一律拒绝(防中间人),返回 [`SshError::HostKeyChanged`],绝不自动覆盖。
+//! 密钥变更仅允许交互式 Ask 在用户明确核对指纹后更新，其他情况拒绝。
 //!
 //! 宿主必须在 [`HOST_KEY_TIMEOUT`] 内回答 —— 这段等待发生在握手路径上,不回答就放弃连接。
 //!
@@ -57,6 +56,7 @@ pub fn io_executor() -> std::io::Result<&'static tokio::runtime::Handle> {
     .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))
 }
 mod handler;
+mod host_key;
 mod params;
 mod session;
 mod setup;
@@ -71,6 +71,7 @@ pub use auth::{
     KeyboardInteractiveChallenge,
 };
 pub use error::SshError;
-pub use handler::{HOST_KEY_TIMEOUT, HostKeyDecision, HostKeyPrompt};
-pub use params::{DEFAULT_TERM, HostKeyPolicy, SshAuth, SshParams, SshSize};
+pub use foundation::secret::LoginPassword;
+pub use host_key::{HOST_KEY_TIMEOUT, HostKeyDecision, HostKeyPrompt};
+pub use params::{DEFAULT_TERM, HostKeyPolicy, SshParams, SshSize};
 pub use session::{SshEvent, SshExec, SshExecChannel, SshOutput, SshSession};

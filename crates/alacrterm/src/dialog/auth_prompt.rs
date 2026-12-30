@@ -7,6 +7,7 @@ use gpui::{
 use gpui_kit::component::{
     ActiveTheme as _, WindowExt as _, h_flex,
     input::{Input, InputState},
+    switch::Switch,
     v_flex,
 };
 use views::terminal::AuthPromptHandler;
@@ -15,12 +16,16 @@ use views::terminal::model::{AuthPrompt, AuthPromptKind, AuthPromptResponse};
 use crate::AppRoot;
 
 /// 构造交互式认证弹窗回调。
-pub(crate) fn auth_prompt_handler(root: WeakEntity<AppRoot>) -> AuthPromptHandler {
+pub(crate) fn auth_prompt_handler(
+    root: WeakEntity<AppRoot>,
+    candidate: Option<crate::sessions::SessionRecord>,
+) -> AuthPromptHandler {
     std::sync::Arc::new(move |prompt: &AuthPrompt, cx: &mut App| {
         let prompt = prompt.clone();
+        let candidate = candidate.clone();
         let root = root.clone();
         AppRoot::defer_after_update(root, cx, move |root, window, cx| {
-            root.open_auth_prompt_dialog(prompt, window, cx);
+            root.open_auth_prompt_dialog(prompt, candidate, window, cx);
         });
     })
 }
@@ -29,10 +34,25 @@ impl AppRoot {
     fn open_auth_prompt_dialog(
         &mut self,
         prompt: AuthPrompt,
+        candidate: Option<crate::sessions::SessionRecord>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let sessions = self.sessions.clone();
+        let password_index = prompt.kind.password_index();
+        let candidate = candidate.filter(|r| {
+            password_index.is_some()
+                && r.host == prompt.host
+                && r.user == prompt.user
+                && r.port == prompt.port
+                && sessions.read(cx).current_connection(r).is_some()
+        });
+        let remember = std::rc::Rc::new(std::cell::Cell::new(false));
         let (title, inputs): (String, Vec<(String, Entity<InputState>)>) = match &prompt.kind {
+            AuthPromptKind::Password => {
+                let input = cx.new(|cx| InputState::new(window, cx).masked(true));
+                ("SSH 密码认证".into(), vec![("登录密码".into(), input)])
+            }
             AuthPromptKind::KeyPassphrase { key_name, .. } => {
                 let input = cx.new(|cx| {
                     InputState::new(window, cx)
@@ -61,7 +81,12 @@ impl AppRoot {
                         };
                         let masked = !challenge.echo;
                         let input = cx.new(|cx| {
-                            let state = InputState::new(window, cx);
+                            let mut state = InputState::new(window, cx);
+                            if password_index == Some(ix)
+                                && let Some(value) = prompt.password_prefill()
+                            {
+                                state = state.default_value(value.to_owned());
+                            }
                             if masked { state.masked(true) } else { state }
                         });
                         (label, input)
@@ -82,7 +107,33 @@ impl AppRoot {
             let close_prompt = prompt.clone();
             let submit_inputs: Vec<Entity<InputState>> =
                 inputs.iter().map(|(_, input)| input.clone()).collect();
-            let body = auth_prompt_body(&prompt, &inputs, cx);
+            let mut body = v_flex()
+                .gap_3()
+                .child(auth_prompt_body(&prompt, &inputs, cx));
+            if let Some(record) = &candidate {
+                let flag = remember.clone();
+                body = body.child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(
+                            Switch::new("save-login-password")
+                                .checked(flag.get())
+                                .on_click(move |next: &bool, window, _| {
+                                    flag.set(*next);
+                                    window.refresh();
+                                }),
+                        )
+                        .child(if record.password.is_some() {
+                            "认证成功后替换无法读取的密码"
+                        } else {
+                            "认证成功后保存登录密码"
+                        }),
+                );
+            }
+            let save = remember.clone();
+            let candidate = candidate.clone();
+            let sessions = sessions.clone();
 
             let footer = ui::dialog::footer(Some("取消"), "确认", true);
 
@@ -95,7 +146,21 @@ impl AppRoot {
                         .iter()
                         .map(|input| input.read(cx).value().to_string())
                         .collect();
-                    submit_prompt.respond(AuthPromptResponse::Submit(values));
+                    if let Some(expected) = candidate.clone().filter(|_| save.get()) {
+                        let rx = submit_prompt.submit_and_save(values);
+                        let sessions = sessions.clone();
+
+                        cx.spawn(async move |cx| {
+                            if let Ok(password) = rx.await {
+                                sessions.update(cx, |state, cx| {
+                                    state.save_login_password(expected, password.expose(), cx);
+                                });
+                            }
+                        })
+                        .detach();
+                    } else {
+                        submit_prompt.respond(AuthPromptResponse::Submit(values));
+                    }
                     true
                 })
                 .on_cancel(move |_, _, _| {
@@ -133,6 +198,7 @@ fn auth_prompt_body(
     );
 
     match &prompt.kind {
+        AuthPromptKind::Password => {}
         AuthPromptKind::KeyPassphrase {
             key_path, error, ..
         } => {

@@ -1,6 +1,6 @@
 //! 连接参数:连哪儿、以谁的身份、怎么认证、主机密钥怎么验。
 
-use std::fmt;
+use foundation::secret::LoginPassword;
 use std::path::PathBuf;
 
 /// 申请 PTY 时上报的终端类型(`TERM` 的值)。
@@ -18,15 +18,14 @@ pub struct SshParams {
     pub port: u16,
     /// 登录用户名。
     pub user: String,
-    /// 认证方式(见 [`SshAuth`])。
-    pub auth: SshAuth,
+    pub password: LoginPassword,
+    /// 未保存密码时是否允许手动输入。后台连接始终禁止弹窗。
+    pub prompt_password: bool,
     /// 主机密钥校验策略(见 [`HostKeyPolicy`])。
     pub host_key: HostKeyPolicy,
     /// 申请 PTY 时上报的终端类型,默认 [`DEFAULT_TERM`]。
     pub term: String,
-    /// 额外交给 [`auth`](crate::auth) 尝试的私钥文件(按顺序,先于默认路径)。
-    ///
-    /// 空 = 只用默认路径(`~/.ssh/id_ed25519` / `id_ecdsa` / `id_rsa`)。
+    /// 按顺序尝试指定私钥。仅在未指定私钥和密码时尝试 SSH Agent。
     pub key_files: Vec<PathBuf>,
     /// 用哪个 `known_hosts` 文件;`None` = `~/.ssh/known_hosts`(与 `ssh` 共用同一份)。
     pub known_hosts: Option<PathBuf>,
@@ -39,7 +38,8 @@ impl SshParams {
             host: host.into(),
             port,
             user: user.into(),
-            auth: SshAuth::default(),
+            password: LoginPassword::Absent,
+            prompt_password: false,
             host_key: HostKeyPolicy::default(),
             term: DEFAULT_TERM.to_string(),
             key_files: Vec::new(),
@@ -52,13 +52,13 @@ impl SshParams {
         format!("{}@{}:{}", self.user, self.host, self.port)
     }
 
-    /// 认证方式:公钥优先,可选追加密码。
-    pub fn with_password(mut self, password: impl Into<String>) -> Self {
-        self.auth = SshAuth::Password(password.into());
+    /// 设置登录密码，仅显式指定的私钥先于此密码尝试。
+    pub fn with_password(mut self, password: impl Into<foundation::secret::SecretString>) -> Self {
+        self.password = LoginPassword::Saved(password.into());
         self
     }
 
-    /// 追加一把显式指定的私钥文件（优先于 `~/.ssh/id_*` 尝试）。
+    /// 追加一把显式指定的私钥文件。
     pub fn with_key_file(mut self, path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         if !self.key_files.contains(&path) {
@@ -68,36 +68,13 @@ impl SshParams {
     }
 }
 
-/// 认证方式。
-///
-/// 公钥(agent 与私钥文件)永远先试 —— 这是 OpenSSH 的默认偏好,也让「配好了密钥」
-/// 的用户不必每次输密码。
-#[derive(Clone, Default)]
-pub enum SshAuth {
-    /// 只用 ssh-agent 与私钥文件(免密)。
-    #[default]
-    KeysOnly,
-    /// 公钥都失败后再用这个密码试一次。
-    Password(String),
-}
-
-/// 手写 [`Debug`]:密码绝不能进日志。
-impl fmt::Debug for SshAuth {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::KeysOnly => f.write_str("KeysOnly"),
-            Self::Password(_) => f.write_str("Password(<隐藏>)"),
-        }
-    }
-}
-
 /// 主机密钥(host key)校验策略。
 ///
 /// 主机密钥是 SSH 唯一的中间人防护:第一次连接必须有个「信任这个指纹」的决定,
 /// 之后就靠它不变量来发现冒充。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HostKeyPolicy {
-    /// 没见过的主机**先问宿主**(界面弹「是 / 否」),同意后记进 known_hosts
+    /// 未知或密钥变更的主机**先问宿主**(界面弹「是 / 否」),同意后记进 known_hosts
     /// (与 `StrictHostKeyChecking=ask` 同)。默认。
     ///
     /// 没人可问的调用方(如 SFTP 的后台连接)碰到未知主机会直接失败,

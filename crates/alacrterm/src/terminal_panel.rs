@@ -102,16 +102,15 @@ impl AppRoot {
                 key_file,
             } => {
                 let mut params = ssh::SshParams::new(host, port, user);
-                if let Some(password) = password {
-                    params = params.with_password(password);
-                }
+                params.password = password;
+                params.prompt_password = true;
                 if let Some(key_file) = key_file {
                     params = params.with_key_file(key_file);
                 }
                 TerminalTarget::Ssh(params)
             }
         };
-        let view = self.new_terminal(None, target.clone(), window, cx);
+        let view = self.new_terminal(None, target.clone(), session_id, window, cx);
         let root = cx.weak_entity();
         let metadata = TabMetadata {
             saved_session_id: session_id,
@@ -170,7 +169,13 @@ impl AppRoot {
             return;
         };
         let (target, working_directory) = tab.read(cx).split_params(cx);
-        let view = self.new_terminal(working_directory, target, window, cx);
+        let view = self.new_terminal(
+            working_directory,
+            target,
+            tab.read(cx).saved_session_id,
+            window,
+            cx,
+        );
         tab.update(cx, |tab, cx| tab.add_pane(view, axis, window, cx));
         cx.notify();
     }
@@ -182,6 +187,7 @@ impl AppRoot {
         &self,
         working_directory: Option<PathBuf>,
         target: TerminalTarget,
+        session_id: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalView> {
@@ -190,7 +196,13 @@ impl AppRoot {
         let is_ssh = target.is_ssh();
         // 主机密钥确认弹窗与交互式认证弹窗（仅远端）。
         let handler = is_ssh.then(|| host_key::host_key_prompt_handler(root.clone()));
-        let auth_handler = is_ssh.then(|| auth_prompt::auth_prompt_handler(root));
+        let auth_handler = if let TerminalTarget::Ssh(params) = &target {
+            let candidate =
+                session_id.and_then(|id| self.sessions.read(cx).login_candidate(id, params));
+            Some(auth_prompt::auth_prompt_handler(root, candidate))
+        } else {
+            None
+        };
         let options =
             runtime::launch_options(settings.suggestions, Some(Arc::new(crate::x11::WayxTarget)));
         let view = cx.new(|cx| {

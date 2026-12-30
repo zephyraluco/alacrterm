@@ -22,8 +22,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender as TokioSender, unbou
 use crate::SubsystemConnector;
 use crate::auth::{self, AuthPrompt};
 use crate::error::SshError;
-use crate::handler::{ClientHandler, HostKeyPrompt};
 use crate::params::{SshParams, SshSize};
+use crate::{handler::ClientHandler, host_key::HostKeyPrompt};
 
 /// 会话向宿主冒出的事件。
 #[derive(Debug, Clone)]
@@ -371,7 +371,7 @@ async fn run_session(
     commands: &mut UnboundedReceiver<Command>,
     connector: &SubsystemConnector,
 ) -> Result<Option<u32>, SshError> {
-    let unlocked_keys = &connector.keys;
+    let credentials = &connector.credentials;
     let x11 = match launch {
         Launch::Shell(_, options) => options.x11.clone().map(crate::x11::Forwarder::session),
         Launch::Exec(_) => None,
@@ -418,7 +418,7 @@ async fn run_session(
 
     tokio::time::timeout(
         crate::AUTH_PROMPT_TIMEOUT * 3 + Duration::from_secs(30),
-        auth::authenticate(&mut handle, params, sink, Some(unlocked_keys)),
+        auth::authenticate(&mut handle, params, sink, credentials),
     )
     .await
     .map_err(|_| SshError::Timeout("认证"))??;
@@ -464,7 +464,7 @@ async fn run_session(
                 params,
                 &mut channel,
                 sink,
-                unlocked_keys,
+                credentials,
             ))
             .await;
     }
