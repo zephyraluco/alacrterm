@@ -153,7 +153,7 @@ impl AppRoot {
                         cx.spawn(async move |cx| {
                             if let Ok(password) = rx.await {
                                 sessions.update(cx, |state, cx| {
-                                    state.save_login_password(&expected, password.expose(), cx);
+                                    state.save_login_password(expected, password.expose(), cx);
                                 });
                             }
                         })

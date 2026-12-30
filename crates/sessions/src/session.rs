@@ -5,16 +5,23 @@ use std::path::Path;
 pub use foundation::secret::LoginPassword;
 use foundation::secret::SecretString;
 
+use foundation::shell::Shell;
+use serde::{Deserialize, Serialize};
+
+use crate::vault::{self, EncryptedPassword};
+
+/// 新建时指定目录，编辑时校验打开表单或认证时的快照。
+pub enum SaveTarget<'a> {
+    New(&'a [usize]),
+    Edit(&'a SessionRecord),
+}
+
 pub enum PasswordChange {
     Keep,
     Clear,
     Set(SecretString),
     Repair(SecretString),
 }
-use foundation::shell::Shell;
-use serde::{Deserialize, Serialize};
-
-use crate::vault::{self, EncryptedPassword};
 
 #[derive(Clone, Debug)]
 pub struct SessionRequest {
@@ -434,29 +441,39 @@ impl SessionTree {
     pub fn save_record(
         &mut self,
         mut record: SessionRecord,
-        parent: Option<&[usize]>,
+        target: SaveTarget<'_>,
         change: PasswordChange,
     ) -> anyhow::Result<()> {
-        let existing = if let Some(path) = parent {
-            anyhow::ensure!(
-                path.is_empty() || matches!(self.entry(path), Some(SessionEntry::Folder(_))),
-                "会话目录已变更"
-            );
-            record.id = self
-                .next_id
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("会话 ID 已用尽"))?;
-            None
-        } else {
-            let old = self
-                .record_by_id(record.id)
-                .ok_or_else(|| anyhow::anyhow!("会话不存在"))?;
-            record.system = if old.host == record.host && old.port == record.port {
-                old.system.clone()
-            } else {
+        let existing = match target {
+            SaveTarget::New(path) => {
+                anyhow::ensure!(
+                    path.is_empty() || matches!(self.entry(path), Some(SessionEntry::Folder(_))),
+                    "会话目录已变更"
+                );
+                record.id = self
+                    .next_id
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("会话 ID 已用尽"))?;
                 None
-            };
-            Some(old)
+            }
+            SaveTarget::Edit(expected) => {
+                let old = self
+                    .record_by_id(expected.id)
+                    .ok_or_else(|| anyhow::anyhow!("会话不存在"))?;
+                anyhow::ensure!(old.same_connection(expected), "连接配置已变更，请重试");
+                record.id = old.id;
+                if record.name == expected.name {
+                    record.name.clone_from(&old.name);
+                } else {
+                    anyhow::ensure!(old.name == expected.name, "会话名称已变更，请重试");
+                }
+                record.system = if old.host == record.host && old.port == record.port {
+                    old.system.clone()
+                } else {
+                    None
+                };
+                Some(old)
+            }
         };
         match change {
             PasswordChange::Keep => {
@@ -475,17 +492,17 @@ impl SessionTree {
                 self.encrypt_at(&mut record, secret.expose(), &vault::key_path()?)?
             }
             PasswordChange::Repair(secret) => {
-                self.repair_at(&mut record, secret.expose(), &vault::key_path()?)?
+                self.repair_at(existing, &mut record, secret.expose(), &vault::key_path()?)?
             }
         }
-        if let Some(path) = parent {
+        if let SaveTarget::New(path) = target {
             let children = Self::children_mut(&mut self.entries, path)
                 .ok_or_else(|| anyhow::anyhow!("会话目录已变更"))?;
             self.next_id = record.id;
             children.push(SessionEntry::Session(record));
         } else {
             anyhow::ensure!(
-                Self::replace_record(&mut self.entries, record.id, &record),
+                Self::replace_record(&mut self.entries, record),
                 "会话不存在"
             );
         }
@@ -584,12 +601,11 @@ impl SessionTree {
     }
 
     /// Locate by stable ID, since a tree path may change while the dialog is open.
-    fn replace_record(entries: &mut [SessionEntry], id: u64, record: &SessionRecord) -> bool {
-        let Some(existing) = find_mut(entries, id) else {
+    fn replace_record(entries: &mut [SessionEntry], record: SessionRecord) -> bool {
+        let Some(existing) = find_mut(entries, record.id) else {
             return false;
         };
-        *existing = record.clone();
-        existing.id = id;
+        *existing = record;
         true
     }
 
@@ -626,15 +642,13 @@ impl SessionTree {
     /// 仅在原密文仍不可读且其他记录可以验证本地密钥时，允许登录后替换。
     fn repair_at(
         &self,
+        existing: Option<&SessionRecord>,
         record: &mut SessionRecord,
         password: &str,
         path: &Path,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            record.password.is_some()
-                && self
-                    .record_by_id(record.id)
-                    .is_some_and(|r| r.same_connection(record)),
+            record.password.is_some() && existing.is_some_and(|r| r.same_connection(record)),
             "连接配置已变更，未替换密码"
         );
         let cipher = self.verified_cipher(path)?;
@@ -655,7 +669,9 @@ impl SessionTree {
 }
 #[cfg(test)]
 mod tests {
-    use super::{PersistedEntry, SessionEntry, SessionFolder, SessionRecord, SessionTree};
+    use super::{
+        PersistedEntry, SaveTarget, SessionEntry, SessionFolder, SessionRecord, SessionTree,
+    };
     fn ssh() -> SessionRecord {
         SessionRecord {
             id: 7,
@@ -681,21 +697,37 @@ mod tests {
         let mut edit = record.clone();
         edit.name = "new name".into();
         edit.password = None;
-        tree.save_record(edit.clone(), None, Keep).unwrap();
+        tree.save_record(edit.clone(), SaveTarget::Edit(&record), Keep)
+            .unwrap();
         assert!(
             tree.record_by_id(record.id)
                 .unwrap()
                 .same_connection(&record)
         );
+        let mut conflicting = edit.clone();
+        conflicting.name = "another name".into();
+        assert!(
+            tree.save_record(conflicting, SaveTarget::Edit(&record), Keep)
+                .is_err()
+        );
+        let record = tree.record_by_id(record.id).unwrap().clone();
         edit.user.push('x');
-        assert!(tree.save_record(edit.clone(), None, Keep).is_err());
+        assert!(
+            tree.save_record(edit.clone(), SaveTarget::Edit(&record), Keep)
+                .is_err()
+        );
         assert!(
             tree.record_by_id(record.id)
                 .unwrap()
                 .same_connection(&record)
         );
-        tree.save_record(edit, None, Clear).unwrap();
+        tree.save_record(edit, SaveTarget::Edit(&record), Clear)
+            .unwrap();
         assert!(tree.record_by_id(record.id).unwrap().password.is_none());
+        assert!(
+            tree.save_record(record.clone(), SaveTarget::Edit(&record), Keep)
+                .is_err()
+        );
     }
 
     #[test]
@@ -703,8 +735,14 @@ mod tests {
         use super::PasswordChange::Clear;
         let mut current = SessionTree::new(vec![]);
         assert!(current.add_folder("group".into(), &[]));
-        assert!(current.save_record(ssh(), Some(&[9]), Clear).is_err());
-        current.save_record(ssh(), Some(&[0]), Clear).unwrap();
+        assert!(
+            current
+                .save_record(ssh(), SaveTarget::New(&[9]), Clear)
+                .is_err()
+        );
+        current
+            .save_record(ssh(), SaveTarget::New(&[0]), Clear)
+            .unwrap();
         assert_eq!(current.path_by_id(2), Some(vec![0, 0]));
         let mut next = current.clone();
         next.move_entry(&[0, 0], &[]).unwrap();
@@ -714,9 +752,11 @@ mod tests {
             next.record_by_id(2).unwrap().system.as_deref(),
             Some("Linux")
         );
-        let mut edit = next.record_by_id(2).unwrap().clone();
+        let record = next.record_by_id(2).unwrap().clone();
+        let mut edit = record.clone();
         edit.port += 1;
-        next.save_record(edit, None, Clear).unwrap();
+        next.save_record(edit, SaveTarget::Edit(&record), Clear)
+            .unwrap();
         next.merge_systems(&current);
         assert!(next.record_by_id(2).unwrap().system.is_none());
     }
@@ -815,16 +855,26 @@ mod tests {
         let mut damaged = valid.clone();
         damaged.id += 1;
         let only = SessionTree::new(vec![SessionEntry::Session(damaged.clone())]);
-        assert!(only.repair_at(&mut damaged, "new", &key).is_err());
+        assert!(
+            only.repair_at(only.record_by_id(damaged.id), &mut damaged, "new", &key)
+                .is_err()
+        );
         let tree = SessionTree::new(vec![
             SessionEntry::Session(damaged.clone()),
             SessionEntry::Session(valid.clone()),
         ]);
-        assert!(tree.repair_at(&mut valid, "new", &key).is_err());
+        assert!(
+            tree.repair_at(tree.record_by_id(valid.id), &mut valid, "new", &key)
+                .is_err()
+        );
         let mut stale = damaged.clone();
         stale.user.push('x');
-        assert!(tree.repair_at(&mut stale, "new", &key).is_err());
-        tree.repair_at(&mut damaged, "new", &key).unwrap();
+        assert!(
+            tree.repair_at(tree.record_by_id(stale.id), &mut stale, "new", &key)
+                .is_err()
+        );
+        tree.repair_at(tree.record_by_id(damaged.id), &mut damaged, "new", &key)
+            .unwrap();
         let cipher = crate::vault::cipher(&key, false).unwrap();
         assert_eq!(&**damaged.decrypt(&cipher).unwrap(), b"new");
         assert_eq!(&**valid.decrypt(&cipher).unwrap(), b"original");
@@ -975,10 +1025,10 @@ mod tests {
                 SessionEntry::Session(make(3, "before")),
             ],
         })];
-        let mut replacement = make(0, "after");
+        let mut replacement = make(3, "after");
         replacement.port = 2222;
         replacement.key_file = Some("~/.ssh/id_prod".into());
-        assert!(SessionTree::replace_record(&mut entries, 3, &replacement));
+        assert!(SessionTree::replace_record(&mut entries, replacement));
         let SessionEntry::Folder(folder) = &entries[0] else {
             panic!("expected folder");
         };
@@ -994,7 +1044,10 @@ mod tests {
         assert_eq!(edited.port, 2222);
         assert!(edited.password.is_none());
         assert_eq!(edited.key_file.as_deref(), Some("~/.ssh/id_prod"));
-        assert!(!SessionTree::replace_record(&mut entries, 99, &replacement));
+        assert!(!SessionTree::replace_record(
+            &mut entries,
+            make(99, "missing")
+        ));
         let stored = serde_json::to_string(&PersistedEntry::from(&entries[0])).unwrap();
         assert!(stored.contains("after"));
         assert!(!stored.contains("before"));

@@ -159,7 +159,7 @@ impl AppRoot {
         })
         .detach();
         let sessions = cx.new(|cx: &mut Context<SessionsState>| {
-            cx.on_release(|state, _| state.flush_recent()).detach();
+            cx.on_release(|state, _| state.flush_metadata()).detach();
             SessionsState::new()
         });
         let sessions_sub = cx.observe(&sessions, |_, _, cx| cx.notify());

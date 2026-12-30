@@ -1,6 +1,6 @@
 //! 已保存会话记录的状态管理，入口 [`SessionsState`]，记录持久化到 `config/sessions.json`。
 
-use sessions::session::PasswordChange;
+use sessions::session::{PasswordChange, SaveTarget};
 
 use gpui::{Context, SharedString, Task, Window};
 
@@ -37,7 +37,7 @@ pub(crate) struct SessionsState {
     revision: u64,
     pending_commit: Option<Task<()>>,
     recent: Vec<u64>,
-    recent_pending: bool,
+    metadata_pending: bool,
     writer: StateWriter,
     system_revision: u64,
 }
@@ -63,16 +63,10 @@ impl SessionsState {
             revision: loaded.revision,
             pending_commit: None,
             recent,
-            recent_pending: false,
+            metadata_pending: false,
             writer: Default::default(),
             system_revision: 0,
         }
-    }
-
-    // Recent-session metadata is best effort. Structural edits must propagate errors.
-    fn persist(&mut self) {
-        self.writer
-            .enqueue(&self.path, self.revision, self.tree.entries(), &self.recent);
     }
 
     // 串行等待上一次发布后再取快照。调用方即使放弃等待，也不能取消已经开始的写入。
@@ -88,14 +82,16 @@ impl SessionsState {
             if let Some(previous) = previous {
                 previous.await;
             }
-            let Ok((mut tree, revision, system_revision, mut recent)) = this.update(cx, |s, _| {
-                (
-                    s.tree.clone(),
-                    s.revision,
-                    s.system_revision,
-                    s.recent.clone(),
-                )
-            }) else {
+            let Ok((mut tree, revision, system_revision, original_recent)) =
+                this.update(cx, |s, _| {
+                    (
+                        s.tree.clone(),
+                        s.revision,
+                        s.system_revision,
+                        s.recent.clone(),
+                    )
+                })
+            else {
                 return;
             };
             let result = cx
@@ -103,14 +99,15 @@ impl SessionsState {
                 .spawn(async move {
                     let mut write = ProfileWrite::begin(&path, revision)?;
                     edit(&mut tree)?;
+                    let mut recent = original_recent.clone();
                     recent.retain(|id| tree.record_by_id(*id).is_some());
                     let version = write.commit(tree.entries(), &recent)?;
-                    Ok::<_, anyhow::Error>((tree, version, recent))
+                    Ok::<_, anyhow::Error>((tree, version, original_recent, recent))
                 })
                 .await;
             let saved = this
                 .update(cx, |state, cx| {
-                    let (mut tree, version, saved_recent) = match result {
+                    let (mut tree, version, original_recent, saved_recent) = match result {
                         Ok(saved) => saved,
                         Err(error) => {
                             crate::app_config::report_error(format!("保存会话失败：{error:#}"), cx);
@@ -123,11 +120,17 @@ impl SessionsState {
                     }
                     state.tree = tree;
                     state.revision = version;
-                    state.prune_recent();
-                    if changed || state.recent != saved_recent {
-                        state.schedule_state_save(cx);
+                    let recent_changed = if state.recent == original_recent {
+                        state.recent = saved_recent;
+                        false
                     } else {
-                        state.recent_pending = false;
+                        state.prune_recent();
+                        state.recent != saved_recent
+                    };
+                    if changed || recent_changed {
+                        state.schedule_metadata_save(cx);
+                    } else {
+                        state.metadata_pending = false;
                     }
                     cx.notify();
                     true
@@ -148,29 +151,15 @@ impl SessionsState {
 
     pub(crate) fn commit_record(
         &mut self,
-        mut record: SessionRecord,
-        parent: Option<Target>,
+        record: SessionRecord,
+        folder: Target,
+        expected: Option<SessionRecord>,
         change: PasswordChange,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
-        let expected = parent
-            .is_none()
-            .then(|| self.tree.record_by_id(record.id).cloned())
-            .flatten();
-        self.commit(cx, move |tree| {
-            let path = parent.map(|target| target.resolve(tree)).transpose()?;
-            if let Some(old) = expected {
-                let current = tree
-                    .record_by_id(old.id)
-                    .ok_or_else(|| anyhow::anyhow!("会话已删除"))?;
-                anyhow::ensure!(current.same_connection(&old), "连接配置已变更，请重试");
-                if record.name == old.name {
-                    record.name = current.name.clone();
-                } else {
-                    anyhow::ensure!(current.name == old.name, "会话名称已变更，请重试");
-                }
-            }
-            tree.save_record(record, path.as_deref(), change)
+        self.commit(cx, move |tree| match &expected {
+            Some(original) => tree.save_record(record, SaveTarget::Edit(original), change),
+            None => tree.save_record(record, SaveTarget::New(&folder.resolve(tree)?), change),
         })
     }
 
@@ -196,11 +185,11 @@ impl SessionsState {
             return;
         }
         cx.notify();
-        self.schedule_state_save(cx);
+        self.schedule_metadata_save(cx);
     }
 
-    fn schedule_state_save(&mut self, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.recent_pending, true) {
+    fn schedule_metadata_save(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.metadata_pending, true) {
             return;
         }
         // A fixed deadline prevents continuous activity from postponing the save.
@@ -208,14 +197,15 @@ impl SessionsState {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(250))
                 .await;
-            let _ = state.update(cx, |state, _| state.flush_recent());
+            let _ = state.update(cx, |state, _| state.flush_metadata());
         })
         .detach();
     }
 
-    pub(crate) fn flush_recent(&mut self) {
-        if std::mem::take(&mut self.recent_pending) {
-            self.persist();
+    pub(crate) fn flush_metadata(&mut self) {
+        if std::mem::take(&mut self.metadata_pending) {
+            self.writer
+                .enqueue(&self.path, self.revision, self.tree.entries(), &self.recent);
         }
     }
 
@@ -247,21 +237,19 @@ impl SessionsState {
 
     pub(crate) fn save_login_password(
         &mut self,
-        expected: &SessionRecord,
+        expected: SessionRecord,
         password: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(record) = self.current_connection(expected) else {
-            crate::app_config::report_error("连接配置已变更，未保存密码".into(), cx);
-            return;
-        };
-        let change = if record.password.is_some() {
+        let change = if expected.password.is_some() {
             PasswordChange::Repair(password.into())
         } else {
             PasswordChange::Set(password.into())
         };
-        self.commit_record(record.clone(), None, change, cx)
-            .detach();
+        self.commit(cx, move |tree| {
+            tree.save_record(expected.clone(), SaveTarget::Edit(&expected), change)
+        })
+        .detach();
     }
 
     pub(crate) fn current_connection(&self, expected: &SessionRecord) -> Option<&SessionRecord> {
@@ -302,7 +290,7 @@ impl SessionsState {
     ) {
         if self.tree.set_record_system(id, host, port, system) {
             self.system_revision += 1;
-            self.schedule_state_save(cx);
+            self.schedule_metadata_save(cx);
             cx.notify();
         }
     }
@@ -465,7 +453,7 @@ mod menu_tests {
         assert!(!path.with_extension("state.json").exists());
         state.read_with(cx, |s, _| {
             assert_eq!(s.revision, 4);
-            assert!(!s.recent_pending);
+            assert!(!s.metadata_pending);
             assert!(Target::Entry(1).resolve(&s.tree).is_err());
         });
     }
@@ -478,7 +466,7 @@ mod menu_tests {
             revision: 0,
             pending_commit: None,
             recent: vec![],
-            recent_pending: false,
+            metadata_pending: false,
             writer: Default::default(),
             system_revision: 0,
         };
@@ -490,13 +478,18 @@ mod menu_tests {
         current.name = "renamed".into();
         state
             .tree
-            .save_record(current.clone(), None, PasswordChange::Keep)
+            .save_record(
+                current.clone(),
+                SaveTarget::Edit(&snapshot),
+                PasswordChange::Keep,
+            )
             .unwrap();
         assert_eq!(state.current_connection(&snapshot).unwrap().name, "renamed");
+        let renamed = current.clone();
         current.host = "different.invalid".into();
         state
             .tree
-            .save_record(current, None, PasswordChange::Keep)
+            .save_record(current, SaveTarget::Edit(&renamed), PasswordChange::Keep)
             .unwrap();
         assert!(state.current_connection(&snapshot).is_none());
         assert!(state.login_candidate(1, &params).is_none());
@@ -514,7 +507,7 @@ mod menu_tests {
             revision: 0,
             pending_commit: None,
             recent: vec![],
-            recent_pending: false,
+            metadata_pending: false,
             writer: Default::default(),
             system_revision: 0,
         };
