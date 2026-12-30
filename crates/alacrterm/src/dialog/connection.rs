@@ -16,6 +16,7 @@ use ui::dialog::{field, field_label};
 
 use crate::AppRoot;
 use crate::sessions::{SessionPath, SessionRecord};
+use sessions::session::PasswordChange;
 
 const DEFAULT_SSH_PORT: u16 = 22;
 
@@ -325,7 +326,7 @@ impl AppRoot {
                     !busy && form.is_valid(cx),
                 ))
                 .on_ok(move |_, window, cx| {
-                    let Some(record) = submit.build(cx) else {
+                    let Some(mut record) = submit.build(cx) else {
                         return false;
                     };
                     if saving.replace(true) {
@@ -333,7 +334,7 @@ impl AppRoot {
                     }
                     let task = sessions.update(cx, |state, cx| {
                         let password = submit.password.read(cx).value();
-                        if let Some(original) = &existing {
+                        let parent = if let Some(original) = &existing {
                             if state.current_connection(original).is_none() {
                                 crate::app_config::report_error(
                                     "会话已变更，请重新打开编辑窗口".into(),
@@ -341,16 +342,19 @@ impl AppRoot {
                                 );
                                 return gpui::Task::ready(false);
                             }
-                            state.update_record(
-                                original.id,
-                                record,
-                                &password,
-                                submit.clear_password.get(),
-                                cx,
-                            )
+                            record.id = original.id;
+                            None
                         } else {
-                            state.add_record(record, &password, folder.clone(), cx)
-                        }
+                            Some(folder.clone().unwrap_or_default())
+                        };
+                        let change = if !password.is_empty() {
+                            PasswordChange::Set(password.as_str().into())
+                        } else if parent.is_some() || submit.clear_password.get() {
+                            PasswordChange::Clear
+                        } else {
+                            PasswordChange::Keep
+                        };
+                        state.commit_record(record, parent, change, cx)
                     });
                     window.refresh();
                     let handle = window.window_handle();

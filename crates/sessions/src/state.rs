@@ -30,33 +30,28 @@ fn save(
 }
 
 fn snapshot(revision: u64, entries: &[SessionEntry], expanded: &[u64], recent: &[u64]) -> State {
-    fn collect(entries: &[SessionEntry], systems: &mut BTreeMap<u64, Endpoint>) {
-        for entry in entries {
-            match entry {
-                SessionEntry::Folder(folder) => collect(&folder.children, systems),
-                SessionEntry::Session(record) => {
-                    if let Some(system) = &record.system {
-                        systems.insert(
-                            record.id,
-                            Endpoint {
-                                host: record.host.clone(),
-                                port: record.port,
-                                system: system.clone(),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-    }
-    let mut systems = BTreeMap::new();
-    collect(entries, &mut systems);
     State {
         revision,
         expanded: expanded.to_vec(),
         recent: recent.to_vec(),
-        systems,
+        systems: systems(entries),
     }
+}
+
+fn systems(entries: &[SessionEntry]) -> BTreeMap<u64, Endpoint> {
+    crate::session::records(entries)
+        .filter_map(|r| {
+            let system = r.system.as_ref()?;
+            Some((
+                r.id,
+                Endpoint {
+                    host: r.host.clone(),
+                    port: r.port,
+                    system: system.clone(),
+                },
+            ))
+        })
+        .collect()
 }
 
 impl State {
@@ -83,29 +78,34 @@ impl State {
     }
 }
 
-pub(crate) fn restore(path: &Path, loaded: &mut LoadedSessions) {
-    fn apply(entries: &mut [SessionEntry], systems: &BTreeMap<u64, Endpoint>) {
-        for entry in entries {
-            match entry {
-                SessionEntry::Folder(folder) => apply(&mut folder.children, systems),
-                SessionEntry::Session(record) => {
-                    if let Some(endpoint) = systems.get(&record.id)
-                        && endpoint.host == record.host
-                        && endpoint.port == record.port
-                    {
-                        record.system = Some(endpoint.system.clone());
-                    }
+pub(crate) fn merge_systems(entries: &mut [SessionEntry], current: &[SessionEntry]) {
+    apply_systems(entries, &systems(current));
+}
+
+fn apply_systems(entries: &mut [SessionEntry], systems: &BTreeMap<u64, Endpoint>) {
+    for entry in entries {
+        match entry {
+            SessionEntry::Folder(folder) => apply_systems(&mut folder.children, systems),
+            SessionEntry::Session(record) => {
+                if let Some(endpoint) = systems.get(&record.id)
+                    && endpoint.host == record.host
+                    && endpoint.port == record.port
+                {
+                    record.system = Some(endpoint.system.clone());
                 }
             }
         }
     }
+}
+
+pub(crate) fn restore(path: &Path, loaded: &mut LoadedSessions) {
     if let Ok(bytes) = std::fs::read(path.with_extension("state.json"))
         && let Ok(state) = serde_json::from_slice::<State>(&bytes)
         && state.revision == loaded.revision
     {
         loaded.expanded = state.expanded;
         loaded.recent = state.recent;
-        apply(&mut loaded.entries, &state.systems);
+        apply_systems(&mut loaded.entries, &state.systems);
     }
 }
 

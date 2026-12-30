@@ -3,6 +3,14 @@ use std::fmt;
 use std::path::Path;
 
 pub use foundation::secret::LoginPassword;
+use foundation::secret::SecretString;
+
+pub enum PasswordChange {
+    Keep,
+    Clear,
+    Set(SecretString),
+    Repair(SecretString),
+}
 use foundation::shell::Shell;
 use serde::{Deserialize, Serialize};
 
@@ -247,7 +255,7 @@ pub struct SessionTree {
 pub struct ProfileWrite {
     _lock: ProfileLock,
     path: std::path::PathBuf,
-    previous: PersistedSessions,
+    revision: u64,
 }
 
 struct ProfileLock(std::fs::File);
@@ -302,7 +310,7 @@ impl ProfileWrite {
         Ok(Self {
             _lock: lock,
             path: path.to_owned(),
-            previous,
+            revision,
         })
     }
 
@@ -313,7 +321,6 @@ impl ProfileWrite {
         recent: &[u64],
     ) -> std::io::Result<u64> {
         let revision = self
-            .previous
             .revision
             .checked_add(1)
             .ok_or_else(|| std::io::Error::other("session revision overflow"))?;
@@ -326,9 +333,32 @@ impl ProfileWrite {
         let mut bytes = serde_json::to_vec_pretty(&stored)?;
         bytes.push(b'\n');
         foundation::atomic_file::write(&self.path, &bytes)?;
-        self.previous = stored;
+        self.revision = revision;
         Ok(revision)
     }
+}
+
+pub(crate) fn records(entries: &[SessionEntry]) -> impl Iterator<Item = &SessionRecord> {
+    let mut stack = vec![entries.iter()];
+    std::iter::from_fn(move || {
+        loop {
+            match stack.last_mut()?.next() {
+                Some(SessionEntry::Session(r)) => return Some(r),
+                Some(SessionEntry::Folder(f)) => stack.push(f.children.iter()),
+                None => {
+                    stack.pop();
+                }
+            }
+        }
+    })
+}
+
+fn find_mut(entries: &mut [SessionEntry], id: u64) -> Option<&mut SessionRecord> {
+    entries.iter_mut().find_map(|entry| match entry {
+        SessionEntry::Session(r) if r.id == id => Some(r),
+        SessionEntry::Folder(f) => find_mut(&mut f.children, id),
+        _ => None,
+    })
 }
 
 impl SessionTree {
@@ -340,47 +370,46 @@ impl SessionTree {
         Self::replace_record(&mut self.entries, id, record)
     }
 
-    pub fn record_by_id(&self, id: u64) -> Option<&SessionRecord> {
-        fn find(entries: &[SessionEntry], id: u64) -> Option<&SessionRecord> {
-            entries.iter().find_map(|entry| match entry {
-                SessionEntry::Session(record) if record.id == id => Some(record),
-                SessionEntry::Folder(folder) => find(&folder.children, id),
-                _ => None,
-            })
-        }
-        find(&self.entries, id)
-    }
-
-    /// 更新指定会话的系统标识；值未变化或会话不存在时返回 `false`。
-    pub fn set_record_system(&mut self, id: u64, host: &str, port: u16, system: &str) -> bool {
-        // An older tab may still report its system after the saved endpoint changed.
-        if !self
-            .record_by_id(id)
-            .is_some_and(|record| record.host == host && record.port == port)
-        {
-            return false;
-        }
-        fn update(entries: &mut [SessionEntry], id: u64, system: &str) -> bool {
-            for entry in entries {
+    pub fn path_by_id(&self, id: u64) -> Option<SessionPath> {
+        fn find(entries: &[SessionEntry], id: u64, path: &mut SessionPath) -> bool {
+            for (ix, entry) in entries.iter().enumerate() {
+                path.push(ix);
                 match entry {
-                    SessionEntry::Session(record) if record.id == id => {
-                        if record.system.as_deref() == Some(system) {
-                            return false;
-                        }
-                        record.system = Some(system.to_string());
+                    SessionEntry::Session(record) if record.id == id => return true,
+                    SessionEntry::Folder(folder) if find(&folder.children, id, path) => {
                         return true;
-                    }
-                    SessionEntry::Folder(folder) => {
-                        if update(&mut folder.children, id, system) {
-                            return true;
-                        }
                     }
                     _ => {}
                 }
+                path.pop();
             }
             false
         }
-        update(&mut self.entries, id, system)
+        let mut path = SessionPath::new();
+        find(self.entries(), id, &mut path).then_some(path)
+    }
+
+    pub fn records(&self) -> impl Iterator<Item = &SessionRecord> {
+        records(&self.entries)
+    }
+
+    pub fn record_by_id(&self, id: u64) -> Option<&SessionRecord> {
+        self.records().find(|r| r.id == id)
+    }
+
+    pub fn merge_systems(&mut self, current: &Self) {
+        crate::state::merge_systems(&mut self.entries, current.entries());
+    }
+
+    pub fn set_record_system(&mut self, id: u64, host: &str, port: u16, system: &str) -> bool {
+        let Some(record) = find_mut(&mut self.entries, id) else {
+            return false;
+        };
+        if record.host != host || record.port != port || record.system.as_deref() == Some(system) {
+            return false;
+        }
+        record.system = Some(system.to_owned());
+        true
     }
 
     pub fn new(entries: Vec<SessionEntry>) -> Self {
@@ -400,14 +429,63 @@ impl SessionTree {
         entries.get(*index)
     }
 
-    /// 添加一条会话记录并返回其分配的稳定 ID。
-    pub fn add_record(&mut self, mut record: SessionRecord, parent: &[usize]) -> Option<u64> {
-        let next_id = self.next_id + 1;
-        let children = Self::children_mut(&mut self.entries, parent)?;
-        self.next_id = next_id;
-        record.id = next_id;
-        children.push(SessionEntry::Session(record));
-        Some(next_id)
+    /// 在配置锁内先确定绑定密文的 ID，验证和加密成功后才修改树。
+    pub fn save_record(
+        &mut self,
+        mut record: SessionRecord,
+        parent: Option<&[usize]>,
+        change: PasswordChange,
+    ) -> anyhow::Result<()> {
+        let existing = if let Some(path) = parent {
+            anyhow::ensure!(
+                path.is_empty() || matches!(self.entry(path), Some(SessionEntry::Folder(_))),
+                "会话目录已变更"
+            );
+            record.id = self
+                .next_id
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("会话 ID 已用尽"))?;
+            None
+        } else {
+            let old = self
+                .record_by_id(record.id)
+                .ok_or_else(|| anyhow::anyhow!("会话不存在"))?;
+            record.system = if old.host == record.host && old.port == record.port {
+                old.system.clone()
+            } else {
+                None
+            };
+            Some(old)
+        };
+        match change {
+            PasswordChange::Keep => {
+                let old = existing.ok_or_else(|| anyhow::anyhow!("没有可保留的会话"))?;
+                anyhow::ensure!(
+                    old.password.is_none()
+                        || (old.host == record.host
+                            && old.port == record.port
+                            && old.user == record.user),
+                    "连接目标已更改，请重新输入密码或选择清除已保存的密码"
+                );
+                record.password = old.password.clone();
+            }
+            PasswordChange::Clear => record.password = None,
+            PasswordChange::Set(secret) => {
+                self.encrypt_at(&mut record, secret.expose(), &vault::key_path()?)?
+            }
+            PasswordChange::Repair(secret) => {
+                self.repair_at(&mut record, secret.expose(), &vault::key_path()?)?
+            }
+        }
+        if let Some(path) = parent {
+            let children = Self::children_mut(&mut self.entries, path)
+                .ok_or_else(|| anyhow::anyhow!("会话目录已变更"))?;
+            self.next_id = record.id;
+            children.push(SessionEntry::Session(record));
+        } else {
+            anyhow::ensure!(self.update_record(record.id, &record), "会话不存在");
+        }
+        Ok(())
     }
 
     pub fn add_folder(&mut self, name: String, parent: &[usize]) -> bool {
@@ -514,22 +592,12 @@ impl SessionTree {
 
     /// Locate by stable ID, since a tree path may change while the dialog is open.
     fn replace_record(entries: &mut [SessionEntry], id: u64, record: &SessionRecord) -> bool {
-        for entry in entries {
-            match entry {
-                SessionEntry::Session(existing) if existing.id == id => {
-                    *existing = record.clone();
-                    existing.id = id;
-                    return true;
-                }
-                SessionEntry::Folder(folder) => {
-                    if Self::replace_record(&mut folder.children, id, record) {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
+        let Some(existing) = find_mut(entries, id) else {
+            return false;
+        };
+        *existing = record.clone();
+        existing.id = id;
+        true
     }
 
     fn take_entry(entries: &mut Vec<SessionEntry>, path: &[usize]) -> Option<SessionEntry> {
@@ -552,15 +620,6 @@ impl SessionTree {
 }
 
 impl SessionTree {
-    /// Called under the profile write lock, before publishing the edited record.
-    pub fn encrypt_password(
-        &self,
-        record: &mut SessionRecord,
-        password: &str,
-    ) -> anyhow::Result<()> {
-        self.encrypt_at(record, password, &vault::key_path()?)
-    }
-
     fn encrypt_at(
         &self,
         record: &mut SessionRecord,
@@ -572,14 +631,6 @@ impl SessionTree {
     }
 
     /// 仅在原密文仍不可读且其他记录可以验证本地密钥时，允许登录后替换。
-    pub fn repair_password(
-        &self,
-        record: &mut SessionRecord,
-        password: &str,
-    ) -> anyhow::Result<()> {
-        self.repair_at(record, password, &vault::key_path()?)
-    }
-
     fn repair_at(
         &self,
         record: &mut SessionRecord,
@@ -599,22 +650,7 @@ impl SessionTree {
     }
 
     fn verified_cipher(&self, path: &Path) -> anyhow::Result<chacha20poly1305::XChaCha20Poly1305> {
-        fn encrypted(entries: &[SessionEntry]) -> impl Iterator<Item = &SessionRecord> {
-            let mut stack = vec![entries.iter()];
-            std::iter::from_fn(move || {
-                loop {
-                    match stack.last_mut()?.next() {
-                        Some(SessionEntry::Session(r)) if r.password.is_some() => return Some(r),
-                        Some(SessionEntry::Folder(f)) => stack.push(f.children.iter()),
-                        Some(_) => {}
-                        None => {
-                            stack.pop();
-                        }
-                    }
-                }
-            })
-        }
-        let mut existing = encrypted(self.entries()).peekable();
+        let mut existing = self.records().filter(|r| r.password.is_some()).peekable();
         let empty = existing.peek().is_none();
         let cipher = vault::cipher(path, empty)?;
         anyhow::ensure!(
@@ -638,6 +674,58 @@ mod tests {
             key_file: None,
             system: None,
         }
+    }
+
+    #[test]
+    fn edits_preserve_credentials_only_for_the_same_target() {
+        use super::PasswordChange::*;
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = ssh();
+        let tree = SessionTree::new(vec![]);
+        tree.encrypt_at(&mut record, "saved", &dir.path().join("vault.key"))
+            .unwrap();
+        let mut tree = SessionTree::new(vec![SessionEntry::Session(record.clone())]);
+        let mut edit = record.clone();
+        edit.name = "new name".into();
+        edit.password = None;
+        tree.save_record(edit.clone(), None, Keep).unwrap();
+        assert!(
+            tree.record_by_id(record.id)
+                .unwrap()
+                .same_connection(&record)
+        );
+        edit.user.push('x');
+        assert!(tree.save_record(edit.clone(), None, Keep).is_err());
+        assert!(
+            tree.record_by_id(record.id)
+                .unwrap()
+                .same_connection(&record)
+        );
+        tree.save_record(edit, None, Clear).unwrap();
+        assert!(tree.record_by_id(record.id).unwrap().password.is_none());
+    }
+
+    #[test]
+    fn published_tree_merges_probe_results_by_id_and_endpoint() {
+        use super::PasswordChange::Clear;
+        let mut current = SessionTree::new(vec![]);
+        assert!(current.add_folder("group".into(), &[]));
+        assert!(current.save_record(ssh(), Some(&[9]), Clear).is_err());
+        current.save_record(ssh(), Some(&[0]), Clear).unwrap();
+        assert_eq!(current.path_by_id(2), Some(vec![0, 0]));
+        let mut next = current.clone();
+        next.move_entry(&[0, 0], &[]).unwrap();
+        assert!(current.set_record_system(2, "example.invalid", 22, "Linux"));
+        next.merge_systems(&current);
+        assert_eq!(
+            next.record_by_id(2).unwrap().system.as_deref(),
+            Some("Linux")
+        );
+        let mut edit = next.record_by_id(2).unwrap().clone();
+        edit.port += 1;
+        next.save_record(edit, None, Clear).unwrap();
+        next.merge_systems(&current);
+        assert!(next.record_by_id(2).unwrap().system.is_none());
     }
 
     #[test]
