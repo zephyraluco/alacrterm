@@ -5,18 +5,41 @@ use russh::keys::{
     known_hosts::{check_known_hosts_path, known_host_keys_path},
     ssh_key::PublicKey,
 };
-use std::{fs, io::Write, path::PathBuf, sync::Mutex};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
-// 同路径上的首次信任与替换共用锁，避免跨主机文件串行化。
-pub(crate) fn write_guard(path: Option<&std::path::Path>) -> std::sync::MutexGuard<'static, ()> {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    static LOCKS: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
-    let mut hash = DefaultHasher::new();
-    let path = path.map(|p| p.to_path_buf()).or_else(default_path);
-    path.map(|p| p.canonicalize().unwrap_or(p)).hash(&mut hash);
-    LOCKS[hash.finish() as usize % LOCKS.len()]
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+// 使用稳定的旁路文件，替换 known_hosts 本身不会使锁失效。不得在解锁时删除锁文件。
+pub(crate) fn write_guard(path: Option<&Path>) -> Result<fs::File, SshError> {
+    let path = path
+        .map(Path::to_owned)
+        .or_else(default_path)
+        .ok_or_else(stale)?;
+    let path = match path.canonicalize() {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(path.parent().ok_or_else(stale)?).map_err(io)?;
+            path
+        }
+        Err(e) => return Err(io(e)),
+    };
+    let mut name = path.into_os_string();
+    name.push(".alacrterm.lock");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(name).map_err(io)?;
+    file.try_lock().map_err(|e| match e {
+        fs::TryLockError::WouldBlock => SshError::HostKey("known_hosts 正在更新，请重试".into()),
+        fs::TryLockError::Error(e) => io(e),
+    })?;
+    Ok(file)
 }
 
 fn default_path() -> Option<PathBuf> {
@@ -114,7 +137,7 @@ impl Update {
         if !check_known_hosts_path(host, port, key, tmp.path())? {
             return Err(stale());
         }
-        let _guard = write_guard(Some(&self.path));
+        let _guard = write_guard(Some(&self.path))?;
         // 在 Unix 上与其他遵循文件锁的写入者协调。原子替换前再次核对文件内容。
         #[cfg(unix)]
         let _file_lock = {
@@ -170,6 +193,34 @@ fn locate<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lock_survives_replacement_across_processes() {
+        const CHILD: &str = "ALACR_LOCK_PROBE";
+        if let Some(path) = std::env::var_os(CHILD) {
+            assert!(write_guard(Some(Path::new(&path))).is_err());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        let guard = write_guard(Some(&path)).unwrap();
+        fs::write(&path, "old").unwrap();
+        tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .persist(&path)
+            .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "host_key::update::tests::lock_survives_replacement_across_processes",
+            ])
+            .env(CHILD, &path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        drop(guard);
+        assert!(write_guard(Some(&path)).is_ok());
+    }
+
     #[test]
     fn locate_ignores_comments_and_rejects_ambiguity() {
         let lines = [

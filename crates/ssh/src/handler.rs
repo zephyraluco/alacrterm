@@ -71,7 +71,7 @@ impl ClientHandler {
 
     /// 接受这个主机密钥并按 TOFU 记进 `known_hosts`;`reason` 只用于日志。
     fn trust(&self, key: &russh::keys::ssh_key::PublicKey, reason: &str) -> Result<bool, SshError> {
-        let _guard = crate::host_key::update::write_guard(self.known_hosts.as_deref());
+        let _guard = crate::host_key::update::write_guard(self.known_hosts.as_deref())?;
         // 弹窗等待期间可能已有其他连接写入同一主机。
         if self.check(key)? {
             return Ok(true);
