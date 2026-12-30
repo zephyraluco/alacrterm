@@ -95,7 +95,7 @@ impl fmt::Debug for SshAuth {
 /// 之后就靠它不变量来发现冒充。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HostKeyPolicy {
-    /// 没见过的主机**先问宿主**(界面弹「是 / 否」),同意后记进 known_hosts
+    /// 未知或密钥变更的主机**先问宿主**(界面弹「是 / 否」),同意后记进 known_hosts
     /// (与 `StrictHostKeyChecking=ask` 同)。默认。
     ///
     /// 没人可问的调用方(如 SFTP 的后台连接)碰到未知主机会直接失败,

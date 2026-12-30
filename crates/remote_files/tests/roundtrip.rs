@@ -1829,3 +1829,70 @@ async fn keyboard_interactive_handles_multi_prompt_and_cancel() {
     session.disconnect();
     let _ = std::fs::remove_file(known_hosts);
 }
+
+#[tokio::test]
+async fn changed_host_key_requires_explicit_verified_replacement() {
+    let port = local_server::serve().await.unwrap();
+    let path = temp_known_hosts("changed");
+    let key = russh::keys::decode_secret_key(ENCRYPTED_ED25519_KEY, Some("test")).unwrap();
+    let old = key.public_key().to_openssh().unwrap();
+    let original = format!("# comment\nother,[127.0.0.1]:{port} {old} note\n");
+    let mut params = SshParams::new("127.0.0.1", port, "tester").with_password(PASSWORD);
+    params.known_hosts = Some(path.clone());
+    for policy in [HostKeyPolicy::Strict, HostKeyPolicy::AcceptNew] {
+        std::fs::write(&path, &original).unwrap();
+        params.host_key = policy;
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let _session = SshSession::connect(params.clone(), SshSize::cells(80, 24), tx).unwrap();
+        assert!(collect_failure(&mut rx).await.contains("已变更"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+    params.host_key = HostKeyPolicy::Ask;
+    for (decision, edit) in [
+        (HostKeyDecision::Reject, false),
+        (HostKeyDecision::Accept, false),
+        (HostKeyDecision::Replace, true),
+        (HostKeyDecision::Replace, false),
+    ] {
+        std::fs::write(&path, &original).unwrap();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let session = SshSession::connect(params.clone(), SshSize::cells(80, 24), tx).unwrap();
+        let prompt = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match rx.next().await.unwrap() {
+                    SshEvent::Status(_) => {}
+                    SshEvent::HostKeyPrompt(p) => break p,
+                    e => panic!("{e:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let fingerprint = key.public_key().fingerprint(Default::default()).to_string();
+        assert_eq!(prompt.previous_fingerprint.as_ref(), Some(&fingerprint));
+        assert_ne!(prompt.fingerprint, fingerprint);
+        let current = if edit {
+            format!("{original}# edited\n")
+        } else {
+            original.clone()
+        };
+        if edit {
+            std::fs::write(&path, &current).unwrap();
+        }
+        prompt.respond(decision);
+        if edit || decision != HostKeyDecision::Replace {
+            collect_failure(&mut rx).await;
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
+        } else {
+            expect_text(&mut rx, PROMPT).await;
+            assert!(
+                std::fs::read_to_string(&path)
+                    .unwrap()
+                    .starts_with(&format!("# comment\nother {old} note\n"))
+            );
+            session.subsystems().dedicated().await.unwrap();
+        }
+        session.disconnect();
+    }
+    std::fs::remove_file(path).unwrap();
+}

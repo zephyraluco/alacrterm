@@ -5,7 +5,7 @@
 //!
 //! 校验分四种结果(见 [`ClientHandler::check_server_key`]):记录过且一致 ⇒ 接受;没记录过 ⇒
 //! 按 [`HostKeyPolicy`] 处理(默认 [`HostKeyPolicy::Ask`]:把指纹问给宿主,界面弹窗让用户选);
-//! 记录过但**不一致** ⇒ 一律拒绝(防中间人,绝不自动覆盖)。
+//! 记录过但**不一致** ⇒ 仅交互式 Ask 可在用户核实后更新。
 
 use std::fmt;
 use std::path::PathBuf;
@@ -34,14 +34,13 @@ pub const HOST_KEY_TIMEOUT: Duration = Duration::from_secs(120);
 pub enum HostKeyDecision {
     /// 信任并记进 `known_hosts`(等价于 OpenSSH 问句里的 `yes`)。
     Accept,
+    /// 已核对新旧指纹，明确授权替换旧记录。
+    Replace,
     /// 不信任,放弃连接。
     Reject,
 }
 
-/// 未知主机密钥的确认请求 —— 宿主(界面)拿它弹窗,用户选择后调 [`Self::respond`]。
-///
-/// 只有 [`HostKeyPolicy::Ask`] 且这台主机**没在 `known_hosts` 里**时才会出现;密钥变更一律
-/// 直接拒绝、不走这条路(那种情况要用户自己清理 `known_hosts`)。
+/// 首次信任或变更主机密钥时的确认请求。
 #[derive(Clone)]
 pub struct HostKeyPrompt {
     /// 登录用户名(让用户确认「连的是不是我要的那台 / 那个账号」)。
@@ -54,6 +53,7 @@ pub struct HostKeyPrompt {
     pub key_type: String,
     /// 指纹(OpenSSH 格式,如 `SHA256:AbC…`),让用户与服务器管理员核对。
     pub fingerprint: String,
+    pub previous_fingerprint: Option<String>,
     /// 回话口:握手线程在里面等,只认第一次回答。
     responses: Arc<ResponseSlot>,
 }
@@ -74,6 +74,7 @@ impl HostKeyPrompt {
             port,
             key_type,
             fingerprint,
+            previous_fingerprint: None,
             responses: Arc::new(ResponseSlot {
                 sender: Mutex::new(Some(sender)),
             }),
@@ -170,6 +171,9 @@ impl ClientHandler {
 
     /// 记下新主机(TOFU)。
     fn learn(&self, key: &russh::keys::ssh_key::PublicKey) -> Result<(), russh::keys::Error> {
+        let _guard = crate::host_key_update::WRITES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         match &self.known_hosts {
             Some(path) => learn_known_hosts_path(&self.host, self.port, key, path),
             None => learn_known_hosts(&self.host, self.port, key),
@@ -201,6 +205,7 @@ impl ClientHandler {
     async fn ask(
         &self,
         key: &russh::keys::ssh_key::PublicKey,
+        previous: Option<String>,
     ) -> Result<HostKeyDecision, SshError> {
         let Some(events) = &self.events else {
             return Err(SshError::HostKey(format!(
@@ -210,13 +215,14 @@ impl ClientHandler {
             )));
         };
 
-        let (prompt, receiver) = HostKeyPrompt::new(
+        let (mut prompt, receiver) = HostKeyPrompt::new(
             self.user.clone(),
             self.host.clone(),
             self.port,
             key.algorithm().as_str().to_string(),
             key.fingerprint(Default::default()).to_string(),
         );
+        prompt.previous_fingerprint = previous;
         events.host_key_prompt(prompt);
 
         match tokio::time::timeout(HOST_KEY_TIMEOUT, receiver).await {
@@ -261,7 +267,7 @@ impl Handler for ClientHandler {
     /// - 没记录过 + [`HostKeyPolicy::Ask`] ⇒ 问用户(同意才记进 `known_hosts`);
     /// - 没记录过 + [`HostKeyPolicy::AcceptNew`] ⇒ 记进 `known_hosts` 后接受;
     /// - 没记录过 + [`HostKeyPolicy::Strict`] ⇒ 拒绝;
-    /// - 记录过但**不一致** ⇒ 一律**报错拒绝**(绝不自动覆盖,见 [`SshError::HostKeyChanged`])。
+    /// - 记录过但**不一致** ⇒ 仅交互式 Ask 可在用户确认后替换。
     async fn check_server_key(
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
@@ -287,9 +293,9 @@ impl Handler for ClientHandler {
                     )))
                 }
                 HostKeyPolicy::AcceptNew => self.trust(&key, "策略为 accept-new"),
-                HostKeyPolicy::Ask => match self.ask(&key).await? {
+                HostKeyPolicy::Ask => match self.ask(&key, None).await? {
                     HostKeyDecision::Accept => self.trust(&key, "用户已确认"),
-                    HostKeyDecision::Reject => {
+                    HostKeyDecision::Reject | HostKeyDecision::Replace => {
                         log::info!("{}:{} 的主机密钥被用户拒绝", self.host, self.port);
                         Err(SshError::HostKey(format!(
                             "{}:{} 的主机密钥未被信任(你选择了拒绝)",
@@ -298,6 +304,27 @@ impl Handler for ClientHandler {
                     }
                 },
             },
+            Err(russh::keys::Error::KeyChanged { line })
+                if self.policy == HostKeyPolicy::Ask
+                    && self.events.as_ref().is_some_and(EventSink::is_interactive) =>
+            {
+                let update = crate::host_key_update::Update::prepare(
+                    self.known_hosts.clone(),
+                    &self.host,
+                    self.port,
+                    &key,
+                    line,
+                )?;
+                if self.ask(&key, Some(update.fingerprint.clone())).await?
+                    != HostKeyDecision::Replace
+                {
+                    return Err(SshError::HostKey(format!(
+                        "{}:{} 的主机密钥已变更，已取消连接",
+                        self.host, self.port
+                    )));
+                }
+                update.apply(&self.host, self.port, &key)
+            }
             Err(russh::keys::Error::KeyChanged { line }) => Err(SshError::HostKeyChanged {
                 host: self.host.clone(),
                 port: self.port,

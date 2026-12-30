@@ -30,7 +30,7 @@
 //! 默认 [`HostKeyPolicy::Ask`](params::HostKeyPolicy::Ask)(与 `ssh -o StrictHostKeyChecking=ask` 同):
 //! **没见过的**主机把指纹当 [`SshEvent::HostKeyPrompt`](session::SshEvent::HostKeyPrompt) 交给宿主,
 //! 由用户决定要不要信任(同意才记进 `~/.ssh/known_hosts`,之后按 TOFU 比对);
-//! **密钥变了**一律拒绝(防中间人),返回 [`SshError::HostKeyChanged`],绝不自动覆盖。
+//! 密钥变更仅允许交互式 Ask 在用户明确核对指纹后更新，其他情况拒绝。
 //!
 //! 宿主必须在 [`HOST_KEY_TIMEOUT`] 内回答 —— 这段等待发生在握手路径上,不回答就放弃连接。
 //!
@@ -56,6 +56,7 @@ pub fn io_executor() -> std::io::Result<&'static tokio::runtime::Handle> {
     .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))
 }
 mod handler;
+mod host_key_update;
 mod params;
 mod session;
 mod setup;

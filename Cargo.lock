@@ -8136,6 +8136,7 @@ dependencies = [
  "rand 0.10.5",
  "russh",
  "russh-sftp",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "zeroize",
