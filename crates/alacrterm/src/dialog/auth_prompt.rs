@@ -18,13 +18,14 @@ use crate::AppRoot;
 /// 构造交互式认证弹窗回调。
 pub(crate) fn auth_prompt_handler(
     root: WeakEntity<AppRoot>,
-    session_id: Option<u64>,
+    candidate: Option<crate::sessions::SessionRecord>,
 ) -> AuthPromptHandler {
     std::sync::Arc::new(move |prompt: &AuthPrompt, cx: &mut App| {
         let prompt = prompt.clone();
+        let candidate = candidate.clone();
         let root = root.clone();
         AppRoot::defer_after_update(root, cx, move |root, window, cx| {
-            root.open_auth_prompt_dialog(prompt, session_id, window, cx);
+            root.open_auth_prompt_dialog(prompt, candidate, window, cx);
         });
     })
 }
@@ -33,14 +34,18 @@ impl AppRoot {
     fn open_auth_prompt_dialog(
         &mut self,
         prompt: AuthPrompt,
-        session_id: Option<u64>,
+        candidate: Option<crate::sessions::SessionRecord>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let sessions = self.sessions.clone();
         let password_index = prompt.kind.password_index();
-        let save_id = session_id.filter(|id| {
-            password_index.is_some() && sessions.read(cx).login_record(*id, &prompt).is_some()
+        let candidate = candidate.filter(|r| {
+            password_index.is_some()
+                && r.host == prompt.host
+                && r.user == prompt.user
+                && r.port == prompt.port
+                && sessions.read(cx).current_connection(r).is_some()
         });
         let remember = std::rc::Rc::new(std::cell::Cell::new(false));
         let (title, inputs): (String, Vec<(String, Entity<InputState>)>) = match &prompt.kind {
@@ -105,7 +110,7 @@ impl AppRoot {
             let mut body = v_flex()
                 .gap_3()
                 .child(auth_prompt_body(&prompt, &inputs, cx));
-            if save_id.is_some() {
+            if let Some(record) = &candidate {
                 let flag = remember.clone();
                 body = body.child(
                     h_flex()
@@ -119,10 +124,15 @@ impl AppRoot {
                                     window.refresh();
                                 }),
                         )
-                        .child("认证成功后保存登录密码"),
+                        .child(if record.password.is_some() {
+                            "认证成功后替换无法读取的密码"
+                        } else {
+                            "认证成功后保存登录密码"
+                        }),
                 );
             }
             let save = remember.clone();
+            let candidate = candidate.clone();
             let sessions = sessions.clone();
 
             let footer = ui::dialog::footer(Some("取消"), "确认", true);
@@ -136,14 +146,14 @@ impl AppRoot {
                         .iter()
                         .map(|input| input.read(cx).value().to_string())
                         .collect();
-                    if let Some(id) = save_id.filter(|_| save.get()) {
+                    if let Some(expected) = candidate.clone().filter(|_| save.get()) {
                         let rx = submit_prompt.submit_and_save(values);
                         let sessions = sessions.clone();
-                        let prompt = submit_prompt.clone();
+
                         cx.spawn(async move |cx| {
                             if let Ok(password) = rx.await {
                                 sessions.update(cx, |state, cx| {
-                                    state.save_login_password(id, &prompt, password.expose(), cx);
+                                    state.save_login_password(&expected, password.expose(), cx);
                                 });
                             }
                         })

@@ -273,67 +273,104 @@ impl AppRoot {
         let Some(record) = self.sessions.read(cx).record(path) else {
             return;
         };
-        let id = record.id;
-        let form = ConnectionForm::from_record(&record, window, cx);
-        let sessions = self.sessions.clone();
-        window.open_dialog(cx, move |dialog, _window, cx| {
-            let form_for_ok = form.clone();
-            let sessions_for_ok = sessions.clone();
-            dialog
-                .title("编辑 SSH 会话")
-                .w(px(420.))
-                .footer(ui::dialog::footer(Some("取消"), "保存", form.is_valid(cx)))
-                .on_ok(move |_, _, cx| {
-                    let Some(record) = form_for_ok.build(cx) else {
-                        return false;
-                    };
-                    sessions_for_ok.update(cx, |state, cx| {
-                        state.update_record(
-                            id,
-                            record,
-                            &form_for_ok.password.read(cx).value(),
-                            form_for_ok.clear_password.get(),
-                            cx,
-                        )
-                    })
-                })
-                .child(form.render_fields(cx))
-        });
+        self.open_session_form(Some(record), None, window, cx);
     }
 
-    /// 弹出「新建 SSH 会话」对话框。
     pub(crate) fn open_new_session_dialog(
         &mut self,
         folder: Option<SessionPath>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let form = ConnectionForm::new(window, cx);
+        self.open_session_form(None, folder, window, cx);
+    }
+
+    fn open_session_form(
+        &mut self,
+        existing: Option<SessionRecord>,
+        folder: Option<SessionPath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let form = match &existing {
+            Some(record) => ConnectionForm::from_record(record, window, cx),
+            None => ConnectionForm::new(window, cx),
+        };
+        let (title, action) = if existing.is_some() {
+            ("编辑 SSH 会话", "保存")
+        } else {
+            (ui::commands::NEW_SSH.title, "创建")
+        };
         let sessions = self.sessions.clone();
-
-        window.open_dialog(cx, move |dialog, _window, cx| {
-            let form_for_ok = form.clone();
-            let sessions_for_ok = sessions.clone();
-            let folder_for_ok = folder.clone();
-            let valid = form.is_valid(cx);
-
-            let footer = ui::dialog::footer(Some("取消"), "创建", valid);
-
+        let saving = Rc::new(Cell::new(false));
+        let dialog_id = Rc::new(Cell::new(None));
+        let id = dialog_id.clone();
+        let opened = window.open_dialog(cx, move |dialog, _, cx| {
+            let busy = saving.get();
+            let saving = saving.clone();
+            let id = id.clone();
+            let sessions = sessions.clone();
+            let submit = form.clone();
+            let folder = folder.clone();
+            let existing = existing.clone();
             dialog
-                .title(ui::commands::NEW_SSH.title)
+                .title(title)
                 .w(px(420.))
-                .footer(footer)
-                .on_ok(move |_, _, cx| {
-                    let form = form_for_ok.clone();
-                    let Some(record) = form.build(cx) else {
+                .keyboard(!busy)
+                .close_button(!busy)
+                .overlay_closable(!busy)
+                .footer(ui::dialog::footer(
+                    (!busy).then_some("取消"),
+                    if busy { "保存中…" } else { action },
+                    !busy && form.is_valid(cx),
+                ))
+                .on_ok(move |_, window, cx| {
+                    let Some(record) = submit.build(cx) else {
                         return false;
                     };
-                    let folder = folder_for_ok.clone();
-                    sessions_for_ok.update(cx, |state, cx| {
-                        state.add_record(record, &form.password.read(cx).value(), folder, cx)
+                    if saving.replace(true) {
+                        return false;
+                    }
+                    let task = sessions.update(cx, |state, cx| {
+                        let password = submit.password.read(cx).value();
+                        if let Some(original) = &existing {
+                            if state.current_connection(original).is_none() {
+                                crate::app_config::report_error(
+                                    "会话已变更，请重新打开编辑窗口".into(),
+                                    cx,
+                                );
+                                return gpui::Task::ready(false);
+                            }
+                            state.update_record(
+                                original.id,
+                                record,
+                                &password,
+                                submit.clear_password.get(),
+                                cx,
+                            )
+                        } else {
+                            state.add_record(record, &password, folder.clone(), cx)
+                        }
+                    });
+                    window.refresh();
+                    let handle = window.window_handle();
+                    let saving = saving.clone();
+                    let id = id.get();
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        let success = task.await;
+                        saving.set(false);
+                        let _ = handle.update(cx, |_, window, cx| {
+                            if success && let Some(id) = id {
+                                window.close_dialog_by_id(id, cx);
+                            }
+                            window.refresh();
+                        });
                     })
+                    .detach();
+                    false
                 })
                 .child(form.render_fields(cx))
         });
+        dialog_id.set(Some(opened));
     }
 }

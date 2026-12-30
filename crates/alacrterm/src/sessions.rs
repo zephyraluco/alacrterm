@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use gpui::{Context, SharedString, Window};
+use gpui::{Context, SharedString, Task, Window};
 
 use sessions::session::{SessionEntry, SessionTree};
 pub(crate) use sessions::session::{SessionPath, SessionRecord};
@@ -82,26 +82,71 @@ impl SessionsState {
         self.publish(next, result.map_err(Into::into), cx)
     }
 
+    /// 在后台持有配置锁并完成加密、序列化和原子写入。成功后只在当前树上应用本次编辑。
     fn commit_record(
-        &mut self,
-        mut next: Self,
+        &self,
         mut record: SessionRecord,
         password: &str,
+        parent: Option<SessionPath>,
+        repair: bool,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let mut write = match ProfileWrite::begin(self.revision) {
-            Ok(write) => write,
-            Err(error) => return self.publish(next, Err(error.into()), cx),
-        };
-        let result = (|| -> anyhow::Result<()> {
-            if !password.is_empty() {
-                self.tree.encrypt_password(&mut record, password)?;
+    ) -> Task<bool> {
+        let mut next = self.clone();
+        let revision = self.revision;
+        let password = foundation::secret::SecretString::from(password);
+        let target = parent.clone();
+        let job = cx.background_executor().spawn(async move {
+            let mut write = ProfileWrite::begin(revision)?;
+            if let Some(path) = target.as_deref() {
+                record.id = next
+                    .tree
+                    .add_record(record.clone(), path)
+                    .ok_or_else(|| anyhow::anyhow!("会话目录已变更"))?;
+                next.expand_folder(path);
+            }
+            if repair {
+                next.tree.repair_password(&mut record, password.expose())?;
+            } else if !password.expose().is_empty() {
+                next.tree.encrypt_password(&mut record, password.expose())?;
             }
             anyhow::ensure!(next.tree.update_record(record.id, &record), "会话不存在");
             next.try_persist(&mut write)?;
-            Ok(())
-        })();
-        self.publish(next, result, cx)
+            Ok::<_, anyhow::Error>((record, next.revision))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |state, cx| {
+                let (mut record, new_revision) = match result {
+                    Ok(saved) => saved,
+                    Err(error) => {
+                        crate::app_config::report_error(format!("保存会话失败：{error:#}"), cx);
+                        return false;
+                    }
+                };
+                // 同版本的结构写入只有一个能通过 ProfileWrite，保留等待期间更新的最近列表和系统标识。
+                if state.revision != revision {
+                    return false;
+                }
+                if let Some(path) = parent {
+                    let id = state.tree.add_record(record.clone(), &path);
+                    debug_assert_eq!(id, Some(record.id));
+                    state.expand_folder(&path);
+                } else {
+                    if let Some(current) = state.tree.record_by_id(record.id)
+                        && current.host == record.host
+                        && current.port == record.port
+                    {
+                        record.system = current.system.clone();
+                    }
+                    state.tree.update_record(record.id, &record);
+                }
+                state.revision = new_revision;
+                state.schedule_state_save(cx);
+                cx.notify();
+                true
+            })
+            .unwrap_or(false)
+        })
     }
 
     fn entry(&self, path: &[usize]) -> Option<&SessionEntry> {
@@ -196,27 +241,50 @@ impl SessionsState {
     }
 
     pub(crate) fn save_login_password(
-        &mut self,
-        id: u64,
-        prompt: &ssh::AuthPrompt,
+        &self,
+        expected: &SessionRecord,
         password: &str,
         cx: &mut Context<Self>,
     ) {
-        if let Some(record) = self.login_record(id, prompt) {
-            self.update_record(id, record, password, false, cx);
-        }
+        let Some(record) = self.current_connection(expected) else {
+            crate::app_config::report_error("连接配置已变更，未保存密码".into(), cx);
+            return;
+        };
+        self.commit_record(
+            record.clone(),
+            password,
+            None,
+            record.password.is_some(),
+            cx,
+        )
+        .detach();
     }
 
-    pub(crate) fn login_record(&self, id: u64, prompt: &ssh::AuthPrompt) -> Option<SessionRecord> {
+    pub(crate) fn current_connection(&self, expected: &SessionRecord) -> Option<&SessionRecord> {
         self.tree
-            .record_by_id(id)
-            .filter(|r| {
-                r.host == prompt.host
-                    && r.port == prompt.port
-                    && r.user == prompt.user
-                    && r.password.is_none()
-            })
-            .cloned()
+            .record_by_id(expected.id)
+            .filter(|r| r.same_connection(expected))
+    }
+
+    pub(crate) fn login_candidate(
+        &self,
+        id: u64,
+        params: &ssh::SshParams,
+    ) -> Option<SessionRecord> {
+        let r = self.tree.record_by_id(id)?;
+        let matches = matches!(
+            (&params.password, r.password.is_some()),
+            (ssh::LoginPassword::Absent, false) | (ssh::LoginPassword::Unavailable, true)
+        );
+        (matches
+            && r.host == params.host
+            && r.port == params.port
+            && r.user == params.user
+            && r.key_file
+                .iter()
+                .map(std::path::Path::new)
+                .eq(params.key_files.iter().map(|p| p.as_path())))
+        .then(|| r.clone())
     }
 
     pub(crate) fn update_record(
@@ -226,9 +294,9 @@ impl SessionsState {
         password: &str,
         clear: bool,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Task<bool> {
         let Some(existing) = self.tree.record_by_id(id) else {
-            return false;
+            return Task::ready(false);
         };
         // 编辑名称/凭据等字段时保留已识别的系统图标；若主机或端口变了则重置以便重新探测。
         if record.system.is_none() && existing.host == record.host && existing.port == record.port {
@@ -244,11 +312,11 @@ impl SessionsState {
                     "连接目标已更改，请重新输入密码或选择清除已保存的密码".into(),
                     cx,
                 );
-                return false;
+                return Task::ready(false);
             }
             record.password = existing.password.clone();
         }
-        self.commit_record(self.clone(), record, password, cx)
+        self.commit_record(record, password, None, false, cx)
     }
 
     /// 记录连接探测到的远端系统标识（仅在变更时落盘并刷新 UI）。
@@ -268,20 +336,19 @@ impl SessionsState {
 
     /// 往列表里加一条记录。
     pub(crate) fn add_record(
-        &mut self,
-        mut record: SessionRecord,
+        &self,
+        record: SessionRecord,
         password: &str,
         folder: Option<SessionPath>,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let target = folder.unwrap_or_default();
-        let mut next = self.clone();
-        let Some(id) = next.tree.add_record(record.clone(), &target) else {
-            return false;
-        };
-        record.id = id;
-        next.expand_folder(&target);
-        self.commit_record(next, record, password, cx)
+    ) -> Task<bool> {
+        self.commit_record(
+            record,
+            password,
+            Some(folder.unwrap_or_default()),
+            false,
+            cx,
+        )
     }
 
     pub(crate) fn add_folder(
@@ -349,7 +416,7 @@ impl crate::AppRoot {
             self.spawn_session(request, window, cx);
             return;
         }
-        let revision = self.sessions.read(cx).revision;
+
         cx.spawn_in(window, async move |root, cx| {
             let (record, result) = cx
                 .background_executor()
@@ -359,17 +426,20 @@ impl crate::AppRoot {
                 })
                 .await;
             let _ = root.update_in(cx, |root, window, cx| {
-                if root.sessions.read(cx).revision != revision {
+                let Some(current) = root.sessions.read(cx).current_connection(&record).cloned()
+                else {
                     crate::app_config::report_error("会话配置已变更，请重新连接".into(), cx);
                     return;
-                }
-                let request = result.unwrap_or_else(|error| {
+                };
+                let mut request = result.unwrap_or_else(|error| {
                     crate::app_config::report_error(
                         format!("无法使用保存的密码：{error:#}，请手动认证"),
                         cx,
                     );
                     record.request_with_password(sessions::session::LoginPassword::Unavailable)
                 });
+                request.name = Some(current.name);
+                request.system = current.system;
                 root.sessions.update(cx, |s, cx| s.record_opened(id, cx));
                 root.spawn_session(request, window, cx);
             });
@@ -407,6 +477,32 @@ mod menu_tests {
             key_file: None,
             system: None,
         })
+    }
+
+    #[test]
+    fn login_snapshot_ignores_other_edits_but_rejects_changed_target() {
+        let mut state = SessionsState {
+            tree: SessionTree::new(vec![record(1, "A"), record(2, "B")]),
+            revision: 0,
+            expanded: vec![],
+            recent: vec![],
+            recent_pending: false,
+            writer: Default::default(),
+        };
+        let params = ssh::SshParams::new("example.invalid", 22, "test");
+        let snapshot = state.login_candidate(1, &params).unwrap();
+        state.tree.remove(&[1]);
+        state.revision += 1;
+        let mut current = snapshot.clone();
+        current.name = "renamed".into();
+        state.tree.update_record(1, &current);
+        assert_eq!(state.current_connection(&snapshot).unwrap().name, "renamed");
+        current.host = "different.invalid".into();
+        state.tree.update_record(1, &current);
+        assert!(state.current_connection(&snapshot).is_none());
+        assert!(state.login_candidate(1, &params).is_none());
+        state.tree.remove(&[0]);
+        assert!(state.current_connection(&snapshot).is_none());
     }
 
     #[test]

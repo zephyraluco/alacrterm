@@ -107,6 +107,16 @@ impl fmt::Debug for SessionRecord {
 }
 
 impl SessionRecord {
+    /// 仅比较影响连接和凭据的字段，不受重命名、移动和系统探测影响。
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.host == other.host
+            && self.port == other.port
+            && self.user == other.user
+            && self.key_file == other.key_file
+            && self.password == other.password
+    }
+
     pub fn request(&self) -> anyhow::Result<SessionRequest> {
         let password = if self.password.is_some() {
             let bytes = self.decrypt(&vault::cipher(&vault::key_path()?, false)?)?;
@@ -557,6 +567,38 @@ impl SessionTree {
         password: &str,
         path: &Path,
     ) -> anyhow::Result<()> {
+        let cipher = self.verified_cipher(path)?;
+        record.seal(&cipher, password)
+    }
+
+    /// 仅在原密文仍不可读且其他记录可以验证本地密钥时，允许登录后替换。
+    pub fn repair_password(
+        &self,
+        record: &mut SessionRecord,
+        password: &str,
+    ) -> anyhow::Result<()> {
+        self.repair_at(record, password, &vault::key_path()?)
+    }
+
+    fn repair_at(
+        &self,
+        record: &mut SessionRecord,
+        password: &str,
+        path: &Path,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            record.password.is_some()
+                && self
+                    .record_by_id(record.id)
+                    .is_some_and(|r| r.same_connection(record)),
+            "连接配置已变更，未替换密码"
+        );
+        let cipher = self.verified_cipher(path)?;
+        anyhow::ensure!(record.decrypt(&cipher).is_err(), "原密码已恢复，已取消替换");
+        record.seal(&cipher, password)
+    }
+
+    fn verified_cipher(&self, path: &Path) -> anyhow::Result<chacha20poly1305::XChaCha20Poly1305> {
         fn encrypted(entries: &[SessionEntry]) -> impl Iterator<Item = &SessionRecord> {
             let mut stack = vec![entries.iter()];
             std::iter::from_fn(move || {
@@ -579,7 +621,7 @@ impl SessionTree {
             empty || existing.any(|r| r.decrypt(&cipher).is_ok()),
             "无法验证现有密码，请检查 vault.key 或清除损坏的密码"
         );
-        record.seal(&cipher, password)
+        Ok(cipher)
     }
 }
 #[cfg(test)]
@@ -637,6 +679,26 @@ mod tests {
     }
 
     #[test]
+    fn connection_snapshot_tracks_credentials_but_not_display_changes() {
+        let original = ssh();
+        let mut edited = original.clone();
+        edited.name.push_str(" new");
+        edited.system = Some("linux".into());
+        assert!(original.same_connection(&edited));
+        edited.key_file = Some("new_key".into());
+        assert!(!original.same_connection(&edited));
+        let mut edited = original.clone();
+        edited.port += 1;
+        assert!(!original.same_connection(&edited));
+        let key = tempfile::tempdir().unwrap();
+        let mut edited = original.clone();
+        SessionTree::new(vec![])
+            .encrypt_at(&mut edited, "new", &key.path().join("vault.key"))
+            .unwrap();
+        assert!(!original.same_connection(&edited));
+    }
+
+    #[test]
     fn damaged_first_password_does_not_block_other_records() {
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("vault.key");
@@ -659,6 +721,32 @@ mod tests {
                 b"fixed"
             );
         }
+    }
+
+    #[test]
+    fn login_repair_requires_current_record_and_verified_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("vault.key");
+        let mut valid = ssh();
+        SessionTree::new(vec![])
+            .encrypt_at(&mut valid, "original", &key)
+            .unwrap();
+        let mut damaged = valid.clone();
+        damaged.id += 1;
+        let only = SessionTree::new(vec![SessionEntry::Session(damaged.clone())]);
+        assert!(only.repair_at(&mut damaged, "new", &key).is_err());
+        let tree = SessionTree::new(vec![
+            SessionEntry::Session(damaged.clone()),
+            SessionEntry::Session(valid.clone()),
+        ]);
+        assert!(tree.repair_at(&mut valid, "new", &key).is_err());
+        let mut stale = damaged.clone();
+        stale.user.push('x');
+        assert!(tree.repair_at(&mut stale, "new", &key).is_err());
+        tree.repair_at(&mut damaged, "new", &key).unwrap();
+        let cipher = crate::vault::cipher(&key, false).unwrap();
+        assert_eq!(&**damaged.decrypt(&cipher).unwrap(), b"new");
+        assert_eq!(&**valid.decrypt(&cipher).unwrap(), b"original");
     }
 
     #[test]

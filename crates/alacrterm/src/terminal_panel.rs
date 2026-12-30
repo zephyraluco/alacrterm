@@ -196,7 +196,13 @@ impl AppRoot {
         let is_ssh = target.is_ssh();
         // 主机密钥确认弹窗与交互式认证弹窗（仅远端）。
         let handler = is_ssh.then(|| host_key::host_key_prompt_handler(root.clone()));
-        let auth_handler = is_ssh.then(|| auth_prompt::auth_prompt_handler(root, session_id));
+        let auth_handler = if let TerminalTarget::Ssh(params) = &target {
+            let candidate =
+                session_id.and_then(|id| self.sessions.read(cx).login_candidate(id, params));
+            Some(auth_prompt::auth_prompt_handler(root, candidate))
+        } else {
+            None
+        };
         let options =
             runtime::launch_options(settings.suggestions, Some(Arc::new(crate::x11::WayxTarget)));
         let view = cx.new(|cx| {
