@@ -99,7 +99,15 @@ impl<'a> KeySource<'a> {
             }
         }
         if matches!(self, KeySource::Agent) {
-            return try_agent(handle, params, rsa_hash, events, state).await;
+            return try_agent(
+                handle,
+                params,
+                rsa_hash,
+                events,
+                state,
+                cache.get().and_then(|c| c.agent_fingerprint.as_deref()),
+            )
+            .await;
         }
         for path in self.paths() {
             let name = key_display_name(&path);
@@ -210,12 +218,13 @@ async fn try_agent(
     rsa_hash: Option<HashAlg>,
     events: &EventSink,
     state: &mut AuthState<'_>,
+    preferred: Option<&str>,
 ) -> Result<bool, SshError> {
     let Some(mut agent) = connect_agent().await else {
         log::debug!("没有可用的 ssh-agent");
         return Ok(false);
     };
-    let identities = match agent.request_identities().await {
+    let mut identities = match agent.request_identities().await {
         Ok(identities) => identities,
         Err(error) => {
             log::debug!("向 ssh-agent 索取身份失败:{error}");
@@ -227,6 +236,12 @@ async fn try_agent(
         return Ok(false);
     }
 
+    prioritize(&mut identities, preferred, |identity| {
+        identity
+            .public_key()
+            .fingerprint(Default::default())
+            .to_string()
+    });
     events.status(format!(
         "正在用 ssh-agent 认证({} 个身份)…",
         identities.len().min(MAX_AGENT_IDENTITIES)
@@ -239,10 +254,12 @@ async fn try_agent(
             .await
         {
             Ok(result) => {
-                if state.record(result) {
-                    return Ok(true);
+                let done = state.record(result);
+                if done || state.partial {
+                    state.accepted.agent_fingerprint = Some(fingerprint);
+                    return Ok(done);
                 }
-                if state.partial || !state.allowed.contains(&MethodKind::PublicKey) {
+                if !state.allowed.contains(&MethodKind::PublicKey) {
                     return Ok(false);
                 }
                 state.tried.push(format!("agent:{fingerprint}"));
@@ -292,4 +309,22 @@ async fn connect_agent() -> Option<Agent> {
             }
         }
     }
+}
+
+// 在截取尝试上限前移动命中过的身份，保留其余身份的相对顺序。
+fn prioritize<T>(items: &mut [T], preferred: Option<&str>, fingerprint: impl Fn(&T) -> String) {
+    if let Some(wanted) = preferred
+        && let Some(i) = items.iter().position(|item| fingerprint(item) == wanted)
+    {
+        items[..=i].rotate_right(1);
+    }
+}
+
+#[test]
+fn preferred_identity_precedes_limit_and_missing_identity_preserves_order() {
+    let mut ids = ["a", "b", "c", "d"];
+    prioritize(&mut ids, Some("missing"), |s| s.to_string());
+    assert_eq!(ids, ["a", "b", "c", "d"]);
+    prioritize(&mut ids, Some("d"), |s| s.to_string());
+    assert_eq!(ids, ["d", "a", "b", "c"]);
 }

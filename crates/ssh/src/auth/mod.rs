@@ -30,7 +30,7 @@ pub(crate) type SessionCredentials = Arc<OnceLock<Accepted>>;
 pub(crate) struct Accepted {
     key: Option<Arc<PrivateKey>>,
     password: Option<SecretString>,
-    agent: bool,
+    agent_fingerprint: Option<String>,
 }
 
 enum Step<'a> {
@@ -67,7 +67,9 @@ impl<'a> AuthState<'a> {
                 LoginPassword::Saved(p) => Some(p),
                 _ => None,
             });
-        let keys = if cached.is_none_or(|c| c.agent || c.key.is_some() || c.password.is_none()) {
+        let keys = if cached.is_none_or(|c| {
+            c.agent_fingerprint.is_some() || c.key.is_some() || c.password.is_none()
+        }) {
             KeySource::for_session(params)
         } else {
             None
@@ -156,12 +158,9 @@ pub(crate) async fn authenticate(
         state.partial = false;
         let done = match step {
             Step::Keys(source) => {
-                let agent = matches!(source, KeySource::Agent);
-                let done = source
+                source
                     .try_keys(handle, params, events, cache, &mut state)
-                    .await?;
-                state.accepted.agent = agent && (done || state.partial);
-                done
+                    .await?
             }
             Step::Password(saved) => {
                 interactive::password(handle, params, events, &mut state, saved).await?
@@ -271,7 +270,7 @@ mod tests {
         let params = SshParams::new("localhost", 22, "test");
         for required in [false, true] {
             let cache = Arc::new(OnceLock::from(Accepted {
-                agent: required,
+                agent_fingerprint: required.then(|| "SHA256:test".into()),
                 password: Some("saved".into()),
                 key: None,
             }));
