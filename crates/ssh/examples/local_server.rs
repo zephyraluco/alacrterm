@@ -220,6 +220,20 @@ impl russh::server::Handler for LocalServer {
             .map(|_| "SSH_AUTH_NOTICE\n".into()))
     }
 
+    async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
+        let method = if self.keyboard_interactive_otp.is_some() {
+            russh::MethodKind::KeyboardInteractive
+        } else if user == "key-and-password" {
+            russh::MethodKind::PublicKey
+        } else {
+            return Ok(reject());
+        };
+        Ok(Auth::Reject {
+            proceed_with_methods: Some([method].as_slice().into()),
+            partial_success: false,
+        })
+    }
+
     /// 只认一个密码,用来验证「公钥全失败后回落密码」这条链。
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         self.reject_x11 = user == "no-x11";
@@ -236,7 +250,7 @@ impl russh::server::Handler for LocalServer {
     /// 默认拒绝公钥（走密码链）；若配置了 `accepted_pubkey`，仅接受该公钥。
     async fn auth_publickey(
         &mut self,
-        _user: &str,
+        user: &str,
         key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         self.stats
@@ -247,6 +261,12 @@ impl russh::server::Handler for LocalServer {
             .as_ref()
             .is_some_and(|expected| expected.key_data() == key.public_key.key_data())
         {
+            if user == "key-and-password" {
+                return Ok(Auth::Reject {
+                    proceed_with_methods: Some([russh::MethodKind::Password].as_slice().into()),
+                    partial_success: true,
+                });
+            }
             self.stats
                 .authentications
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

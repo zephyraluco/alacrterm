@@ -1,7 +1,7 @@
 //! Lazily open subsystem channels without exposing authentication material.
 use crate::{
     SshError, SshParams,
-    auth::{self, UnlockedKeys},
+    auth::{self, SessionCredentials},
     handler::ClientHandler,
     session::EventSink,
 };
@@ -14,14 +14,14 @@ type Transport = client::Handle<ClientHandler>;
 #[derive(Clone)]
 pub struct SubsystemConnector {
     params: Arc<SshParams>,
-    pub(crate) keys: UnlockedKeys,
+    pub(crate) credentials: SessionCredentials,
     active: Arc<OnceLock<Weak<Transport>>>,
 }
 impl SubsystemConnector {
     pub fn new(params: SshParams) -> Self {
         Self {
             params: Arc::new(params),
-            keys: Arc::default(),
+            credentials: Default::default(),
             active: Arc::default(),
         }
     }
@@ -32,7 +32,7 @@ impl SubsystemConnector {
         &self.params.host
     }
     pub async fn dedicated(&self) -> Result<SubsystemTransport, SshError> {
-        connect_ssh_handle(&self.params, &self.keys)
+        connect_ssh_handle(&self.params, &self.credentials)
             .await
             .map(|t| SubsystemTransport(Arc::new(t)))
     }
@@ -67,7 +67,7 @@ impl SubsystemTransport {
 }
 async fn connect_ssh_handle(
     params: &SshParams,
-    unlocked_keys: &UnlockedKeys,
+    credentials: &SessionCredentials,
 ) -> Result<client::Handle<ClientHandler>, SshError> {
     let socket = TcpStream::connect((params.host.as_str(), params.port))
         .await
@@ -98,6 +98,6 @@ async fn connect_ssh_handle(
     // 认证进度不进终端(那条连接有自己的进度行):丢掉接收端,发送失败会被静默忽略。
     let (events, _) = futures::channel::mpsc::unbounded();
     let sink = EventSink::non_interactive(events);
-    auth::authenticate(&mut handle, params, &sink, Some(unlocked_keys)).await?;
+    auth::authenticate(&mut handle, params, &sink, credentials).await?;
     Ok(handle)
 }

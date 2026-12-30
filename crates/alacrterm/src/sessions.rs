@@ -195,6 +195,18 @@ impl SessionsState {
         }
     }
 
+    pub(crate) fn login_record(&self, id: u64, prompt: &ssh::AuthPrompt) -> Option<SessionRecord> {
+        self.tree
+            .record_by_id(id)
+            .filter(|r| {
+                r.host == prompt.host
+                    && r.port == prompt.port
+                    && r.user == prompt.user
+                    && r.password.is_none()
+            })
+            .cloned()
+    }
+
     pub(crate) fn update_record(
         &mut self,
         id: u64,

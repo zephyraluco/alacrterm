@@ -1614,6 +1614,7 @@ async fn rejected_public_key_falls_back_to_one_password_prompt() {
     for cancel in [false, true] {
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let session = SshSession::connect(params.clone(), SshSize::cells(80, 24), tx).unwrap();
+        let mut confirmation = None;
         let mut prompted = false;
         let mut text = String::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -1630,11 +1631,11 @@ async fn rejected_public_key_falls_back_to_one_password_prompt() {
                     AuthPromptKind::Password => {
                         assert!(!prompted);
                         prompted = true;
-                        prompt.respond(if cancel {
-                            AuthPromptResponse::Cancel
+                        if cancel {
+                            prompt.respond(AuthPromptResponse::Cancel)
                         } else {
-                            AuthPromptResponse::Submit(vec![PASSWORD.into()])
-                        });
+                            confirmation = Some(prompt.submit_and_save(vec![PASSWORD.into()]));
+                        }
                     }
                     other => panic!("unexpected prompt {other:?}"),
                 },
@@ -1659,10 +1660,53 @@ async fn rejected_public_key_falls_back_to_one_password_prompt() {
             }
         }
         assert!(prompted);
+        if !cancel {
+            assert_eq!(confirmation.unwrap().await.unwrap().as_str(), PASSWORD);
+            let transport = session.subsystems().dedicated().await.unwrap();
+            let _stream = transport.open("sftp").await.unwrap();
+        }
         session.disconnect();
     }
     let _ = std::fs::remove_file(key_path);
     let _ = std::fs::remove_file(known_hosts);
+}
+
+#[tokio::test]
+async fn accepted_key_can_require_a_password_as_second_factor() {
+    let key = russh::keys::decode_secret_key(ENCRYPTED_ED25519_KEY, Some("test")).unwrap();
+    let port = local_server::serve_with_pubkey(key.public_key().clone())
+        .await
+        .unwrap();
+    let known = temp_known_hosts("key-mfa");
+    let path = temp_known_hosts("key-mfa-private");
+    std::fs::write(&path, ENCRYPTED_ED25519_KEY).unwrap();
+    let mut params = SshParams::new("127.0.0.1", port, "key-and-password")
+        .with_key_file(&path)
+        .with_password(PASSWORD);
+    params.known_hosts = Some(known.clone());
+    params.host_key = HostKeyPolicy::AcceptNew;
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let session = SshSession::connect(params, SshSize::cells(80, 24), tx).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.next().await.unwrap() {
+                SshEvent::Status(_) => {}
+                SshEvent::AuthPrompt(p) => {
+                    assert!(matches!(p.kind, AuthPromptKind::KeyPassphrase { .. }));
+                    p.respond(AuthPromptResponse::Submit(vec!["test".into()]));
+                    break;
+                }
+                e => panic!("{e:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    expect_text(&mut rx, PROMPT).await;
+    session.subsystems().dedicated().await.unwrap();
+    session.disconnect();
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(known);
 }
 
 #[tokio::test]
@@ -1673,7 +1717,7 @@ async fn keyboard_interactive_handles_multi_prompt_and_cancel() {
     let known_hosts = temp_known_hosts("keyboard-interactive");
 
     // 1. 成功提交多字段质询（密码隐藏 + OTP 明文）。
-    let mut params = SshParams::new("127.0.0.1", port, "tester");
+    let mut params = SshParams::new("127.0.0.1", port, "tester").with_password(PASSWORD);
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
 
@@ -1699,6 +1743,8 @@ async fn keyboard_interactive_handles_multi_prompt_and_cancel() {
                 else {
                     panic!("expected KeyboardInteractive prompt, got {:?}", prompt.kind);
                 };
+                assert_eq!(prompt.password_prefill(), Some(PASSWORD));
+                assert_eq!(prompt.kind.password_index(), Some(0));
                 assert_eq!(name, "Bastion 2FA");
                 assert!(instructions.contains("one-time code"));
                 assert_eq!(prompts.len(), 2);
@@ -1727,7 +1773,29 @@ async fn keyboard_interactive_handles_multi_prompt_and_cancel() {
     assert!(text.contains(PROMPT));
     session.disconnect();
 
-    // 2. 用户取消质询时应立刻干净失败。
+    // OTP 错误时，即使请求保存登录密码也不能收到确认。
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let session = SshSession::connect(params.clone(), SshSize::cells(80, 24), tx).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut confirmation = None;
+        loop {
+            match rx.next().await.unwrap() {
+                SshEvent::Status(_) => {}
+                SshEvent::AuthPrompt(p) => {
+                    assert!(confirmation.is_none());
+                    confirmation = Some(p.submit_and_save(vec![PASSWORD.into(), "wrong".into()]));
+                }
+                SshEvent::Closed { .. } => break,
+                e => panic!("unexpected event: {e:?}"),
+            }
+        }
+        assert!(confirmation.unwrap().await.is_err());
+    })
+    .await
+    .unwrap();
+    session.disconnect();
+
+    // 用户取消质询时应立刻干净失败。
     let (tx, mut rx) = futures::channel::mpsc::unbounded();
     let session = SshSession::connect(params, SshSize::cells(80, 24), tx).unwrap();
     let mut cancel_reason = None;

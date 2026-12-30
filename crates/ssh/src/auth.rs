@@ -1,10 +1,12 @@
-//! 会话指定的私钥先于保存的密码。只有两者都未指定时才自动发现密钥。
+//! 会话指定的私钥先于保存的密码。只有两者都未指定时才尝试 SSH Agent。
 //! 交互终端最后处理服务端质询与手动密码输入。
 
+use russh::MethodKind;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 use futures::channel::oneshot;
 use russh::client::{self, KeyboardInteractiveAuthResponse};
@@ -25,14 +27,16 @@ const MAX_PASSPHRASE_ATTEMPTS: usize = 3;
 /// `keyboard-interactive` 最多交互轮数（防止异常服务端无限循环）。
 const MAX_KBD_INTERACTIVE_ROUNDS: usize = 16;
 
-/// 同一会话在内存中共享的已解锁私钥缓存（用于 SFTP 懒连接复用，不落盘）。
-pub(crate) type UnlockedKeys = Arc<Mutex<Vec<Arc<PrivateKey>>>>;
+/// 同一会话的独立连接共享已解锁的私钥与认证成功的登录密码。
+#[derive(Default, Clone)]
+pub(crate) struct SessionCredentials {
+    keys: Arc<Mutex<Vec<Arc<PrivateKey>>>>,
+    password: Arc<std::sync::OnceLock<Zeroizing<String>>>,
+}
 
-/// agent 客户端擦掉具体传输类型后的形态(Unix 走 unix socket,Windows 走命名管道 / Pageant)。
+type Confirmation = oneshot::Sender<Zeroizing<String>>;
+
 type Agent = AgentClient<Box<dyn AgentStream + Send + Unpin>>;
-
-/// 默认私钥文件名(按尝试顺序)。与 OpenSSH 一样只认这三种现代算法。
-const DEFAULT_KEY_NAMES: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
 
 /// `keyboard-interactive` 单条提示项。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,10 +67,11 @@ pub enum AuthPromptKind {
 }
 
 /// 用户对 [`AuthPrompt`] 的响应。
-#[derive(Clone)]
 pub enum AuthPromptResponse {
     /// 提交输入值（私钥口令为单元素 `vec![passphrase]`；keyboard-interactive 与 `prompts` 一一对应）。
     Submit(Vec<String>),
+    /// 仅在全部认证因素通过后，回传用户选择保存的登录密码。
+    Save(Vec<String>, Confirmation),
     /// 用户取消本次认证提示。
     Cancel,
 }
@@ -74,7 +79,7 @@ pub enum AuthPromptResponse {
 impl fmt::Debug for AuthPromptResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Submit(values) => f
+            Self::Submit(values) | Self::Save(values, _) => f
                 .debug_tuple("Submit")
                 .field(&format!("[REDACTED x {}]", values.len()))
                 .finish(),
@@ -94,13 +99,48 @@ pub struct AuthPrompt {
     pub port: u16,
     pub kind: AuthPromptKind,
     responses: Arc<AuthResponseSlot>,
+    prefill: Option<Arc<Zeroizing<String>>>,
 }
 
 struct AuthResponseSlot {
     sender: Mutex<Option<oneshot::Sender<AuthPromptResponse>>>,
 }
 
+impl AuthPromptKind {
+    /// 只有唯一且明确标记为登录密码的隐藏字段可用于预填与保存。
+    pub fn password_index(&self) -> Option<usize> {
+        match self {
+            Self::Password => Some(0),
+            Self::KeyboardInteractive { prompts, .. } => {
+                let mut matches = prompts.iter().enumerate().filter(|(_, p)| {
+                    !p.echo
+                        && matches!(
+                            p.prompt
+                                .trim()
+                                .trim_end_matches([':', '：'])
+                                .trim()
+                                .to_ascii_lowercase()
+                                .as_str(),
+                            "password" | "登录密码" | "密码"
+                        )
+                });
+                let (index, _) = matches.next()?;
+                matches.next().is_none().then_some(index)
+            }
+            _ => None,
+        }
+    }
+}
 impl AuthPrompt {
+    pub fn password_prefill(&self) -> Option<&str> {
+        self.prefill.as_ref().map(|p| p.as_str())
+    }
+    pub fn submit_and_save(&self, values: Vec<String>) -> oneshot::Receiver<Zeroizing<String>> {
+        let (tx, rx) = oneshot::channel();
+        self.respond(AuthPromptResponse::Save(values, tx));
+        rx
+    }
+
     pub(crate) fn new(
         user: String,
         host: String,
@@ -113,6 +153,7 @@ impl AuthPrompt {
             host,
             port,
             kind,
+            prefill: None,
             responses: Arc::new(AuthResponseSlot {
                 sender: Mutex::new(Some(sender)),
             }),
@@ -158,55 +199,167 @@ impl PartialEq for AuthPrompt {
 
 impl Eq for AuthPrompt {}
 
-/// 完成认证;失败时返回带上下文的 [`SshError::Auth`]。
+/// 按服务端当前允许的方法推进认证，暂存尚未通过全部验证的密码。
+struct Progress {
+    allowed: russh::MethodSet,
+    partial: bool,
+    tried: Vec<String>,
+    reason: String,
+    pending: Option<(Zeroizing<String>, Option<Confirmation>)>,
+}
+
+impl Progress {
+    fn record(&mut self, result: client::AuthResult) -> bool {
+        match result {
+            client::AuthResult::Success => true,
+            client::AuthResult::Failure {
+                remaining_methods,
+                partial_success,
+            } => {
+                self.allowed = remaining_methods;
+                self.partial = partial_success;
+                false
+            }
+        }
+    }
+
+    fn answers(
+        &mut self,
+        answer: AuthPromptResponse,
+        index: Option<usize>,
+    ) -> Result<Vec<String>, SshError> {
+        let (values, save) = match answer {
+            AuthPromptResponse::Submit(values) => (values, None),
+            AuthPromptResponse::Save(values, tx) => (values, Some(tx)),
+            AuthPromptResponse::Cancel => {
+                return Err(SshError::Auth {
+                    tried: self.tried.join("、"),
+                    reason: if self.tried.last().is_some_and(|s| s == "密码") {
+                        "已取消密码认证"
+                    } else {
+                        "已取消交互式认证"
+                    }
+                    .into(),
+                });
+            }
+        };
+        if let Some(secret) = index.and_then(|i| values.get(i)).filter(|s| !s.is_empty()) {
+            self.pending = Some((Zeroizing::new(secret.clone()), save));
+        }
+        Ok(values)
+    }
+}
+
+/// Only publish a password after all factors have succeeded.
 pub(crate) async fn authenticate(
     handle: &mut client::Handle<ClientHandler>,
     params: &SshParams,
     events: &EventSink,
-    unlocked_keys: Option<&UnlockedKeys>,
+    cache: &SessionCredentials,
 ) -> Result<(), SshError> {
-    let mut tried: Vec<String> = Vec::new();
-    let mut reason = String::new();
-
-    if let Some(source) = KeySource::for_session(params)
-        && source
-            .try_keys(
-                handle,
-                params,
-                events,
-                unlocked_keys,
-                &mut tried,
-                &mut reason,
-            )
-            .await?
-    {
+    let client::AuthResult::Failure {
+        remaining_methods, ..
+    } = handle.authenticate_none(&params.user).await?
+    else {
         return Ok(());
-    }
-    if let SshAuth::Password(password) = &params.auth {
-        events.status("正在用密码认证 …");
-        tried.push("密码".to_string());
-        if handle
-            .authenticate_password(&params.user, password)
-            .await?
-            .success()
+    };
+    let mut state = Progress {
+        allowed: remaining_methods,
+        partial: false,
+        tried: vec![],
+        reason: "服务端没有提供可用的认证方式".into(),
+        pending: None,
+    };
+    let saved = cache
+        .password
+        .get()
+        .map(|s| s.as_str())
+        .or(match &params.auth {
+            SshAuth::Password(p) => Some(p.as_str()),
+            _ => None,
+        });
+    let mut keys = KeySource::for_session(params);
+    let mut password = saved.is_some()
+        || (events.is_interactive() && matches!(params.auth, SshAuth::PromptPassword));
+    let mut keyboard = events.is_interactive() || saved.is_some();
+    // Each step consumes one method. Re-evaluate the server's list after every factor.
+    loop {
+        state.partial = false;
+        if state.allowed.contains(&MethodKind::PublicKey)
+            && let Some(source) = keys.take()
         {
-            return Ok(());
+            if source
+                .try_keys(handle, params, events, cache, &mut state)
+                .await?
+            {
+                break;
+            }
+        } else if password
+            && state.allowed.contains(&MethodKind::Password)
+            && (saved.is_some()
+                || !keyboard
+                || !state.allowed.contains(&MethodKind::KeyboardInteractive))
+        {
+            password = false;
+            state.tried.push("密码".into());
+            let secret = if let Some(p) = saved {
+                p.to_owned()
+            } else {
+                let answer =
+                    ask_auth_prompt(params, AuthPromptKind::Password, events, None).await?;
+                state
+                    .answers(answer, Some(0))?
+                    .pop()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| SshError::Auth {
+                        tried: "密码".into(),
+                        reason: "未输入密码".into(),
+                    })?
+            };
+            events.status("正在用密码认证 …");
+            if state.record(handle.authenticate_password(&params.user, secret).await?) {
+                break;
+            }
+            if !state.partial {
+                state.pending = None;
+                state.reason = "服务端拒绝了密码".into();
+                if saved.is_some() {
+                    keyboard = events.is_interactive();
+                }
+            }
+        } else if keyboard && state.allowed.contains(&MethodKind::KeyboardInteractive) {
+            keyboard = false;
+            let prefill = if password { saved } else { None };
+            let mut prompted = false;
+            if try_keyboard_interactive(handle, params, events, &mut state, prefill, &mut prompted)
+                .await?
+            {
+                break;
+            }
+            if prompted && !state.partial {
+                state.pending = None;
+                password = false;
+            }
+            if state.pending.is_some() {
+                password = false;
+            }
+        } else {
+            return Err(SshError::Auth {
+                tried: state.tried.join("、"),
+                reason: state.reason,
+            });
         }
-        reason = "服务端拒绝了密码".to_string();
+        if state.partial {
+            state.reason = "还需其他认证方式".into();
+        }
     }
-    if events.is_interactive()
-        && try_keyboard_interactive(handle, params, events, &mut tried, &mut reason).await?
-    {
-        return Ok(());
+    if let Some((secret, save)) = state.pending {
+        if let Some(tx) = save {
+            let _ = tx.send(secret.clone());
+        }
+        let _ = cache.password.set(secret);
     }
-
-    if tried.is_empty() {
-        reason = "没有可用的认证方式(没找到 ssh-agent、没找到私钥文件、也没提供密码)".to_string();
-    }
-    Err(SshError::Auth {
-        tried: tried.join("、"),
-        reason,
-    })
+    Ok(())
 }
 
 /// 尝试复用同会话在内存中已解锁的私钥（主要服务于懒连接的 SFTP 通道）。
@@ -214,20 +367,24 @@ async fn try_unlocked_keys(
     handle: &mut client::Handle<ClientHandler>,
     params: &SshParams,
     rsa_hash: Option<HashAlg>,
-    cache: &UnlockedKeys,
-    tried: &mut Vec<String>,
+    cache: &SessionCredentials,
+    state: &mut Progress,
 ) -> Result<bool, SshError> {
     let keys: Vec<Arc<PrivateKey>> = cache
+        .keys
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone();
     for key in keys {
-        tried.push("cached-key".to_string());
+        state.tried.push("cached-key".to_string());
         let result = handle
             .authenticate_publickey(&params.user, PrivateKeyWithHashAlg::new(key, rsa_hash))
             .await?;
-        if result.success() {
+        if state.record(result) {
             return Ok(true);
+        }
+        if state.partial || !state.allowed.contains(&MethodKind::PublicKey) {
+            return Ok(false);
         }
     }
     Ok(false)
@@ -241,8 +398,7 @@ async fn try_agent(
     params: &SshParams,
     rsa_hash: Option<HashAlg>,
     events: &EventSink,
-    tried: &mut Vec<String>,
-    reason: &mut String,
+    state: &mut Progress,
 ) -> Result<bool, SshError> {
     let Some(mut agent) = connect_agent().await else {
         log::debug!("没有可用的 ssh-agent");
@@ -262,19 +418,23 @@ async fn try_agent(
 
     events.status(format!(
         "正在用 ssh-agent 认证({} 个身份)…",
-        identities.len()
+        identities.len().min(3)
     ));
-    for identity in &identities {
+    for identity in identities.iter().take(3) {
         let key = identity.public_key().into_owned();
         let fingerprint = key.fingerprint(Default::default()).to_string();
         match handle
             .authenticate_publickey_with(&params.user, key, rsa_hash, &mut agent)
             .await
         {
-            Ok(result) if result.success() => return Ok(true),
-            Ok(_) => {
-                reason.clear();
-                tried.push(format!("agent:{fingerprint}"));
+            Ok(result) => {
+                if state.record(result) {
+                    return Ok(true);
+                }
+                if state.partial || !state.allowed.contains(&MethodKind::PublicKey) {
+                    return Ok(false);
+                }
+                state.tried.push(format!("agent:{fingerprint}"));
             }
             Err(error) => {
                 // 单个身份签名失败(比如智能卡被拔了)不该中断整条认证链。
@@ -282,9 +442,9 @@ async fn try_agent(
             }
         }
     }
-    *reason = format!(
+    state.reason = format!(
         "ssh-agent 里的 {} 个身份都被拒绝(该公钥可能没装到对端)",
-        identities.len()
+        identities.len().min(3)
     );
     Ok(false)
 }
@@ -306,12 +466,13 @@ async fn prompt_and_unlock_key(
                 error: last_error.clone(),
             },
             events,
+            None,
         )
         .await?;
         let AuthPromptResponse::Submit(values) = response else {
             return Ok(None);
         };
-        let passphrase = values.into_iter().next().unwrap_or_default();
+        let passphrase = Zeroizing::new(values.into_iter().next().unwrap_or_default());
         match load_secret_key(path, Some(&passphrase)) {
             Ok(key) => return Ok(Some(key)),
             Err(error) => {
@@ -328,45 +489,25 @@ async fn try_keyboard_interactive(
     handle: &mut client::Handle<ClientHandler>,
     params: &SshParams,
     events: &EventSink,
-    tried: &mut Vec<String>,
-    reason: &mut String,
+    state: &mut Progress,
+    prefill: Option<&str>,
+    prompted: &mut bool,
 ) -> Result<bool, SshError> {
     let mut response = handle
         .authenticate_keyboard_interactive_start(&params.user, None)
         .await?;
-    let mut prompted = false;
 
     for _ in 0..MAX_KBD_INTERACTIVE_ROUNDS {
         match response {
             KeyboardInteractiveAuthResponse::Success => return Ok(true),
             KeyboardInteractiveAuthResponse::Failure {
-                remaining_methods, ..
+                remaining_methods,
+                partial_success,
             } => {
-                if prompted {
-                    *reason = "交互式认证未通过".to_string();
-                } else if matches!(params.auth, SshAuth::PromptPassword)
-                    && remaining_methods.contains(&russh::MethodKind::Password)
-                {
-                    // Some servers offer password but no keyboard-interactive challenge.
-                    tried.push("密码".into());
-                    events.status("等待输入 SSH 登录密码 …");
-                    let answer = ask_auth_prompt(params, AuthPromptKind::Password, events).await?;
-                    let password = match answer {
-                        AuthPromptResponse::Submit(values) => values.into_iter().next(),
-                        AuthPromptResponse::Cancel => None,
-                    };
-                    let Some(password) = password.filter(|p| !p.is_empty()) else {
-                        *reason = "已取消密码认证".into();
-                        return Ok(false);
-                    };
-                    if handle
-                        .authenticate_password(&params.user, password)
-                        .await?
-                        .success()
-                    {
-                        return Ok(true);
-                    }
-                    *reason = "服务端拒绝了密码".into();
+                state.allowed = remaining_methods;
+                state.partial = partial_success;
+                if *prompted {
+                    state.reason = "交互式认证未通过".into();
                 }
                 return Ok(false);
             }
@@ -375,10 +516,6 @@ async fn try_keyboard_interactive(
                 instructions,
                 prompts,
             } => {
-                if !prompted {
-                    prompted = true;
-                    tried.push("keyboard-interactive".to_string());
-                }
                 if prompts.is_empty() {
                     if !instructions.trim().is_empty() {
                         events.status(instructions.trim().to_string());
@@ -399,44 +536,56 @@ async fn try_keyboard_interactive(
                     })
                     .collect();
 
-                let answer = ask_auth_prompt(
-                    params,
-                    AuthPromptKind::KeyboardInteractive {
-                        name,
-                        instructions,
-                        prompts: challenges,
-                    },
-                    events,
-                )
-                .await?;
-
-                match answer {
-                    AuthPromptResponse::Submit(mut values) => {
-                        values.resize_with(prompt_count, String::new);
-                        response = handle
-                            .authenticate_keyboard_interactive_respond(values)
-                            .await?;
-                    }
-                    AuthPromptResponse::Cancel => {
-                        *reason = "已取消交互式认证".to_string();
-                        return Ok(false);
-                    }
+                let kind = AuthPromptKind::KeyboardInteractive {
+                    name,
+                    instructions,
+                    prompts: challenges,
+                };
+                let index = kind.password_index().filter(|_| state.pending.is_none());
+                let first = !*prompted;
+                if first {
+                    state.tried.push("keyboard-interactive".into());
                 }
+                *prompted = true;
+                let mut values = if events.is_interactive() {
+                    let answer =
+                        ask_auth_prompt(params, kind, events, prefill.filter(|_| index.is_some()))
+                            .await?;
+                    state.answers(answer, index)?
+                } else if let Some(password) =
+                    prefill.filter(|_| first && index == Some(0) && prompt_count == 1)
+                {
+                    vec![password.to_owned()]
+                } else {
+                    return Err(SshError::Auth {
+                        tried: "keyboard-interactive".into(),
+                        reason: "独立连接需要交互式认证".into(),
+                    });
+                };
+
+                values.resize_with(prompt_count, String::new);
+                response = handle
+                    .authenticate_keyboard_interactive_respond(values)
+                    .await?;
             }
         }
     }
 
-    *reason = "交互式认证轮数过多，已终止".to_string();
-    Ok(false)
+    Err(SshError::Auth {
+        tried: "keyboard-interactive".into(),
+        reason: "交互式认证轮数过多，已终止".into(),
+    })
 }
 
 async fn ask_auth_prompt(
     params: &SshParams,
     kind: AuthPromptKind,
     events: &EventSink,
+    prefill: Option<&str>,
 ) -> Result<AuthPromptResponse, SshError> {
-    let (prompt, receiver) =
+    let (mut prompt, receiver) =
         AuthPrompt::new(params.user.clone(), params.host.clone(), params.port, kind);
+    prompt.prefill = prefill.map(|p| Arc::new(Zeroizing::new(p.to_owned())));
     events.auth_prompt(prompt);
 
     match tokio::time::timeout(AUTH_PROMPT_TIMEOUT, receiver).await {
@@ -469,7 +618,7 @@ fn key_display_name(path: &Path) -> String {
 #[derive(Debug, PartialEq)]
 enum KeySource<'a> {
     Explicit(&'a [PathBuf]),
-    Discover,
+    Agent,
 }
 
 impl<'a> KeySource<'a> {
@@ -479,7 +628,7 @@ impl<'a> KeySource<'a> {
         } else if matches!(params.auth, SshAuth::Password(_)) {
             None
         } else {
-            Some(Self::Discover)
+            Some(Self::Agent)
         }
     }
 
@@ -489,23 +638,20 @@ impl<'a> KeySource<'a> {
         handle: &mut client::Handle<ClientHandler>,
         params: &SshParams,
         events: &EventSink,
-        unlocked_keys: Option<&UnlockedKeys>,
-        tried: &mut Vec<String>,
-        reason: &mut String,
+        cache: &SessionCredentials,
+        state: &mut Progress,
     ) -> Result<bool, SshError> {
         let rsa_hash = handle.best_supported_rsa_hash().await?.flatten();
         // The cache belongs to this session and only contains previously accepted keys.
-        if let Some(cache) = unlocked_keys
-            && try_unlocked_keys(handle, params, rsa_hash, cache, tried).await?
-        {
+        if try_unlocked_keys(handle, params, rsa_hash, cache, state).await? {
             return Ok(true);
         }
-        if matches!(self, KeySource::Discover)
-            && try_agent(handle, params, rsa_hash, events, tried, reason).await?
-        {
-            return Ok(true);
+        if state.partial || !state.allowed.contains(&MethodKind::PublicKey) {
+            return Ok(false);
         }
-        let is_explicit = matches!(self, KeySource::Explicit(_));
+        if matches!(self, KeySource::Agent) {
+            return try_agent(handle, params, rsa_hash, events, state).await;
+        }
         for path in self.paths() {
             let name = key_display_name(&path);
             let key = match load_secret_key(&path, None) {
@@ -518,40 +664,41 @@ impl<'a> KeySource<'a> {
                     match prompt_and_unlock_key(params, &path, &name, events).await? {
                         Some(key) => Arc::new(key),
                         None => {
-                            tried.push(format!("key:{name}"));
-                            *reason = format!("未能解锁加密私钥 {name}");
+                            state.tried.push(format!("key:{name}"));
+                            state.reason = format!("未能解锁加密私钥 {name}");
                             continue;
                         }
                     }
                 }
                 Err(error) => {
                     log::debug!("装载私钥 {} 失败:{error}", path.display());
-                    if is_explicit {
-                        tried.push(format!("key:{name}"));
-                        *reason = format!("无法读取私钥文件 {name}（{error}）");
-                    }
+                    state.tried.push(format!("key:{name}"));
+                    state.reason = format!("无法读取私钥文件 {name}（{error}）");
                     continue;
                 }
             };
 
             events.status(format!("正在用私钥 {name} 认证 …"));
-            tried.push(format!("key:{name}"));
+            state.tried.push(format!("key:{name}"));
             let result = handle
                 .authenticate_publickey(
                     &params.user,
                     PrivateKeyWithHashAlg::new(key.clone(), rsa_hash),
                 )
                 .await?;
-            if result.success() {
-                if let Some(cache) = unlocked_keys {
-                    cache
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .push(key);
-                }
-                return Ok(true);
+            let done = state.record(result);
+            if done || state.partial {
+                cache
+                    .keys
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(key);
+                return Ok(done);
             }
-            *reason = format!("私钥 {name} 被拒绝(对应的公钥可能没装到对端)");
+            if !state.allowed.contains(&MethodKind::PublicKey) {
+                return Ok(false);
+            }
+            state.reason = format!("私钥 {name} 被拒绝(对应的公钥可能没装到对端)");
         }
         Ok(false)
     }
@@ -563,16 +710,7 @@ impl<'a> KeySource<'a> {
                 .iter()
                 .map(|path| expand_tilde_path(path, home.as_deref()))
                 .collect(),
-            Self::Discover => {
-                let Some(dir) = home.map(|home| home.join(".ssh")) else {
-                    return Vec::new();
-                };
-                DEFAULT_KEY_NAMES
-                    .into_iter()
-                    .map(|name| dir.join(name))
-                    .filter(|path| path.is_file())
-                    .collect()
-            }
+            Self::Agent => vec![],
         }
     }
 }
@@ -634,10 +772,35 @@ async fn connect_agent() -> Option<Agent> {
 mod tests {
     use super::*;
     #[test]
-    fn only_unconfigured_sessions_discover_keys() {
+    fn password_matching_rejects_ambiguous_or_visible_fields() {
+        let field = |label: &str, echo| KeyboardInteractiveChallenge {
+            prompt: label.into(),
+            echo,
+        };
+        let index = |prompts| {
+            AuthPromptKind::KeyboardInteractive {
+                name: String::new(),
+                instructions: String::new(),
+                prompts,
+            }
+            .password_index()
+        };
+        assert_eq!(index(vec![field("Password:", true)]), None);
+        assert_eq!(index(vec![field("One-time password:", false)]), None);
+        assert_eq!(
+            index(vec![field("密码", false), field("Password:", false)]),
+            None
+        );
+        assert_eq!(
+            index(vec![field("OTP", false), field(" 登录密码： ", false)]),
+            Some(1)
+        );
+    }
+    #[test]
+    fn only_unconfigured_sessions_use_agent() {
         let mut params = SshParams::new("localhost", 22, "test");
         params.auth = SshAuth::PromptPassword;
-        assert_eq!(KeySource::for_session(&params), Some(KeySource::Discover));
+        assert_eq!(KeySource::for_session(&params), Some(KeySource::Agent));
         let password = params.clone().with_password("test");
         assert_eq!(KeySource::for_session(&password), None);
         for session in [params, password] {

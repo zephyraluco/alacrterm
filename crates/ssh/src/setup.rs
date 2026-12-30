@@ -1,7 +1,7 @@
 //! Host-provided preparation of a native SSH shell. No application policy here.
 use crate::{
     HostKeyPolicy, SshParams,
-    auth::{self, UnlockedKeys},
+    auth::{self, SessionCredentials},
     handler::ClientHandler,
     session::EventSink,
 };
@@ -18,20 +18,20 @@ pub struct SessionContext<'a> {
     params: &'a SshParams,
     channel: &'a mut Channel<client::Msg>,
     events: &'a EventSink,
-    unlocked_keys: &'a UnlockedKeys,
+    credentials: &'a SessionCredentials,
 }
 impl<'a> SessionContext<'a> {
     pub(crate) fn new(
         params: &'a SshParams,
         channel: &'a mut Channel<client::Msg>,
         events: &'a EventSink,
-        unlocked_keys: &'a UnlockedKeys,
+        credentials: &'a SessionCredentials,
     ) -> Self {
         Self {
             params,
             channel,
             events,
-            unlocked_keys,
+            credentials,
         }
     }
 
@@ -74,7 +74,7 @@ impl<'a> SessionContext<'a> {
         let mut handle =
             client::connect(config, (params.host.as_str(), params.port), handler).await?;
         let aux_events = self.events.as_non_interactive();
-        auth::authenticate(&mut handle, params, &aux_events, Some(self.unlocked_keys)).await?;
+        auth::authenticate(&mut handle, params, &aux_events, self.credentials).await?;
         Ok(SshCommandConnection { handle })
     }
 }

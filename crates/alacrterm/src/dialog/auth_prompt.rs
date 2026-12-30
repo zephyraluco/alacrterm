@@ -7,6 +7,7 @@ use gpui::{
 use gpui_kit::component::{
     ActiveTheme as _, WindowExt as _, h_flex,
     input::{Input, InputState},
+    switch::Switch,
     v_flex,
 };
 use views::terminal::AuthPromptHandler;
@@ -15,12 +16,15 @@ use views::terminal::model::{AuthPrompt, AuthPromptKind, AuthPromptResponse};
 use crate::AppRoot;
 
 /// 构造交互式认证弹窗回调。
-pub(crate) fn auth_prompt_handler(root: WeakEntity<AppRoot>) -> AuthPromptHandler {
+pub(crate) fn auth_prompt_handler(
+    root: WeakEntity<AppRoot>,
+    session_id: Option<u64>,
+) -> AuthPromptHandler {
     std::sync::Arc::new(move |prompt: &AuthPrompt, cx: &mut App| {
         let prompt = prompt.clone();
         let root = root.clone();
         AppRoot::defer_after_update(root, cx, move |root, window, cx| {
-            root.open_auth_prompt_dialog(prompt, window, cx);
+            root.open_auth_prompt_dialog(prompt, session_id, window, cx);
         });
     })
 }
@@ -29,9 +33,16 @@ impl AppRoot {
     fn open_auth_prompt_dialog(
         &mut self,
         prompt: AuthPrompt,
+        session_id: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let sessions = self.sessions.clone();
+        let password_index = prompt.kind.password_index();
+        let save_id = session_id.filter(|id| {
+            password_index.is_some() && sessions.read(cx).login_record(*id, &prompt).is_some()
+        });
+        let remember = std::rc::Rc::new(std::cell::Cell::new(false));
         let (title, inputs): (String, Vec<(String, Entity<InputState>)>) = match &prompt.kind {
             AuthPromptKind::Password => {
                 let input = cx.new(|cx| InputState::new(window, cx).masked(true));
@@ -65,7 +76,12 @@ impl AppRoot {
                         };
                         let masked = !challenge.echo;
                         let input = cx.new(|cx| {
-                            let state = InputState::new(window, cx);
+                            let mut state = InputState::new(window, cx);
+                            if password_index == Some(ix)
+                                && let Some(value) = prompt.password_prefill()
+                            {
+                                state = state.default_value(value.to_owned());
+                            }
                             if masked { state.masked(true) } else { state }
                         });
                         (label, input)
@@ -86,7 +102,28 @@ impl AppRoot {
             let close_prompt = prompt.clone();
             let submit_inputs: Vec<Entity<InputState>> =
                 inputs.iter().map(|(_, input)| input.clone()).collect();
-            let body = auth_prompt_body(&prompt, &inputs, cx);
+            let mut body = v_flex()
+                .gap_3()
+                .child(auth_prompt_body(&prompt, &inputs, cx));
+            if save_id.is_some() {
+                let flag = remember.clone();
+                body = body.child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(
+                            Switch::new("save-login-password")
+                                .checked(flag.get())
+                                .on_click(move |next: &bool, window, _| {
+                                    flag.set(*next);
+                                    window.refresh();
+                                }),
+                        )
+                        .child("认证成功后保存登录密码"),
+                );
+            }
+            let save = remember.clone();
+            let sessions = sessions.clone();
 
             let footer = ui::dialog::footer(Some("取消"), "确认", true);
 
@@ -99,7 +136,23 @@ impl AppRoot {
                         .iter()
                         .map(|input| input.read(cx).value().to_string())
                         .collect();
-                    submit_prompt.respond(AuthPromptResponse::Submit(values));
+                    if let Some(id) = save_id.filter(|_| save.get()) {
+                        let rx = submit_prompt.submit_and_save(values);
+                        let sessions = sessions.clone();
+                        let prompt = submit_prompt.clone();
+                        cx.spawn(async move |cx| {
+                            if let Ok(password) = rx.await {
+                                sessions.update(cx, |state, cx| {
+                                    if let Some(record) = state.login_record(id, &prompt) {
+                                        state.update_record(id, record, &password, false, cx);
+                                    }
+                                });
+                            }
+                        })
+                        .detach();
+                    } else {
+                        submit_prompt.respond(AuthPromptResponse::Submit(values));
+                    }
                     true
                 })
                 .on_cancel(move |_, _, _| {
@@ -137,14 +190,7 @@ fn auth_prompt_body(
     );
 
     match &prompt.kind {
-        AuthPromptKind::Password => {
-            content = content.child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("仅用于本次登录。要保存密码，请编辑 SSH 会话。"),
-            );
-        }
+        AuthPromptKind::Password => {}
         AuthPromptKind::KeyPassphrase {
             key_path, error, ..
         } => {

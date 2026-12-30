@@ -24,7 +24,7 @@ pub struct SshParams {
     pub host_key: HostKeyPolicy,
     /// 申请 PTY 时上报的终端类型,默认 [`DEFAULT_TERM`]。
     pub term: String,
-    /// 按顺序尝试指定私钥。仅在未指定私钥和密码时自动查找 agent 和默认文件。
+    /// 按顺序尝试指定私钥。仅在未指定私钥和密码时尝试 SSH Agent。
     pub key_files: Vec<PathBuf>,
     /// 用哪个 `known_hosts` 文件;`None` = `~/.ssh/known_hosts`(与 `ssh` 共用同一份)。
     pub known_hosts: Option<PathBuf>,
@@ -66,7 +66,7 @@ impl SshParams {
     }
 }
 
-/// 指定私钥优先于保存的密码。没有指定凭据时才自动发现密钥。
+/// 指定私钥优先于保存的密码。没有指定凭据时才尝试 SSH Agent。
 #[derive(Clone, Default)]
 pub enum SshAuth {
     /// 只用 ssh-agent 与私钥文件(免密)。
