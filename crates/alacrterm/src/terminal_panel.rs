@@ -39,7 +39,7 @@ use crate::pane_layout::{Dir, Layout, ratio_at};
 use ui::IconName;
 
 pub(crate) use sessions::session::SessionRequest;
-use sessions::session::SessionTarget;
+use sessions::session::{LoginPassword, SessionTarget};
 
 impl AppRoot {
     /// 新建本地终端标签页。
@@ -102,11 +102,11 @@ impl AppRoot {
                 key_file,
             } => {
                 let mut params = ssh::SshParams::new(host, port, user);
-                if let Some(password) = password {
-                    params = params.with_password(password);
-                } else {
-                    params.auth = ssh::SshAuth::PromptPassword;
-                }
+                params.auth = match password {
+                    LoginPassword::Absent => ssh::SshAuth::PromptPassword,
+                    LoginPassword::Saved(secret) => ssh::SshAuth::Password(secret),
+                    LoginPassword::Unavailable => ssh::SshAuth::ManualPassword,
+                };
                 if let Some(key_file) = key_file {
                     params = params.with_key_file(key_file);
                 }

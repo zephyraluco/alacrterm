@@ -28,6 +28,7 @@ shell = ["dep:serde", "dep:shlex", "dep:which"]
 paths = ["dep:regex", "dep:url", "dep:percent-encoding"]
 
 [dependencies]
+zeroize.workspace = true
 log.workspace = true
 tempfile.workspace = true
 

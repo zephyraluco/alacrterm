@@ -22,8 +22,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender as TokioSender, unbou
 use crate::SubsystemConnector;
 use crate::auth::{self, AuthPrompt};
 use crate::error::SshError;
-use crate::handler::{ClientHandler, HostKeyPrompt};
 use crate::params::{SshParams, SshSize};
+use crate::{handler::ClientHandler, host_key::HostKeyPrompt};
 
 /// 会话向宿主冒出的事件。
 #[derive(Debug, Clone)]

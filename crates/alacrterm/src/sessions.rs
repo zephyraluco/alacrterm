@@ -195,6 +195,18 @@ impl SessionsState {
         }
     }
 
+    pub(crate) fn save_login_password(
+        &mut self,
+        id: u64,
+        prompt: &ssh::AuthPrompt,
+        password: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(record) = self.login_record(id, prompt) {
+            self.update_record(id, record, password, false, cx);
+        }
+    }
+
     pub(crate) fn login_record(&self, id: u64, prompt: &ssh::AuthPrompt) -> Option<SessionRecord> {
         self.tree
             .record_by_id(id)
@@ -331,16 +343,38 @@ impl crate::AppRoot {
         let Some(record) = self.sessions.read(cx).tree.record_by_id(id).cloned() else {
             return;
         };
-        let request = record.request().unwrap_or_else(|error| {
-            crate::app_config::report_error(
-                format!("无法使用保存的密码：{error:#}，请手动认证"),
-                cx,
-            );
-            record.request_with_password(None)
-        });
-        self.sessions
-            .update(cx, |sessions, cx| sessions.record_opened(id, cx));
-        self.spawn_session(request, window, cx);
+        if record.password.is_none() {
+            let request = record.request_with_password(sessions::session::LoginPassword::Absent);
+            self.sessions.update(cx, |s, cx| s.record_opened(id, cx));
+            self.spawn_session(request, window, cx);
+            return;
+        }
+        let revision = self.sessions.read(cx).revision;
+        cx.spawn_in(window, async move |root, cx| {
+            let (record, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = record.request();
+                    (record, result)
+                })
+                .await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                if root.sessions.read(cx).revision != revision {
+                    crate::app_config::report_error("会话配置已变更，请重新连接".into(), cx);
+                    return;
+                }
+                let request = result.unwrap_or_else(|error| {
+                    crate::app_config::report_error(
+                        format!("无法使用保存的密码：{error:#}，请手动认证"),
+                        cx,
+                    );
+                    record.request_with_password(sessions::session::LoginPassword::Unavailable)
+                });
+                root.sessions.update(cx, |s, cx| s.record_opened(id, cx));
+                root.spawn_session(request, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// 按记录开一个终端。

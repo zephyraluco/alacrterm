@@ -50,7 +50,7 @@ async fn connect(
     futures::channel::mpsc::UnboundedReceiver<SshEvent>,
 ) {
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.auth = SshAuth::Password(PASSWORD.into());
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts);
 
@@ -344,7 +344,7 @@ async fn strict_policy_rejects_an_unknown_host() {
     let known_hosts = temp_known_hosts("strict");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.auth = SshAuth::Password(PASSWORD.into());
     params.host_key = HostKeyPolicy::Strict;
     params.known_hosts = Some(known_hosts.clone());
 
@@ -372,7 +372,7 @@ async fn ask_policy_connects_after_the_user_trusts() {
     let known_hosts = temp_known_hosts("ask-accept");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.auth = SshAuth::Password(PASSWORD.into());
     // 不设 host_key = 用默认的 Ask。
     params.known_hosts = Some(known_hosts.clone());
 
@@ -405,7 +405,7 @@ async fn ask_policy_rejects_when_the_user_declines() {
     let known_hosts = temp_known_hosts("ask-reject");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.auth = SshAuth::Password(PASSWORD.into());
     params.known_hosts = Some(known_hosts.clone());
 
     let (tx, mut events) = futures::channel::mpsc::unbounded();
@@ -434,7 +434,7 @@ async fn filesystem_lists_the_remote_directory() {
     let known_hosts = temp_known_hosts("fs-list");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.auth = SshAuth::Password(PASSWORD.into());
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
 
@@ -480,7 +480,7 @@ async fn filesystem_upload_download_round_trip() {
     let known_hosts = temp_known_hosts("fs-transfer");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.auth = SshAuth::Password(PASSWORD.into());
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
 
@@ -552,7 +552,7 @@ async fn filesystem_uploads_a_directory_recursively() {
     let known_hosts = temp_known_hosts("fs-upload-dir");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.auth = SshAuth::Password(PASSWORD.into());
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
 
@@ -607,7 +607,7 @@ async fn filesystem_writes_back_a_single_file() {
     let known_hosts = temp_known_hosts("fs-write-back");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.auth = SshAuth::Password(PASSWORD.into());
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
 
@@ -684,7 +684,7 @@ async fn filesystem_creates_renames_and_removes() {
     let known_hosts = temp_known_hosts("fs-edit");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.auth = SshAuth::Password(PASSWORD.into());
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
 
@@ -779,7 +779,7 @@ async fn cancelled_transfer_reports_cancelled() {
     let known_hosts = temp_known_hosts("fs-cancel");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.auth = SshAuth::Password(PASSWORD.into());
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
 
@@ -853,7 +853,7 @@ async fn filesystem_reports_when_it_has_no_prompt_channel() {
     let known_hosts = temp_known_hosts("fs-ask");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.auth = SshAuth::Password(PASSWORD.into());
     params.known_hosts = Some(known_hosts.clone());
 
     let error = match SshFs::new(params).home_dir().await {
@@ -871,7 +871,7 @@ async fn wrong_password_fails_with_a_reason() {
     let known_hosts = temp_known_hosts("badpass");
 
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password("definitely-not-it".to_string());
+    params.auth = SshAuth::Password("definitely-not-it".into());
     // 这个用例只测认证失败 ⇒ 主机密钥用 accept-new,免得半路多一道确认。
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
@@ -1325,7 +1325,7 @@ async fn cancelling_active_upload_and_download_removes_partial_destinations() {
     let port = local_server::serve().await.unwrap();
     let known_hosts = temp_known_hosts("fs-cancel-cleanup");
     let mut params = SshParams::new("127.0.0.1", port, "tester");
-    params.auth = SshAuth::Password(PASSWORD.to_string());
+    params.auth = SshAuth::Password(PASSWORD.into());
     params.host_key = HostKeyPolicy::AcceptNew;
     params.known_hosts = Some(known_hosts.clone());
     let fs = SshFs::new(params);
@@ -1661,7 +1661,7 @@ async fn rejected_public_key_falls_back_to_one_password_prompt() {
         }
         assert!(prompted);
         if !cancel {
-            assert_eq!(confirmation.unwrap().await.unwrap().as_str(), PASSWORD);
+            assert_eq!(confirmation.unwrap().await.unwrap().expose(), PASSWORD);
             let transport = session.subsystems().dedicated().await.unwrap();
             let _stream = transport.open("sftp").await.unwrap();
         }
@@ -1895,4 +1895,43 @@ async fn changed_host_key_requires_explicit_verified_replacement() {
         session.disconnect();
     }
     std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_key_unlock_stops_before_saved_password() {
+    let (port, stats) = local_server::serve_counted().await.unwrap();
+    let known = temp_known_hosts("cancel-key-known");
+    let path = temp_known_hosts("cancel-key");
+    std::fs::write(&path, ENCRYPTED_ED25519_KEY).unwrap();
+    let mut params = SshParams::new("127.0.0.1", port, "tester")
+        .with_key_file(&path)
+        .with_password(PASSWORD);
+    params.host_key = HostKeyPolicy::AcceptNew;
+    params.known_hosts = Some(known.clone());
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let _session = SshSession::connect(params, SshSize::cells(80, 24), tx).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.next().await.unwrap() {
+                SshEvent::Status(_) => {}
+                SshEvent::AuthPrompt(p) => {
+                    assert!(matches!(p.kind, AuthPromptKind::KeyPassphrase { .. }));
+                    p.respond(AuthPromptResponse::Cancel);
+                    break;
+                }
+                e => panic!("unexpected event {e:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(collect_failure(&mut rx).await.contains("已取消"));
+    assert_eq!(
+        stats
+            .authentications
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(known);
 }

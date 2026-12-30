@@ -15,6 +15,13 @@ pub struct SessionRequest {
     pub target: SessionTarget,
 }
 
+#[derive(Clone, Debug)]
+pub enum LoginPassword {
+    Absent,
+    Saved(foundation::secret::SecretString),
+    Unavailable,
+}
+
 /// Saved launch intent without terminal, GUI, or transport dependencies.
 #[derive(Clone)]
 pub enum SessionTarget {
@@ -23,7 +30,7 @@ pub enum SessionTarget {
         host: String,
         port: u16,
         user: String,
-        password: Option<String>,
+        password: LoginPassword,
         key_file: Option<String>,
     },
 }
@@ -43,7 +50,7 @@ impl fmt::Debug for SessionTarget {
                 .field("host", host)
                 .field("port", port)
                 .field("user", user)
-                .field("password", &password.as_ref().map(|_| "[REDACTED]"))
+                .field("password", password)
                 .field("key_file", key_file)
                 .finish(),
         }
@@ -131,13 +138,13 @@ impl SessionRecord {
     pub fn request(&self) -> anyhow::Result<SessionRequest> {
         let password = if self.password.is_some() {
             let bytes = self.decrypt(&vault::cipher(&vault::key_path()?, false)?)?;
-            Some(std::str::from_utf8(&bytes)?.to_owned())
+            LoginPassword::Saved(std::str::from_utf8(&bytes)?.into())
         } else {
-            None
+            LoginPassword::Absent
         };
         Ok(self.request_with_password(password))
     }
-    pub fn request_with_password(&self, password: Option<String>) -> SessionRequest {
+    pub fn request_with_password(&self, password: LoginPassword) -> SessionRequest {
         SessionRequest {
             session_id: Some(self.id),
             name: Some(self.name.clone()),
@@ -578,18 +585,28 @@ impl SessionTree {
         password: &str,
         path: &Path,
     ) -> anyhow::Result<()> {
-        fn sample(entries: &[SessionEntry]) -> Option<&SessionRecord> {
-            entries.iter().find_map(|entry| match entry {
-                SessionEntry::Session(r) => r.password.as_ref().map(|_| r),
-                SessionEntry::Folder(f) => sample(&f.children),
+        fn encrypted(entries: &[SessionEntry]) -> impl Iterator<Item = &SessionRecord> {
+            let mut stack = vec![entries.iter()];
+            std::iter::from_fn(move || {
+                loop {
+                    match stack.last_mut()?.next() {
+                        Some(SessionEntry::Session(r)) if r.password.is_some() => return Some(r),
+                        Some(SessionEntry::Folder(f)) => stack.push(f.children.iter()),
+                        Some(_) => {}
+                        None => {
+                            stack.pop();
+                        }
+                    }
+                }
             })
         }
-        // Do not silently create a second key for an existing encrypted profile.
-        let existing = sample(self.entries());
-        let cipher = vault::cipher(path, existing.is_none())?;
-        if let Some(existing) = existing {
-            existing.decrypt(&cipher)?;
-        }
+        let mut existing = encrypted(self.entries()).peekable();
+        let empty = existing.peek().is_none();
+        let cipher = vault::cipher(path, empty)?;
+        anyhow::ensure!(
+            empty || existing.any(|r| r.decrypt(&cipher).is_ok()),
+            "无法验证现有密码，请检查 vault.key 或清除损坏的密码"
+        );
         record.seal(&cipher, password)
     }
 }
@@ -643,6 +660,31 @@ mod tests {
             assert_eq!(
                 std::fs::metadata(&key).unwrap().permissions().mode() & 0o777,
                 0o600
+            );
+        }
+    }
+
+    #[test]
+    fn damaged_first_password_does_not_block_other_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("vault.key");
+        let mut first = ssh();
+        let mut second = ssh();
+        second.id = first.id + 1;
+        let empty = SessionTree::new(vec![]);
+        empty.encrypt_at(&mut first, "one", &key).unwrap();
+        empty.encrypt_at(&mut second, "two", &key).unwrap();
+        first.host.push_str(".changed");
+        let tree = SessionTree::new(vec![
+            SessionEntry::Session(first.clone()),
+            SessionEntry::Session(second.clone()),
+        ]);
+        for r in [&mut first, &mut second] {
+            tree.encrypt_at(r, "fixed", &key).unwrap();
+            assert_eq!(
+                &**r.decrypt(&crate::vault::cipher(&key, false).unwrap())
+                    .unwrap(),
+                b"fixed"
             );
         }
     }

@@ -8,6 +8,7 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+foundation.workspace = true
 anyhow.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true

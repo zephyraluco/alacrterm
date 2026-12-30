@@ -2468,6 +2468,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "which",
+ "zeroize",
 ]
 
 [[package]]
@@ -8131,6 +8132,7 @@ version = "0.1.7"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
+ "foundation",
  "futures",
  "log",
  "rand 0.10.5",

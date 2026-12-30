@@ -56,7 +56,7 @@ pub fn io_executor() -> std::io::Result<&'static tokio::runtime::Handle> {
     .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))
 }
 mod handler;
-mod host_key_update;
+mod host_key;
 mod params;
 mod session;
 mod setup;
@@ -71,6 +71,6 @@ pub use auth::{
     KeyboardInteractiveChallenge,
 };
 pub use error::SshError;
-pub use handler::{HOST_KEY_TIMEOUT, HostKeyDecision, HostKeyPrompt};
+pub use host_key::{HOST_KEY_TIMEOUT, HostKeyDecision, HostKeyPrompt};
 pub use params::{DEFAULT_TERM, HostKeyPolicy, SshAuth, SshParams, SshSize};
 pub use session::{SshEvent, SshExec, SshExecChannel, SshOutput, SshSession};

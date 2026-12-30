@@ -7,9 +7,23 @@ use russh::keys::{
 };
 use std::{fs, io::Write, path::PathBuf, sync::Mutex};
 
-pub(super) static WRITES: Mutex<()> = Mutex::new(());
+// 同路径上的首次信任与替换共用锁，避免跨主机文件串行化。
+pub(crate) fn write_guard(path: Option<&std::path::Path>) -> std::sync::MutexGuard<'static, ()> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    static LOCKS: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
+    let mut hash = DefaultHasher::new();
+    let path = path.map(|p| p.to_path_buf()).or_else(default_path);
+    path.map(|p| p.canonicalize().unwrap_or(p)).hash(&mut hash);
+    LOCKS[hash.finish() as usize % LOCKS.len()]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
-pub(super) struct Update {
+fn default_path() -> Option<PathBuf> {
+    std::env::home_dir().map(|p| p.join(".ssh/known_hosts"))
+}
+
+pub(crate) struct Update {
     path: PathBuf,
     original: String,
     replacement: String,
@@ -32,7 +46,7 @@ impl Update {
         line: usize,
     ) -> Result<Self, SshError> {
         let path = path
-            .or_else(|| std::env::home_dir().map(|p| p.join(".ssh/known_hosts")))
+            .or_else(default_path)
             .ok_or_else(stale)?
             .canonicalize()
             .map_err(io)?;
@@ -47,25 +61,17 @@ impl Update {
         if *number != line || old == key || same.next().is_some() {
             return Err(stale());
         }
-        // russh 0.66 does not count comment lines in its KeyChanged error.
-        let mut lines: Vec<_> = original.split_inclusive('\n').collect();
-        let (idx, entry) = lines
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| !s.starts_with('#'))
-            .nth(line - 1)
-            .ok_or_else(stale)?;
-        let (names, rest) = entry.split_once(' ').ok_or_else(stale)?;
-        let (algorithm, data) = rest.split_once(' ').ok_or_else(stale)?;
-        let encoded = data.split_ascii_whitespace().next().ok_or_else(stale)?;
-        if algorithm != key.algorithm().as_str() || encoded != old.public_key_base64() {
-            return Err(stale());
-        }
         let target = if port == 22 {
             host.to_owned()
         } else {
             format!("[{host}]:{port}")
         };
+        let encoded = old.public_key_base64();
+        let mut lines: Vec<_> = original.split_inclusive('\n').collect();
+        let (idx, entry) = locate(&lines, &target, &encoded, key.algorithm().as_str(), line)?;
+        let (names, rest) = entry.split_once(' ').ok_or_else(stale)?;
+        let (_, data) = rest.split_once(' ').ok_or_else(stale)?;
+        let algorithm = key.algorithm();
         let mut aliases: Vec<_> = names.split(',').collect();
         let selected = if names.starts_with("|1|") && aliases.len() == 1 {
             aliases.remove(0)
@@ -88,7 +94,7 @@ impl Update {
         changed.push_str(&format!(
             "{selected} {algorithm} {}{}",
             key.public_key_base64(),
-            &data[encoded.len()..]
+            data.strip_prefix(&encoded).ok_or_else(stale)?
         ));
         lines[idx] = &changed;
         let replacement = lines.concat();
@@ -101,7 +107,6 @@ impl Update {
     }
 
     pub fn apply(self, host: &str, port: u16, key: &PublicKey) -> Result<bool, SshError> {
-        let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
         let mut tmp =
             tempfile::NamedTempFile::new_in(self.path.parent().ok_or_else(stale)?).map_err(io)?;
         tmp.write_all(self.replacement.as_bytes()).map_err(io)?;
@@ -109,6 +114,14 @@ impl Update {
         if !check_known_hosts_path(host, port, key, tmp.path())? {
             return Err(stale());
         }
+        let _guard = write_guard(Some(&self.path));
+        // 在 Unix 上与其他遵循文件锁的写入者协调。原子替换前再次核对文件内容。
+        #[cfg(unix)]
+        let _file_lock = {
+            let file = fs::File::open(&self.path).map_err(io)?;
+            file.try_lock().map_err(|e| io(e.into()))?;
+            file
+        };
         if fs::read_to_string(&self.path).map_err(io)? != self.original {
             return Err(stale());
         }
@@ -117,5 +130,58 @@ impl Update {
             .map_err(io)?;
         tmp.persist(self.path).map_err(|e| io(e.error))?;
         Ok(true)
+    }
+}
+
+// 明文主机根据地址和完整公钥定位。哈希主机的匹配由 russh 完成，
+// 仅在此情形使用其排除注释行的逻辑行号，写入前再用 russh 校验。
+fn locate<'a>(
+    lines: &[&'a str],
+    target: &str,
+    encoded: &str,
+    algorithm: &str,
+    line: usize,
+) -> Result<(usize, &'a str), SshError> {
+    let mut found = None;
+    for (i, (idx, entry)) in lines
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, s)| !s.starts_with('#'))
+        .enumerate()
+    {
+        let mut fields = entry.split_ascii_whitespace();
+        let Some(names) = fields.next() else { continue };
+        if fields.next() != Some(algorithm) || fields.next() != Some(encoded) {
+            continue;
+        }
+        if names.split(',').any(|name| name == target)
+            || (names.starts_with("|1|") && i + 1 == line)
+        {
+            if found.is_some() {
+                return Err(stale());
+            }
+            found = Some((idx, entry));
+        }
+    }
+    found.ok_or_else(stale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn locate_ignores_comments_and_rejects_ambiguity() {
+        let lines = [
+            "# comment\n",
+            "alias,host ssh-ed25519 old note\r\n",
+            "other ssh-ed25519 old\n",
+        ];
+        assert_eq!(
+            locate(&lines, "host", "old", "ssh-ed25519", 2).unwrap().0,
+            1
+        );
+        assert!(locate(&[lines[1], lines[1]], "host", "old", "ssh-ed25519", 1).is_err());
+        assert!(locate(&lines, "host", "other", "ssh-ed25519", 1).is_err());
     }
 }

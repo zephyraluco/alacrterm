@@ -27,7 +27,7 @@ fn params() -> Option<SshParams> {
         .unwrap_or(22);
 
     let mut params = SshParams::new(host, port, user);
-    params.auth = SshAuth::Password(password);
+    params.auth = SshAuth::Password(password.into());
     // 首次连接按 TOFU 记进**默认的** known_hosts(与 `ssh` 同一份,语义也相同)。
     params.host_key = ssh::HostKeyPolicy::AcceptNew;
     Some(params)
