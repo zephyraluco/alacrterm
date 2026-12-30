@@ -84,7 +84,11 @@ impl<'a> KeySource<'a> {
         state: &mut AuthState<'_>,
     ) -> Result<bool, SshError> {
         let rsa_hash = handle.best_supported_rsa_hash().await?.flatten();
-        let cached = cache.get().and_then(|c| c.key.as_ref());
+        let (cached, preferred) = match cache.get().and_then(|c| c.key.as_ref()) {
+            Some(AcceptedKey::PrivateKey(key)) => (Some(key), None),
+            Some(AcceptedKey::Agent(id)) => (None, Some(id.as_str())),
+            None => (None, None),
+        };
         if let Some(key) = cached {
             state.tried.push("cached-key".into());
             let result = handle
@@ -99,15 +103,7 @@ impl<'a> KeySource<'a> {
             }
         }
         if matches!(self, KeySource::Agent) {
-            return try_agent(
-                handle,
-                params,
-                rsa_hash,
-                events,
-                state,
-                cache.get().and_then(|c| c.agent_fingerprint.as_deref()),
-            )
-            .await;
+            return try_agent(handle, params, rsa_hash, events, state, preferred).await;
         }
         for path in self.paths() {
             let name = key_display_name(&path);
@@ -149,7 +145,7 @@ impl<'a> KeySource<'a> {
                 .await?;
             let done = state.record(result);
             if done || state.partial {
-                state.accepted.key = Some(key);
+                state.accepted.key = Some(AcceptedKey::PrivateKey(key));
                 return Ok(done);
             }
             if !state.allowed.contains(&MethodKind::PublicKey) {
@@ -256,7 +252,7 @@ async fn try_agent(
             Ok(result) => {
                 let done = state.record(result);
                 if done || state.partial {
-                    state.accepted.agent_fingerprint = Some(fingerprint);
+                    state.accepted.key = Some(AcceptedKey::Agent(fingerprint));
                     return Ok(done);
                 }
                 if !state.allowed.contains(&MethodKind::PublicKey) {

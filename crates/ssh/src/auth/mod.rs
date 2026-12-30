@@ -26,11 +26,15 @@ use std::sync::{Arc, OnceLock};
 /// 只在全部认证因素通过后发布，独立连接共享同一份凭据。
 pub(crate) type SessionCredentials = Arc<OnceLock<Accepted>>;
 
+enum AcceptedKey {
+    PrivateKey(Arc<PrivateKey>),
+    Agent(String),
+}
+
 #[derive(Default)]
 pub(crate) struct Accepted {
-    key: Option<Arc<PrivateKey>>,
+    key: Option<AcceptedKey>,
     password: Option<SecretString>,
-    agent_fingerprint: Option<String>,
 }
 
 enum Step<'a> {
@@ -67,9 +71,7 @@ impl<'a> AuthState<'a> {
                 LoginPassword::Saved(p) => Some(p),
                 _ => None,
             });
-        let keys = if cached.is_none_or(|c| {
-            c.agent_fingerprint.is_some() || c.key.is_some() || c.password.is_none()
-        }) {
+        let keys = if cached.is_none_or(|c| c.key.is_some() || c.password.is_none()) {
             KeySource::for_session(params)
         } else {
             None
@@ -270,9 +272,8 @@ mod tests {
         let params = SshParams::new("localhost", 22, "test");
         for required in [false, true] {
             let cache = Arc::new(OnceLock::from(Accepted {
-                agent_fingerprint: required.then(|| "SHA256:test".into()),
+                key: required.then(|| AcceptedKey::Agent("SHA256:test".into())),
                 password: Some("saved".into()),
-                key: None,
             }));
             let mut state = AuthState::new(
                 &params,
