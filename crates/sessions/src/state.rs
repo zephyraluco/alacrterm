@@ -53,10 +53,10 @@ fn apply_systems(entries: &mut [SessionEntry], systems: &BTreeMap<u64, Endpoint>
     }
 }
 
-pub(crate) fn restore_legacy(path: &Path, loaded: &mut LoadedSessions) {
+pub(crate) fn restore_legacy(path: &Path, legacy: u64, loaded: &mut LoadedSessions) {
     if let Ok(bytes) = std::fs::read(path.with_extension("state.json"))
         && let Ok(state) = serde_json::from_slice::<LegacyState>(&bytes)
-        && state.revision == loaded.revision
+        && state.revision == legacy
     {
         loaded.recent = state.recent;
         apply_systems(&mut loaded.entries, &state.systems);
@@ -65,8 +65,7 @@ pub(crate) fn restore_legacy(path: &Path, loaded: &mut LoadedSessions) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::session::{SessionRecord, SessionTree};
+    use crate::session::SessionTree;
 
     #[test]
     fn concurrent_writers_reject_stale_profiles() {
@@ -79,7 +78,7 @@ mod tests {
                 let barrier = &barrier;
                 scope.spawn(move || {
                     barrier.wait();
-                    SessionTree::persist_to_path(path, 0, &[], &[id])
+                    SessionTree::persist_to_path(path, None, &[], &[id])
                 })
             });
             assert_eq!(
@@ -90,7 +89,19 @@ mod tests {
                 1
             );
         });
-        assert!(SessionTree::persist_to_path(&path, 0, &[], &[7]).is_err());
+        assert!(SessionTree::persist_to_path(&path, None, &[], &[7]).is_err());
+    }
+
+    #[test]
+    fn stale_snapshot_cannot_overwrite_an_external_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        SessionTree::persist_to_path(&path, None, &[], &[]).unwrap();
+        let snapshot = SessionTree::load_from_path(&path);
+        let edited = br#"{"entries":[{"type":"folder","id":1,"name":"new","children":[]}]}"#;
+        std::fs::write(&path, edited).unwrap();
+        assert!(SessionTree::persist_to_path(&path, snapshot.fingerprint, &[], &[]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), edited);
     }
 
     #[test]
@@ -98,23 +109,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.json");
         let load = || SessionTree::load_from_path(&path);
-        let record = SessionRecord {
-            id: 1,
-            name: "server".into(),
-            host: "host".into(),
-            port: 22,
-            user: "me".into(),
-            password: None,
-            key_file: None,
-            system: None,
-        };
-        let rev =
-            SessionTree::persist_to_path(&path, 0, &[SessionEntry::Session(record)], &[]).unwrap();
+        let original = serde_json::json!({"revision":1,"entries":[{"type":"session","id":1,"name":"server","host":"host","port":22,"user":"me"}]});
+        std::fs::write(&path, original.to_string()).unwrap();
         let state = path.with_extension("state.json");
         let old=br#"{"revision":1,"recent":[1],"systems":{"1":{"host":"host","port":22,"system":"ubuntu"}}}"#;
         std::fs::write(&state, old).unwrap();
         let loaded = load();
-        SessionTree::persist_to_path(&path, rev, &loaded.entries, &loaded.recent).unwrap();
+        SessionTree::persist_to_path(&path, loaded.fingerprint, &loaded.entries, &loaded.recent)
+            .unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("revision"));
         std::fs::write(&state, br#"{"revision":1,"recent":[],"systems":{}}"#).unwrap();
         let loaded = load();
         assert_eq!(loaded.recent, [1]);

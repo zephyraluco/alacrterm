@@ -182,7 +182,9 @@ enum PersistedEntry {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct PersistedSessions {
-    revision: u64,
+    // Only used to match old sessions.state.json files on import.
+    #[serde(rename = "revision", skip_serializing)]
+    legacy_revision: Option<u64>,
     entries: Vec<PersistedEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recent: Vec<u64>,
@@ -191,7 +193,7 @@ struct PersistedSessions {
 /// Persisted session tree state loaded from `config/sessions.json`.
 #[derive(Default)]
 pub struct LoadedSessions {
-    pub revision: u64,
+    pub fingerprint: Option<u64>,
     pub entries: Vec<SessionEntry>,
     pub recent: Vec<u64>,
 }
@@ -260,7 +262,6 @@ pub struct SessionTree {
 pub struct ProfileWrite {
     _lock: ProfileLock,
     path: std::path::PathBuf,
-    revision: u64,
 }
 
 struct ProfileLock(std::fs::File);
@@ -295,12 +296,20 @@ fn lock_profiles(path: &Path) -> std::io::Result<ProfileLock> {
     Ok(ProfileLock(file))
 }
 
+// In-memory change detection only. Never written to the profile.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hash = DefaultHasher::new();
+    hash.write(bytes);
+    hash.finish()
+}
+
 impl ProfileWrite {
-    /// 仅在后台调用，短暂等待同一配置的元数据写入。版本冲突直接返回。
-    pub fn begin(path: &Path, revision: u64) -> std::io::Result<Self> {
+    /// 仅在后台调用，短暂等待同一配置的元数据写入。文件内容冲突直接返回。
+    pub fn begin(path: &Path, expected: Option<u64>) -> std::io::Result<Self> {
         let start = std::time::Instant::now();
         loop {
-            match Self::at(path, revision) {
+            match Self::at(path, expected) {
                 Ok(guard) => return Ok(guard),
                 Err(error)
                     if error.kind() == std::io::ErrorKind::WouldBlock
@@ -313,14 +322,14 @@ impl ProfileWrite {
         }
     }
 
-    fn at(path: &Path, revision: u64) -> std::io::Result<Self> {
+    fn at(path: &Path, expected: Option<u64>) -> std::io::Result<Self> {
         let lock = lock_profiles(path)?;
-        let previous: PersistedSessions = match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PersistedSessions::default(),
+        let current = match std::fs::read(path) {
+            Ok(bytes) => Some(fingerprint(&bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        if previous.revision != revision {
+        if current != expected {
             return Err(std::io::Error::other(
                 "会话已被其他实例修改，请重新加载后再试",
             ));
@@ -328,25 +337,19 @@ impl ProfileWrite {
         Ok(Self {
             _lock: lock,
             path: path.to_owned(),
-            revision,
         })
     }
 
-    pub fn commit(&mut self, entries: &[SessionEntry], recent: &[u64]) -> std::io::Result<u64> {
-        let revision = self
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| std::io::Error::other("session revision overflow"))?;
+    pub fn commit(self, entries: &[SessionEntry], recent: &[u64]) -> std::io::Result<u64> {
         let stored = PersistedSessions {
-            revision,
+            legacy_revision: None,
             entries: entries.iter().map(PersistedEntry::from).collect(),
             recent: recent.to_vec(),
         };
         let mut bytes = serde_json::to_vec_pretty(&stored)?;
         bytes.push(b'\n');
         foundation::atomic_file::write(&self.path, &bytes)?;
-        self.revision = revision;
-        Ok(revision)
+        Ok(fingerprint(&bytes))
     }
 }
 
@@ -557,11 +560,13 @@ impl SessionTree {
         match serde_json::from_str::<PersistedSessions>(&text) {
             Ok(stored) => {
                 let mut loaded = LoadedSessions {
-                    revision: stored.revision,
+                    fingerprint: Some(fingerprint(text.as_bytes())),
                     entries: stored.entries.into_iter().map(Into::into).collect(),
                     recent: stored.recent,
                 };
-                crate::state::restore_legacy(path, &mut loaded);
+                if let Some(legacy) = stored.legacy_revision {
+                    crate::state::restore_legacy(path, legacy, &mut loaded);
+                }
                 loaded
             }
             Err(error) => {
@@ -600,7 +605,7 @@ impl SessionTree {
 
     pub fn persist_to_path(
         path: &Path,
-        expected: u64,
+        expected: Option<u64>,
         entries: &[SessionEntry],
         recent: &[u64],
     ) -> std::io::Result<u64> {
@@ -711,7 +716,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join("sessions.json");
         let mut tree = SessionTree::new(vec![]);
-        let mut write = super::ProfileWrite::begin(&profile, 0).unwrap();
+        let write = super::ProfileWrite::begin(&profile, None).unwrap();
         tree.save_record(
             &profile,
             ssh(),
@@ -720,7 +725,6 @@ mod tests {
         )
         .unwrap();
         write.commit(tree.entries(), &[1]).unwrap();
-        drop(write);
         let key = dir.path().join("vault.key");
         assert_eq!(std::fs::metadata(&key).unwrap().len(), 32);
         let other = tempfile::tempdir().unwrap();
@@ -838,7 +842,7 @@ mod tests {
         tree.encrypt_at(&mut record, password, &key).unwrap();
         assert_ne!(first, serde_json::to_string(&record.password).unwrap());
         let entries = [SessionEntry::Session(record)];
-        SessionTree::persist_to_path(&path, 0, &entries, &[]).unwrap();
+        SessionTree::persist_to_path(&path, None, &entries, &[]).unwrap();
         let json = std::fs::read_to_string(&path).unwrap();
         let stored: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(stored["entries"][0]["password"].is_string());
@@ -980,21 +984,21 @@ mod tests {
             SessionTree::persist_to_path(&path, rev, &[SessionEntry::Session(record.clone())], &[])
         };
         let load = || SessionTree::new(SessionTree::load_from_path(&path).entries);
-        let rev = save(0, &record).unwrap();
+        let rev = save(None, &record).unwrap();
         load().encrypt_at(&mut record, "replacement", &key).unwrap();
-        assert!(save(0, &record).is_err());
+        assert!(save(None, &record).is_err());
         let cipher = crate::vault::cipher(&key, false).unwrap();
         assert_eq!(
             &**load().record_by_id(7).unwrap().decrypt(&cipher).unwrap(),
             b"original"
         );
-        let rev = save(rev, &record).unwrap();
+        let rev = save(Some(rev), &record).unwrap();
         assert_eq!(
             &**load().record_by_id(7).unwrap().decrypt(&cipher).unwrap(),
             b"replacement"
         );
         record.password = None;
-        save(rev, &record).unwrap();
+        save(Some(rev), &record).unwrap();
         assert!(load().record_by_id(7).unwrap().password.is_none());
         assert!(
             !std::fs::read_to_string(path)
@@ -1020,14 +1024,14 @@ mod tests {
     fn competing_process_cannot_block_or_overwrite_a_profile_edit() {
         const KEY: &str = "ALACRTERM_TEST_COMPETING_PROFILE";
         if let Some(path) = std::env::var_os(KEY) {
-            let err =
-                SessionTree::persist_to_path(std::path::Path::new(&path), 0, &[], &[]).unwrap_err();
+            let err = SessionTree::persist_to_path(std::path::Path::new(&path), None, &[], &[])
+                .unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
             return;
         }
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("sessions.json");
-        let mut guard = super::ProfileWrite::at(&path, 0).unwrap();
+        let guard = super::ProfileWrite::at(&path, None).unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -1050,9 +1054,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(!path.exists());
-        assert_eq!(guard.commit(&[], &[]).unwrap(), 1);
-        drop(guard);
-        assert!(SessionTree::persist_to_path(&path, 0, &[], &[]).is_err());
+        guard.commit(&[], &[]).unwrap();
+        assert!(SessionTree::persist_to_path(&path, None, &[], &[]).is_err());
     }
 
     #[test]
@@ -1195,11 +1198,12 @@ mod tests {
         assert!(legacy.recent.is_empty());
 
         let stored = super::PersistedSessions {
-            revision: 1,
+            legacy_revision: Some(1),
             entries: Vec::new(),
             recent: vec![5, 2],
         };
         let json = serde_json::to_string(&stored).unwrap();
+        assert!(!json.contains("revision"));
         let restored: super::PersistedSessions = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.recent, vec![5, 2]);
     }

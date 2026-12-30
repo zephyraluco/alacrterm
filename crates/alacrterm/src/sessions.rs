@@ -31,7 +31,7 @@ impl Target {
 pub(crate) struct SessionsState {
     path: std::path::PathBuf,
     tree: SessionTree,
-    revision: u64,
+    fingerprint: Option<u64>,
     pending_commit: Option<Task<()>>,
     recent: Vec<u64>,
     metadata_save: Option<Task<()>>,
@@ -60,7 +60,7 @@ impl SessionsState {
         Self {
             path,
             tree,
-            revision: loaded.revision,
+            fingerprint: loaded.fingerprint,
             pending_commit: None,
             recent,
             metadata_save: None,
@@ -81,11 +81,11 @@ impl SessionsState {
             if let Some(previous) = previous {
                 previous.await;
             }
-            let Ok((mut tree, revision, system_revision, original_recent)) =
+            let Ok((mut tree, expected, system_revision, original_recent)) =
                 this.update(cx, |s, _| {
                     (
                         s.tree.clone(),
-                        s.revision,
+                        s.fingerprint,
                         s.system_revision,
                         s.recent.clone(),
                     )
@@ -96,17 +96,17 @@ impl SessionsState {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut write = ProfileWrite::begin(&path, revision)?;
+                    let write = ProfileWrite::begin(&path, expected)?;
                     edit(&mut tree, &path)?;
                     let mut recent = original_recent.clone();
                     recent.retain(|id| tree.record_by_id(*id).is_some());
-                    let version = write.commit(tree.entries(), &recent)?;
-                    Ok::<_, anyhow::Error>((tree, version, original_recent, recent))
+                    let saved_hash = write.commit(tree.entries(), &recent)?;
+                    Ok::<_, anyhow::Error>((tree, saved_hash, original_recent, recent))
                 })
                 .await;
             let saved = this
                 .update(cx, |state, cx| {
-                    let (mut tree, version, original_recent, saved_recent) = match result {
+                    let (mut tree, saved_hash, original_recent, saved_recent) = match result {
                         Ok(saved) => saved,
                         Err(error) => {
                             crate::app_config::report_error(format!("保存会话失败：{error:#}"), cx);
@@ -118,7 +118,7 @@ impl SessionsState {
                         tree.merge_systems(&state.tree);
                     }
                     state.tree = tree;
-                    state.revision = version;
+                    state.fingerprint = Some(saved_hash);
                     let recent_changed = if state.recent == original_recent {
                         state.recent = saved_recent;
                         false
@@ -213,7 +213,7 @@ impl SessionsState {
         if self.metadata_save.take().is_some()
             && let Err(error) = SessionTree::persist_to_path(
                 &self.path,
-                self.revision,
+                self.fingerprint,
                 self.tree.entries(),
                 &self.recent,
             )
@@ -452,7 +452,8 @@ mod menu_tests {
         use gpui::AppContext as _;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.json");
-        SessionTree::persist_to_path(&path, 0, &[record(1, "one"), record(2, "two")], &[]).unwrap();
+        SessionTree::persist_to_path(&path, None, &[record(1, "one"), record(2, "two")], &[])
+            .unwrap();
         let state = cx.new(|cx| {
             cx.on_release(|s: &mut SessionsState, _| s.flush_metadata())
                 .detach();
@@ -464,12 +465,11 @@ mod menu_tests {
             s.set_session_system(1, "example.invalid", 22, "ubuntu", cx);
         });
         cx.run_until_parked();
-        assert_eq!(SessionTree::load_from_path(&path).revision, 1);
+        assert!(SessionTree::load_from_path(&path).recent.is_empty());
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(250));
         cx.run_until_parked();
         let loaded = SessionsState::load(path.clone());
-        assert_eq!(loaded.revision, 2);
         assert_eq!(loaded.recent, [2, 1]);
         assert_eq!(
             loaded.tree.record_by_id(1).unwrap().system.as_deref(),
@@ -492,7 +492,7 @@ mod menu_tests {
             record(2, "move"),
             SessionEntry::Folder(SessionFolder::new(3, "group".into())),
         ];
-        SessionTree::persist_to_path(&path, 0, &entries, &[1, 2]).unwrap();
+        SessionTree::persist_to_path(&path, None, &entries, &[1, 2]).unwrap();
         let state = cx.new(|_| SessionsState::load(path.clone()));
         state.update(cx, |s, cx| {
             s.remove_entry(&[0], cx);
@@ -501,14 +501,13 @@ mod menu_tests {
         });
         cx.run_until_parked();
         let loaded = SessionTree::load_from_path(&path);
-        assert_eq!(loaded.revision, 4);
         assert_eq!(loaded.recent, vec![2]);
         let tree = SessionTree::new(loaded.entries);
         assert_eq!(tree.path_by_id(2), Some(vec![0, 0]));
         assert_eq!(tree.path_by_id(4), Some(vec![0, 1]));
         assert!(!path.with_extension("state.json").exists());
         state.read_with(cx, |s, _| {
-            assert_eq!(s.revision, 4);
+            assert_eq!(s.fingerprint, loaded.fingerprint);
             assert!(s.metadata_save.is_none());
             assert!(Target::Entry(1).resolve(&s.tree).is_err());
         });
@@ -519,7 +518,7 @@ mod menu_tests {
         let mut state = SessionsState {
             path: Default::default(),
             tree: SessionTree::new(vec![record(1, "A"), record(2, "B")]),
-            revision: 0,
+            fingerprint: None,
             pending_commit: None,
             recent: vec![],
             metadata_save: None,
@@ -528,7 +527,6 @@ mod menu_tests {
         let params = ssh::SshParams::new("example.invalid", 22, "test");
         let snapshot = state.login_candidate(1, &params).unwrap();
         state.tree.remove(&[1]);
-        state.revision += 1;
         let mut current = snapshot.clone();
         current.name = "renamed".into();
         state
@@ -565,7 +563,7 @@ mod menu_tests {
         let mut state = SessionsState {
             path: Default::default(),
             tree: SessionTree::new(vec![SessionEntry::Folder(folder), record(3, "Root")]),
-            revision: 0,
+            fingerprint: None,
             pending_commit: None,
             recent: vec![],
             metadata_save: None,
