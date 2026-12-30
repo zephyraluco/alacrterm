@@ -70,17 +70,13 @@ pub struct AuthPrompt {
     pub host: String,
     pub port: u16,
     pub kind: AuthPromptKind,
-    responses: Arc<AuthResponseSlot>,
+    responses: Arc<Mutex<Option<oneshot::Sender<Submission>>>>,
     prefill: Option<SecretString>,
 }
 
 pub(super) struct Submission {
     pub values: Vec<String>,
     pub save: Option<Confirmation>,
-}
-
-struct AuthResponseSlot {
-    sender: Mutex<Option<oneshot::Sender<Submission>>>,
 }
 
 impl AuthPromptKind {
@@ -121,26 +117,6 @@ impl AuthPrompt {
         rx
     }
 
-    fn new(
-        user: String,
-        host: String,
-        port: u16,
-        kind: AuthPromptKind,
-    ) -> (Self, oneshot::Receiver<Submission>) {
-        let (sender, receiver) = oneshot::channel();
-        let prompt = Self {
-            user,
-            host,
-            port,
-            kind,
-            prefill: None,
-            responses: Arc::new(AuthResponseSlot {
-                sender: Mutex::new(Some(sender)),
-            }),
-        };
-        (prompt, receiver)
-    }
-
     /// 回答本次认证请求。只有第一次调用生效。
     pub fn respond(&self, response: AuthPromptResponse) {
         self.finish(match response {
@@ -152,7 +128,6 @@ impl AuthPrompt {
     fn finish(&self, answer: Option<Submission>) {
         let sender = self
             .responses
-            .sender
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
@@ -197,10 +172,15 @@ pub(super) async fn ask_auth_prompt(
         AuthPromptKind::KeyPassphrase { .. } => "私钥解锁",
         AuthPromptKind::KeyboardInteractive { .. } => "交互式认证",
     };
-    let (mut prompt, receiver) =
-        AuthPrompt::new(params.user.clone(), params.host.clone(), params.port, kind);
-    prompt.prefill = prefill.cloned();
-    events.auth_prompt(prompt);
+    let (sender, receiver) = oneshot::channel();
+    events.auth_prompt(AuthPrompt {
+        user: params.user.clone(),
+        host: params.host.clone(),
+        port: params.port,
+        kind,
+        prefill: prefill.cloned(),
+        responses: Arc::new(Mutex::new(Some(sender))),
+    });
 
     match tokio::time::timeout(AUTH_PROMPT_TIMEOUT, receiver).await {
         Ok(Err(_)) => Err(SshError::Auth {

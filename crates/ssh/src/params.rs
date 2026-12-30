@@ -1,6 +1,6 @@
 //! 连接参数:连哪儿、以谁的身份、怎么认证、主机密钥怎么验。
 
-use std::fmt;
+use foundation::secret::LoginPassword;
 use std::path::PathBuf;
 
 /// 申请 PTY 时上报的终端类型(`TERM` 的值)。
@@ -18,8 +18,9 @@ pub struct SshParams {
     pub port: u16,
     /// 登录用户名。
     pub user: String,
-    /// 认证方式(见 [`SshAuth`])。
-    pub auth: SshAuth,
+    pub password: LoginPassword,
+    /// 未保存密码时是否允许手动输入。后台连接始终禁止弹窗。
+    pub prompt_password: bool,
     /// 主机密钥校验策略(见 [`HostKeyPolicy`])。
     pub host_key: HostKeyPolicy,
     /// 申请 PTY 时上报的终端类型,默认 [`DEFAULT_TERM`]。
@@ -37,7 +38,8 @@ impl SshParams {
             host: host.into(),
             port,
             user: user.into(),
-            auth: SshAuth::default(),
+            password: LoginPassword::Absent,
+            prompt_password: false,
             host_key: HostKeyPolicy::default(),
             term: DEFAULT_TERM.to_string(),
             key_files: Vec::new(),
@@ -52,7 +54,7 @@ impl SshParams {
 
     /// 设置登录密码，仅显式指定的私钥先于此密码尝试。
     pub fn with_password(mut self, password: impl Into<foundation::secret::SecretString>) -> Self {
-        self.auth = SshAuth::Password(password.into());
+        self.password = LoginPassword::Saved(password.into());
         self
     }
 
@@ -63,32 +65,6 @@ impl SshParams {
             self.key_files.push(path);
         }
         self
-    }
-}
-
-/// 指定私钥优先于保存的密码。没有指定凭据时才尝试 SSH Agent。
-#[derive(Clone, Default)]
-pub enum SshAuth {
-    /// 只用 ssh-agent 与私钥文件(免密)。
-    #[default]
-    KeysOnly,
-    /// 交互终端没有保存的密码时，可按服务端声明的认证方式请求一次输入。
-    PromptPassword,
-    /// 没有指定私钥或指定私钥失败时尝试一次。
-    Password(foundation::secret::SecretString),
-    /// 已配置密码不可用，仅手动认证，不使用 Agent。
-    ManualPassword,
-}
-
-/// 手写 [`Debug`]:密码绝不能进日志。
-impl fmt::Debug for SshAuth {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::PromptPassword => f.write_str("PromptPassword"),
-            Self::ManualPassword => f.write_str("ManualPassword"),
-            Self::KeysOnly => f.write_str("KeysOnly"),
-            Self::Password(_) => f.write_str("Password(<隐藏>)"),
-        }
     }
 }
 

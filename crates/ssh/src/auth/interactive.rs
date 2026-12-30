@@ -1,17 +1,18 @@
 use super::*;
 use russh::client::KeyboardInteractiveAuthResponse;
+
 /// `keyboard-interactive` 最多交互轮数（防止异常服务端无限循环）。
 const MAX_KBD_INTERACTIVE_ROUNDS: usize = 16;
 
 /// RFC 4256 `keyboard-interactive` 认证（PAM / 堡垒机 / 2FA OTP）。
-pub(super) async fn try_keyboard_interactive(
+pub(super) async fn keyboard(
     handle: &mut client::Handle<ClientHandler>,
     params: &SshParams,
     events: &EventSink,
-    state: &mut AuthState,
-    prefill: Option<&SecretString>,
-    prompted: &mut bool,
+    state: &mut AuthState<'_>,
 ) -> Result<bool, SshError> {
+    let mut prompted = false;
+    let prefill = state.saved;
     let mut response = handle
         .authenticate_keyboard_interactive_start(&params.user, None)
         .await?;
@@ -25,8 +26,13 @@ pub(super) async fn try_keyboard_interactive(
             } => {
                 state.allowed = remaining_methods;
                 state.partial = partial_success;
-                if *prompted {
-                    state.reason = "交互式认证未通过".into();
+                if prompted && !partial_success {
+                    state.password_rejected("交互式认证未通过");
+                }
+                // 质询已被拒绝或已经提交密码，避免重复尝试。
+                if (prompted && !partial_success) || state.accepted.password.is_some() {
+                    state.saved = None;
+                    state.manual = false;
                 }
                 return Ok(false);
             }
@@ -60,12 +66,14 @@ pub(super) async fn try_keyboard_interactive(
                     instructions,
                     prompts: challenges,
                 };
-                let index = kind.password_index().filter(|_| state.pending.is_none());
-                let first = !*prompted;
+                let index = kind
+                    .password_index()
+                    .filter(|_| state.accepted.password.is_none());
+                let first = !prompted;
                 if first {
                     state.tried.push("keyboard-interactive".into());
                 }
-                *prompted = true;
+                prompted = true;
                 let mut values = if events.is_interactive() {
                     let answer =
                         ask_auth_prompt(params, kind, events, prefill.filter(|_| index.is_some()))
@@ -94,4 +102,35 @@ pub(super) async fn try_keyboard_interactive(
         tried: "keyboard-interactive".into(),
         reason: "交互式认证轮数过多，已终止".into(),
     })
+}
+pub(super) async fn password(
+    handle: &mut client::Handle<ClientHandler>,
+    params: &SshParams,
+    events: &EventSink,
+    state: &mut AuthState<'_>,
+    saved: Option<&SecretString>,
+) -> Result<bool, SshError> {
+    state.tried.push("密码".into());
+    let secret = if let Some(p) = saved {
+        p.expose().to_owned()
+    } else {
+        let answer = ask_auth_prompt(params, AuthPromptKind::Password, events, None).await?;
+        state
+            .answers(answer, Some(0))
+            .pop()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| SshError::Auth {
+                tried: "密码".into(),
+                reason: "未输入密码".into(),
+            })?
+    };
+    events.status("正在用密码认证 …");
+
+    let done = state.record(handle.authenticate_password(&params.user, secret).await?);
+
+    if !done && !state.partial {
+        state.password_rejected("服务端拒绝了密码");
+        state.keyboard &= events.is_interactive();
+    }
+    Ok(done)
 }

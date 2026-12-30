@@ -12,7 +12,7 @@
 use std::time::Duration;
 
 use remote_files::SshFs;
-use ssh::{SshAuth, SshParams};
+use ssh::{LoginPassword, SshParams};
 
 /// 从环境变量取参数;缺任何一项就跳过(返回 `None`)。
 ///
@@ -27,7 +27,7 @@ fn params() -> Option<SshParams> {
         .unwrap_or(22);
 
     let mut params = SshParams::new(host, port, user);
-    params.auth = SshAuth::Password(password.into());
+    params.password = LoginPassword::Saved(password.into());
     // 首次连接按 TOFU 记进**默认的** known_hosts(与 `ssh` 同一份,语义也相同)。
     params.host_key = ssh::HostKeyPolicy::AcceptNew;
     Some(params)

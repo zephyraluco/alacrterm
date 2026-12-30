@@ -23,7 +23,7 @@
 //! ## 认证
 //!
 //! 按顺序尝试显式指定的私钥和已保存的密码。两者都未配置时，尝试 ssh-agent。
-//! 交互终端支持服务端质询，使用 [`SshAuth::PromptPassword`] 时还可按需手动输入登录密码。
+//! 交互终端支持服务端质询，启用 [`SshParams::prompt_password`] 时还可按需手动输入登录密码。
 //!
 //! ## 主机密钥
 //!
@@ -71,6 +71,7 @@ pub use auth::{
     KeyboardInteractiveChallenge,
 };
 pub use error::SshError;
+pub use foundation::secret::LoginPassword;
 pub use host_key::{HOST_KEY_TIMEOUT, HostKeyDecision, HostKeyPrompt};
-pub use params::{DEFAULT_TERM, HostKeyPolicy, SshAuth, SshParams, SshSize};
+pub use params::{DEFAULT_TERM, HostKeyPolicy, SshParams, SshSize};
 pub use session::{SshEvent, SshExec, SshExecChannel, SshOutput, SshSession};

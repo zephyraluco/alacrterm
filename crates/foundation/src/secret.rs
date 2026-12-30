@@ -2,6 +2,14 @@
 use std::{fmt, sync::Arc};
 use zeroize::Zeroizing;
 
+#[derive(Clone, Debug)]
+pub enum LoginPassword {
+    Absent,
+    Saved(SecretString),
+    /// 配置过密码但无法解密，不能按未配置凭据自动选择身份。
+    Unavailable,
+}
+
 #[derive(Clone)]
 pub struct SecretString(Arc<Zeroizing<String>>);
 

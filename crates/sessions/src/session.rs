@@ -2,6 +2,7 @@
 use std::fmt;
 use std::path::Path;
 
+pub use foundation::secret::LoginPassword;
 use foundation::shell::Shell;
 use serde::{Deserialize, Serialize};
 
@@ -15,15 +16,8 @@ pub struct SessionRequest {
     pub target: SessionTarget,
 }
 
-#[derive(Clone, Debug)]
-pub enum LoginPassword {
-    Absent,
-    Saved(foundation::secret::SecretString),
-    Unavailable,
-}
-
 /// Saved launch intent without terminal, GUI, or transport dependencies.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum SessionTarget {
     Local(Shell),
     Ssh {
@@ -33,28 +27,6 @@ pub enum SessionTarget {
         password: LoginPassword,
         key_file: Option<String>,
     },
-}
-
-impl fmt::Debug for SessionTarget {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Local(shell) => f.debug_tuple("Local").field(shell).finish(),
-            Self::Ssh {
-                host,
-                port,
-                user,
-                password,
-                key_file,
-            } => f
-                .debug_struct("Ssh")
-                .field("host", host)
-                .field("port", port)
-                .field("user", user)
-                .field("password", password)
-                .field("key_file", key_file)
-                .finish(),
-        }
-    }
 }
 
 /// 条目路径:顶层开始的下标链(`[]` = 顶层)。
