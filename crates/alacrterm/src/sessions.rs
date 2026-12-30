@@ -1,12 +1,9 @@
 //! 已保存会话记录的状态管理，入口 [`SessionsState`]，记录持久化到 `config/sessions.json`。
 
-use sessions::session::{PasswordChange, SaveTarget};
-
 use gpui::{Context, SharedString, Task, Window};
 
-use sessions::session::{SessionEntry, SessionTree};
+use sessions::session::{PasswordChange, ProfileWrite, SaveTarget, SessionEntry, SessionTree};
 pub(crate) use sessions::session::{SessionPath, SessionRecord};
-use sessions::{StateWriter, session::ProfileWrite};
 
 use views::sessions::SessionSummary;
 
@@ -37,14 +34,17 @@ pub(crate) struct SessionsState {
     revision: u64,
     pending_commit: Option<Task<()>>,
     recent: Vec<u64>,
-    metadata_pending: bool,
-    writer: StateWriter,
+    metadata_save: Option<Task<()>>,
     system_revision: u64,
 }
 
 impl SessionsState {
     pub(crate) fn new() -> Self {
-        Self::load(settings::sessions_config_path())
+        let state = Self::load(settings::sessions_config_path());
+        if let Err(error) = state.tree.import_legacy_key(&state.path) {
+            eprintln!("[sessions] 导入旧密钥失败：{error:#}");
+        }
+        state
     }
 
     fn load(path: std::path::PathBuf) -> Self {
@@ -63,8 +63,7 @@ impl SessionsState {
             revision: loaded.revision,
             pending_commit: None,
             recent,
-            metadata_pending: false,
-            writer: Default::default(),
+            metadata_save: None,
             system_revision: 0,
         }
     }
@@ -73,7 +72,7 @@ impl SessionsState {
     fn commit(
         &mut self,
         cx: &mut Context<Self>,
-        edit: impl FnOnce(&mut SessionTree) -> anyhow::Result<()> + Send + 'static,
+        edit: impl FnOnce(&mut SessionTree, &std::path::Path) -> anyhow::Result<()> + Send + 'static,
     ) -> Task<bool> {
         let path = self.path.clone();
         let previous = self.pending_commit.take();
@@ -98,7 +97,7 @@ impl SessionsState {
                 .background_executor()
                 .spawn(async move {
                     let mut write = ProfileWrite::begin(&path, revision)?;
-                    edit(&mut tree)?;
+                    edit(&mut tree, &path)?;
                     let mut recent = original_recent.clone();
                     recent.retain(|id| tree.record_by_id(*id).is_some());
                     let version = write.commit(tree.entries(), &recent)?;
@@ -127,10 +126,9 @@ impl SessionsState {
                         state.prune_recent();
                         state.recent != saved_recent
                     };
+                    state.metadata_save = None;
                     if changed || recent_changed {
                         state.schedule_metadata_save(cx);
-                    } else {
-                        state.metadata_pending = false;
                     }
                     cx.notify();
                     true
@@ -157,9 +155,14 @@ impl SessionsState {
         change: PasswordChange,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
-        self.commit(cx, move |tree| match &expected {
-            Some(original) => tree.save_record(record, SaveTarget::Edit(original), change),
-            None => tree.save_record(record, SaveTarget::New(&folder.resolve(tree)?), change),
+        self.commit(cx, move |tree, profile| match &expected {
+            Some(original) => tree.save_record(profile, record, SaveTarget::Edit(original), change),
+            None => tree.save_record(
+                profile,
+                record,
+                SaveTarget::New(&folder.resolve(tree)?),
+                change,
+            ),
         })
     }
 
@@ -179,7 +182,7 @@ impl SessionsState {
         )
     }
 
-    /// 记录最近打开的会话 ID，并持久化到 `config/sessions.state.json`。
+    /// 记录最近打开的会话 ID，并持久化到 `config/sessions.json`。
     pub(crate) fn record_opened(&mut self, id: u64, cx: &mut Context<Self>) {
         if !self.record_recent(id) {
             return;
@@ -189,23 +192,33 @@ impl SessionsState {
     }
 
     fn schedule_metadata_save(&mut self, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.metadata_pending, true) {
+        if self.metadata_save.is_some() {
             return;
         }
-        // A fixed deadline prevents continuous activity from postponing the save.
-        cx.spawn(async move |state, cx| {
+        self.metadata_save = Some(cx.spawn(async move |state, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(250))
                 .await;
-            let _ = state.update(cx, |state, _| state.flush_metadata());
-        })
-        .detach();
+            let Ok(save) = state.update(cx, |s, cx| s.commit(cx, |_, _| Ok(()))) else {
+                return;
+            };
+            if !save.await {
+                let _ = state.update(cx, |s, _| s.metadata_save = None);
+            }
+        }));
     }
 
+    /// 实体释放后无法再调度 GPUI 任务，直接保存尚未落盘的元数据。
     pub(crate) fn flush_metadata(&mut self) {
-        if std::mem::take(&mut self.metadata_pending) {
-            self.writer
-                .enqueue(&self.path, self.revision, self.tree.entries(), &self.recent);
+        if self.metadata_save.take().is_some()
+            && let Err(error) = SessionTree::persist_to_path(
+                &self.path,
+                self.revision,
+                self.tree.entries(),
+                &self.recent,
+            )
+        {
+            eprintln!("[sessions] 保存会话状态失败：{error}");
         }
     }
 
@@ -246,8 +259,13 @@ impl SessionsState {
         } else {
             PasswordChange::Set(password.into())
         };
-        self.commit(cx, move |tree| {
-            tree.save_record(expected.clone(), SaveTarget::Edit(&expected), change)
+        self.commit(cx, move |tree, profile| {
+            tree.save_record(
+                profile,
+                expected.clone(),
+                SaveTarget::Edit(&expected),
+                change,
+            )
         })
         .detach();
     }
@@ -301,7 +319,7 @@ impl SessionsState {
         parent: Target,
         cx: &mut Context<Self>,
     ) {
-        self.commit(cx, move |tree| {
+        self.commit(cx, move |tree, _| {
             let path = parent.resolve(tree)?;
             anyhow::ensure!(tree.add_folder(name.to_string(), &path), "会话目录已变更");
             Ok(())
@@ -313,7 +331,7 @@ impl SessionsState {
         let Some(target) = self.target(path) else {
             return;
         };
-        self.commit(cx, move |tree| {
+        self.commit(cx, move |tree, _| {
             let path = target.resolve(tree)?;
             anyhow::ensure!(tree.remove(&path).is_some(), "条目不存在");
             Ok(())
@@ -325,7 +343,7 @@ impl SessionsState {
         let (Some(source), Some(target)) = (self.target(from), self.target(into)) else {
             return;
         };
-        self.commit(cx, move |tree| {
+        self.commit(cx, move |tree, _| {
             let from = source.resolve(tree)?;
             let into = target.resolve(tree)?;
             anyhow::ensure!(
@@ -364,11 +382,12 @@ impl crate::AppRoot {
             return;
         }
 
+        let profile = self.sessions.read(cx).path.clone();
         cx.spawn_in(window, async move |root, cx| {
             let (record, result) = cx
                 .background_executor()
                 .spawn(async move {
-                    let result = record.request();
+                    let result = record.request(&profile);
                     (record, result)
                 })
                 .await;
@@ -427,6 +446,43 @@ mod menu_tests {
     }
 
     #[gpui::test]
+    fn metadata_is_coalesced_into_the_profile_and_flushed_on_release(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        SessionTree::persist_to_path(&path, 0, &[record(1, "one"), record(2, "two")], &[]).unwrap();
+        let state = cx.new(|cx| {
+            cx.on_release(|s: &mut SessionsState, _| s.flush_metadata())
+                .detach();
+            SessionsState::load(path.clone())
+        });
+        state.update(cx, |s, cx| {
+            s.record_opened(1, cx);
+            s.record_opened(2, cx);
+            s.set_session_system(1, "example.invalid", 22, "ubuntu", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(SessionTree::load_from_path(&path).revision, 1);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        cx.run_until_parked();
+        let loaded = SessionsState::load(path.clone());
+        assert_eq!(loaded.revision, 2);
+        assert_eq!(loaded.recent, [2, 1]);
+        assert_eq!(
+            loaded.tree.record_by_id(1).unwrap().system.as_deref(),
+            Some("ubuntu")
+        );
+        state.update(cx, |s, cx| s.record_opened(1, cx));
+        drop(state);
+        cx.update(|_| {});
+        assert_eq!(SessionTree::load_from_path(&path).recent, [1, 2]);
+        assert!(!path.with_extension("state.json").exists());
+    }
+
+    #[gpui::test]
     fn queued_edits_resolve_shifted_paths_and_publish_once_per_edit(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext as _;
         let dir = tempfile::tempdir().unwrap();
@@ -453,7 +509,7 @@ mod menu_tests {
         assert!(!path.with_extension("state.json").exists());
         state.read_with(cx, |s, _| {
             assert_eq!(s.revision, 4);
-            assert!(!s.metadata_pending);
+            assert!(s.metadata_save.is_none());
             assert!(Target::Entry(1).resolve(&s.tree).is_err());
         });
     }
@@ -466,8 +522,7 @@ mod menu_tests {
             revision: 0,
             pending_commit: None,
             recent: vec![],
-            metadata_pending: false,
-            writer: Default::default(),
+            metadata_save: None,
             system_revision: 0,
         };
         let params = ssh::SshParams::new("example.invalid", 22, "test");
@@ -479,6 +534,7 @@ mod menu_tests {
         state
             .tree
             .save_record(
+                &state.path,
                 current.clone(),
                 SaveTarget::Edit(&snapshot),
                 PasswordChange::Keep,
@@ -489,7 +545,12 @@ mod menu_tests {
         current.host = "different.invalid".into();
         state
             .tree
-            .save_record(current, SaveTarget::Edit(&renamed), PasswordChange::Keep)
+            .save_record(
+                &state.path,
+                current,
+                SaveTarget::Edit(&renamed),
+                PasswordChange::Keep,
+            )
             .unwrap();
         assert!(state.current_connection(&snapshot).is_none());
         assert!(state.login_candidate(1, &params).is_none());
@@ -507,8 +568,7 @@ mod menu_tests {
             revision: 0,
             pending_commit: None,
             recent: vec![],
-            metadata_pending: false,
-            writer: Default::default(),
+            metadata_save: None,
             system_revision: 0,
         };
         assert_eq!(

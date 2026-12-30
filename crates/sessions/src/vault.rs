@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 use zeroize::Zeroizing;
 
@@ -23,14 +23,27 @@ const TAG_LEN: usize = 16;
 #[serde(transparent)]
 pub struct EncryptedPassword(String);
 
-pub(crate) fn key_path() -> Result<PathBuf> {
-    let base = dirs::data_local_dir().context("无法定位本地数据目录")?;
-    let app = if cfg!(debug_assertions) {
-        "alacrterm-dev-keys"
-    } else {
-        "alacrterm-keys"
-    };
-    Ok(base.join(app).join("vault.key"))
+pub(crate) fn key_path(profile: &Path) -> std::path::PathBuf {
+    profile.with_file_name("vault.key")
+}
+
+// Only import an old key that actually belongs to this profile. Never overwrite either file.
+pub(crate) fn import_key(
+    profile: &Path,
+    entries: &[crate::session::SessionEntry],
+    legacy: &Path,
+) -> Result<()> {
+    let target = key_path(profile);
+    if target.try_exists()? || !legacy.try_exists()? {
+        return Ok(());
+    }
+    let key = read_key(legacy)?;
+    let cipher = XChaCha20Poly1305::new((&*key).into());
+    if crate::session::records(entries).any(|r| r.password.is_some() && r.decrypt(&cipher).is_ok())
+    {
+        publish_key(&target, &key)?;
+    }
+    Ok(())
 }
 
 fn read_key(path: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
@@ -49,6 +62,13 @@ fn read_key(path: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
     }
     let mut file = options.open(path)?;
     let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("vault.key 不能是重解析点"));
+        }
+    }
     if !meta.is_file() || meta.len() != 32 {
         return Err(io::Error::other("无效的 vault.key"));
     }
@@ -65,6 +85,12 @@ fn read_key(path: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
 }
 
 fn create_key(path: &Path) -> Result<()> {
+    let mut key = Zeroizing::new([0; 32]);
+    getrandom::fill(&mut *key)?;
+    publish_key(path, &key)
+}
+
+fn publish_key(path: &Path, key: &[u8; 32]) -> Result<()> {
     let dir = path.parent().context("无效密钥目录")?;
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -74,10 +100,8 @@ fn create_key(path: &Path) -> Result<()> {
     }
     builder.recursive(true).create(dir)?;
     ensure!(fs::symlink_metadata(dir)?.is_dir(), "密钥目录无效");
-    let mut key = Zeroizing::new([0; 32]);
-    getrandom::fill(&mut *key)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(&*key)?;
+    tmp.write_all(key)?;
     tmp.as_file().sync_all()?;
     // Publish only a complete key. Another process may have created it first.
     match tmp.persist_noclobber(path) {

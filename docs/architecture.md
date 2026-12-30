@@ -140,9 +140,9 @@ SSH 先尝试指定的私钥，再尝试保存的密码。已保存密码无法�
 | macOS | `~/Library/Application Support/Alacrterm` |
 | Linux | `$XDG_CONFIG_HOME/alacrterm`，默认 `~/.config/alacrterm` |
 
-最近会话与系统图标按 250 毫秒合并，由后台串行写入 `sessions.state.json`，退出时等待最后一次写入。会话编辑和状态写入使用同一把跨进程文件锁，依据主文件版本拒绝过期写入。凭据变更前先校验版本，提交或回滚后再释放锁。同一实例按提交顺序处理结构变更，按稳定 ID 重新定位条目。结构变更原子写入 `sessions.json` 并递增版本号。主文件已包含最新最近记录和系统图标时，提交后跳过额外的状态写入。状态文件缺失、损坏或版本过期时使用主文件快照。旧版主文件默认版本为 0。
+会话、最近访问记录和系统图标统一保存在 `sessions.json`。最近访问与系统图标变更按 250 毫秒合并，复用会话编辑的后台队列、跨进程锁和原子写入。每次写入都会校验并递增版本。排队中的编辑按稳定 ID 定位目标。释放会话状态时尝试保存尚未写入的元数据。旧版 `sessions.state.json` 仅在版本匹配时读取，下次保存后主文件版本递增，旧状态自动失效。
 
-主要文件为 `settings.json`、`sessions.json`、可选 `keymap.json` 和独立的 `update.json`。`settings.json` 顶层保存应用偏好，`terminal` 子项保存终端参数。Debug 构建使用仓库根目录下被 Git 忽略的 `config/`，不与发布配置互相回退。按需创建配置目录。缺少 `settings.json` 时会将同目录的 `app.json` 与 `terminal.json` 合并迁移并保留未知字段，成功写入、校验后删除旧文件；已有有效的 `settings.json` 时仅以新文件为准，并清理残留旧文件。迁移解析失败时不创建新文件，也不覆盖原配置。应用使用统一配置快照与补丁入口：先校验并原子保存，再更新运行时主题和终端；保存失败保持原设置并提示。设置窗口和字号快捷键使用同一套 `Preference` 操作，只写入修改的键。补全开关按 `terminal.suggestions` 内的单个字段更新，保留未知字段和省略的默认值。字号、字重、行高和对比度范围由解析与控件共用。监听配置父目录以支持原子替换，防抖后在后台解析；无效外部修改保留最后有效配置，相同内容（包括自身保存、仅格式变化）不重复应用。
+主要文件为 `settings.json`、`sessions.json`、`vault.key`、可选 `keymap.json` 和独立的 `update.json`。`settings.json` 顶层保存应用偏好，`terminal` 子项保存终端参数。Debug 构建使用仓库根目录下被 Git 忽略的 `config/`，不与发布配置互相回退。按需创建配置目录。缺少 `settings.json` 时会将同目录的 `app.json` 与 `terminal.json` 合并迁移并保留未知字段，成功写入、校验后删除旧文件；已有有效的 `settings.json` 时仅以新文件为准，并清理残留旧文件。迁移解析失败时不创建新文件，也不覆盖原配置。应用使用统一配置快照与补丁入口：先校验并原子保存，再更新运行时主题和终端；保存失败保持原设置并提示。设置窗口和字号快捷键使用同一套 `Preference` 操作，只写入修改的键。补全开关按 `terminal.suggestions` 内的单个字段更新，保留未知字段和省略的默认值。字号、字重、行高和对比度范围由解析与控件共用。监听配置父目录以支持原子替换，防抖后在后台解析；无效外部修改保留最后有效配置，相同内容（包括自身保存、仅格式变化）不重复应用。
 
 `SettingsStore` 按字段合并，保留未知字段；损坏 JSON 不直接覆盖。配置与会话使用同目录临时文件和原子替换，保存错误返回调用方；终端数值配置集中校验。安装包不携带用户配置。
 
@@ -152,13 +152,11 @@ SSH 先尝试指定的私钥，再尝试保存的密码。已保存密码无法�
 
 首次保存密码时，应用生成 32 字节随机密钥。每次写入密码时，XChaCha20-Poly1305 使用新的 24 字节随机 nonce，将 nonce、密文和 16 字节认证标签依次拼接，统一编码为 Base64 字符串，写入 `sessions.json` 中对应会话的 `password` 字段。认证数据绑定格式版本、会话 ID、主机、端口和用户名。重命名和移动会话不需要解密。更换连接目标时，需要重新输入或明确清除已保存的密码。
 
-| 平台 | 发布版自动解锁密钥 |
-| --- | --- |
-| Windows | `%LOCALAPPDATA%\alacrterm-keys\vault.key` |
-| macOS | `~/Library/Application Support/alacrterm-keys/vault.key` |
-| Linux | `$XDG_DATA_HOME/alacrterm-keys/vault.key`，默认 `~/.local/share/alacrterm-keys/vault.key` |
+`vault.key` 与 `sessions.json` 位于同一目录。Debug 构建使用仓库中的 `config/`。发布版使用 Windows 的 `%APPDATA%\Alacrterm`、macOS 的 `~/Library/Application Support/Alacrterm` 或 Linux 的 `$XDG_CONFIG_HOME/alacrterm`（默认 `~/.config/alacrterm`）。Unix 密钥文件权限为 `0600`，Windows 继承配置目录权限。
 
-Debug 构建使用 `alacrterm-dev-keys`。Unix 密钥文件权限为 `0600`，Windows 继承用户本地数据目录权限。自动解锁无法防止同一账户的其他程序读取密码。请单独安全备份密钥。若密钥丢失，可恢复原密钥，或先在会话编辑器中清除所有旧密码后再重新保存。旧版系统凭据不会被读取、迁移或删除。
+首次加载已有加密记录时，如果同目录没有密钥，应用会尝试读取旧版独立数据目录中的密钥。只有能解密至少一条记录时才复制，保留原文件，已有的新密钥不会被覆盖。系统密钥链中的密码不会被读取、迁移或删除。
+
+复制这两个文件即可在另一台机器自动解锁。请保护整个目录及其备份，避免公开分享或同步到不受信任的位置。密钥丢失后，需恢复原密钥，或清除所有旧密码后重新保存。
 
 ### 资源
 
