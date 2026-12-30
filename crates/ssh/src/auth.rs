@@ -1,9 +1,5 @@
-//! 认证:按 OpenSSH 的习惯**依次尝试**,任一成功即停。
-//!
-//! 顺序 = 已解锁私钥缓存 → ssh-agent → 私钥文件（支持加密私钥口令弹窗）→ 密码 →
-//! `keyboard-interactive`（PAM / 堡垒机 / 2FA OTP）。
-//!
-//! 每一步失败都**继续往下试**，全部失败才报 [`SshError::Auth`]，并把「试过什么」带上。
+//! 会话指定的私钥先于保存的密码。只有两者都未指定时才自动发现密钥。
+//! 交互终端最后处理服务端质询与手动密码输入。
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -169,30 +165,20 @@ pub(crate) async fn authenticate(
     events: &EventSink,
     unlocked_keys: Option<&UnlockedKeys>,
 ) -> Result<(), SshError> {
-    // RSA 需要协商哈希算法(服务端可能只认 rsa-sha2-*);非 RSA 密钥会忽略它。
-    let rsa_hash: Option<HashAlg> = handle.best_supported_rsa_hash().await?.flatten();
-
     let mut tried: Vec<String> = Vec::new();
     let mut reason = String::new();
 
-    if let Some(cache) = unlocked_keys
-        && try_unlocked_keys(handle, params, rsa_hash, cache, &mut tried).await?
-    {
-        return Ok(());
-    }
-    if try_agent(handle, params, rsa_hash, events, &mut tried, &mut reason).await? {
-        return Ok(());
-    }
-    if try_key_files(
-        handle,
-        params,
-        rsa_hash,
-        events,
-        unlocked_keys,
-        &mut tried,
-        &mut reason,
-    )
-    .await?
+    if let Some(source) = KeySource::for_session(params)
+        && source
+            .try_keys(
+                handle,
+                params,
+                events,
+                unlocked_keys,
+                &mut tried,
+                &mut reason,
+            )
+            .await?
     {
         return Ok(());
     }
@@ -300,70 +286,6 @@ async fn try_agent(
         "ssh-agent 里的 {} 个身份都被拒绝(该公钥可能没装到对端)",
         identities.len()
     );
-    Ok(false)
-}
-
-/// 用私钥文件认证（支持无口令私钥与加密私钥弹窗解锁）；成功返回 `true`。
-///
-/// `Err` 同上:只在传输层或交互中断/超时时返回。
-async fn try_key_files(
-    handle: &mut client::Handle<ClientHandler>,
-    params: &SshParams,
-    rsa_hash: Option<HashAlg>,
-    events: &EventSink,
-    unlocked_keys: Option<&UnlockedKeys>,
-    tried: &mut Vec<String>,
-    reason: &mut String,
-) -> Result<bool, SshError> {
-    for (path, is_explicit) in key_paths(params) {
-        let name = key_display_name(&path);
-        let key = match load_secret_key(&path, None) {
-            Ok(key) => Arc::new(key),
-            Err(error) if is_encrypted_key_error(&error) => {
-                let should_prompt = events.is_interactive()
-                    && (is_explicit || !matches!(params.auth, SshAuth::Password(_)));
-                if !should_prompt {
-                    log::debug!("跳过需口令的默认私钥 {}", path.display());
-                    continue;
-                }
-                match prompt_and_unlock_key(params, &path, &name, events).await? {
-                    Some(key) => Arc::new(key),
-                    None => {
-                        tried.push(format!("key:{name}"));
-                        *reason = format!("未能解锁加密私钥 {name}");
-                        continue;
-                    }
-                }
-            }
-            Err(error) => {
-                log::debug!("装载私钥 {} 失败:{error}", path.display());
-                if is_explicit {
-                    tried.push(format!("key:{name}"));
-                    *reason = format!("无法读取私钥文件 {name}（{error}）");
-                }
-                continue;
-            }
-        };
-
-        events.status(format!("正在用私钥 {name} 认证 …"));
-        tried.push(format!("key:{name}"));
-        let result = handle
-            .authenticate_publickey(
-                &params.user,
-                PrivateKeyWithHashAlg::new(key.clone(), rsa_hash),
-            )
-            .await?;
-        if result.success() {
-            if let Some(cache) = unlocked_keys {
-                cache
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .push(key);
-            }
-            return Ok(true);
-        }
-        *reason = format!("私钥 {name} 被拒绝(对应的公钥可能没装到对端)");
-    }
     Ok(false)
 }
 
@@ -544,24 +466,115 @@ fn key_display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// 要尝试的私钥文件 `(路径, 是否由用户显式指定)`:
-/// 先是用户显式给的（自动展开前导 `~`）,再是 `~/.ssh` 下的默认名(存在的才列)。
-fn key_paths(params: &SshParams) -> Vec<(PathBuf, bool)> {
-    let home = dirs::home_dir();
-    let mut paths: Vec<(PathBuf, bool)> = params
-        .key_files
-        .iter()
-        .map(|path| (expand_tilde_path(path, home.as_deref()), true))
-        .collect();
-    if let Some(ssh_dir) = home.map(|home| home.join(".ssh")) {
-        for name in DEFAULT_KEY_NAMES {
-            let path = ssh_dir.join(name);
-            if path.is_file() && !paths.iter().any(|(existing, _)| existing == &path) {
-                paths.push((path, false));
+#[derive(Debug, PartialEq)]
+enum KeySource<'a> {
+    Explicit(&'a [PathBuf]),
+    Discover,
+}
+
+impl<'a> KeySource<'a> {
+    fn for_session(params: &'a SshParams) -> Option<Self> {
+        if !params.key_files.is_empty() {
+            Some(Self::Explicit(&params.key_files))
+        } else if matches!(params.auth, SshAuth::Password(_)) {
+            None
+        } else {
+            Some(Self::Discover)
+        }
+    }
+
+    /// Reuse accepted session keys before trying the selected public-key source.
+    async fn try_keys(
+        self,
+        handle: &mut client::Handle<ClientHandler>,
+        params: &SshParams,
+        events: &EventSink,
+        unlocked_keys: Option<&UnlockedKeys>,
+        tried: &mut Vec<String>,
+        reason: &mut String,
+    ) -> Result<bool, SshError> {
+        let rsa_hash = handle.best_supported_rsa_hash().await?.flatten();
+        // The cache belongs to this session and only contains previously accepted keys.
+        if let Some(cache) = unlocked_keys
+            && try_unlocked_keys(handle, params, rsa_hash, cache, tried).await?
+        {
+            return Ok(true);
+        }
+        if matches!(self, KeySource::Discover)
+            && try_agent(handle, params, rsa_hash, events, tried, reason).await?
+        {
+            return Ok(true);
+        }
+        let is_explicit = matches!(self, KeySource::Explicit(_));
+        for path in self.paths() {
+            let name = key_display_name(&path);
+            let key = match load_secret_key(&path, None) {
+                Ok(key) => Arc::new(key),
+                Err(error) if is_encrypted_key_error(&error) => {
+                    if !events.is_interactive() {
+                        log::debug!("跳过需口令的私钥 {}", path.display());
+                        continue;
+                    }
+                    match prompt_and_unlock_key(params, &path, &name, events).await? {
+                        Some(key) => Arc::new(key),
+                        None => {
+                            tried.push(format!("key:{name}"));
+                            *reason = format!("未能解锁加密私钥 {name}");
+                            continue;
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::debug!("装载私钥 {} 失败:{error}", path.display());
+                    if is_explicit {
+                        tried.push(format!("key:{name}"));
+                        *reason = format!("无法读取私钥文件 {name}（{error}）");
+                    }
+                    continue;
+                }
+            };
+
+            events.status(format!("正在用私钥 {name} 认证 …"));
+            tried.push(format!("key:{name}"));
+            let result = handle
+                .authenticate_publickey(
+                    &params.user,
+                    PrivateKeyWithHashAlg::new(key.clone(), rsa_hash),
+                )
+                .await?;
+            if result.success() {
+                if let Some(cache) = unlocked_keys {
+                    cache
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(key);
+                }
+                return Ok(true);
+            }
+            *reason = format!("私钥 {name} 被拒绝(对应的公钥可能没装到对端)");
+        }
+        Ok(false)
+    }
+
+    fn paths(self) -> Vec<PathBuf> {
+        let home = dirs::home_dir();
+        match self {
+            Self::Explicit(files) => files
+                .iter()
+                .map(|path| expand_tilde_path(path, home.as_deref()))
+                .collect(),
+            Self::Discover => {
+                let Some(dir) = home.map(|home| home.join(".ssh")) else {
+                    return Vec::new();
+                };
+                DEFAULT_KEY_NAMES
+                    .into_iter()
+                    .map(|name| dir.join(name))
+                    .filter(|path| path.is_file())
+                    .collect()
             }
         }
     }
-    paths
 }
 
 fn expand_tilde_path(path: &Path, home: Option<&Path>) -> PathBuf {
@@ -613,6 +626,25 @@ async fn connect_agent() -> Option<Agent> {
                 log::debug!("连接 Pageant 失败:{error}");
                 None
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_unconfigured_sessions_discover_keys() {
+        let mut params = SshParams::new("localhost", 22, "test");
+        params.auth = SshAuth::PromptPassword;
+        assert_eq!(KeySource::for_session(&params), Some(KeySource::Discover));
+        let password = params.clone().with_password("test");
+        assert_eq!(KeySource::for_session(&password), None);
+        for session in [params, password] {
+            let session = session.with_key_file("first").with_key_file("second");
+            let source = KeySource::for_session(&session).unwrap();
+            assert_eq!(source, KeySource::Explicit(&session.key_files));
+            assert_eq!(source.paths(), session.key_files);
         }
     }
 }

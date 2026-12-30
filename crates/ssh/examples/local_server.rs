@@ -79,6 +79,7 @@ Bk2HQaDQUfzXAJLGnkW2AAAAGWFsYWNydGVybS1sb2NhbC10ZXN0LWhvc3QBAgME
 #[derive(Default)]
 pub struct ServerStats {
     pub connections: std::sync::atomic::AtomicUsize,
+    pub public_key_attempts: std::sync::atomic::AtomicUsize,
     pub authentications: std::sync::atomic::AtomicUsize,
     pub ptys: std::sync::atomic::AtomicUsize,
 }
@@ -238,6 +239,9 @@ impl russh::server::Handler for LocalServer {
         _user: &str,
         key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        self.stats
+            .public_key_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self
             .accepted_pubkey
             .as_ref()

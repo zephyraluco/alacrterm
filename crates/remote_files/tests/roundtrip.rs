@@ -1560,6 +1560,48 @@ async fn encrypted_private_key_prompts_for_passphrase_retries_and_shares_key_wit
 }
 
 #[tokio::test]
+async fn saved_password_only_tries_an_explicit_key_before_password() {
+    use std::sync::atomic::Ordering;
+    let (port, stats) = local_server::serve_counted().await.unwrap();
+    let known_hosts = temp_known_hosts("saved-password-order");
+    let key_path = temp_known_hosts("explicit-password-order");
+    std::fs::write(&key_path, ENCRYPTED_ED25519_KEY).unwrap();
+    let mut params = SshParams::new("127.0.0.1", port, "tester").with_password(PASSWORD);
+    params.host_key = HostKeyPolicy::AcceptNew;
+    params.known_hosts = Some(known_hosts.clone());
+    for explicit in [false, true] {
+        if explicit {
+            params = params.with_key_file(&key_path);
+        }
+        let (tx, mut events) = futures::channel::mpsc::unbounded();
+        let session = SshSession::connect(params.clone(), SshSize::cells(80, 24), tx).unwrap();
+        if explicit {
+            let prompt = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match events.next().await.unwrap() {
+                        SshEvent::AuthPrompt(prompt) => break prompt,
+                        SshEvent::Status(_) => {}
+                        event => panic!("expected key passphrase first, got {event:?}"),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(matches!(prompt.kind, AuthPromptKind::KeyPassphrase { .. }));
+            prompt.respond(AuthPromptResponse::Submit(vec!["test".into()]));
+        }
+        expect_text(&mut events, PROMPT).await;
+        assert_eq!(
+            stats.public_key_attempts.load(Ordering::SeqCst),
+            usize::from(explicit)
+        );
+        session.disconnect();
+    }
+    let _ = std::fs::remove_file(key_path);
+    let _ = std::fs::remove_file(known_hosts);
+}
+
+#[tokio::test]
 async fn rejected_public_key_falls_back_to_one_password_prompt() {
     let port = local_server::serve().await.unwrap();
     let known_hosts = temp_known_hosts("manual-password");

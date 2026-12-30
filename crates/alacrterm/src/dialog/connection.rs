@@ -41,9 +41,8 @@ impl ConnectionForm {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("例如：生产服务器"));
         let user = cx.new(|cx| InputState::new(window, cx).placeholder("例如：root"));
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
-        let key_file = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("可选，留空自动尝试 ssh-agent 与 ~/.ssh")
-        });
+        let key_file =
+            cx.new(|cx| InputState::new(window, cx).placeholder("未填密码和私钥时自动查找密钥"));
 
         let touched = Rc::new([Cell::new(false), Cell::new(false), Cell::new(false)]);
         for (index, input) in [&host, &name, &user].into_iter().enumerate() {

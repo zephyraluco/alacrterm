@@ -24,9 +24,7 @@ pub struct SshParams {
     pub host_key: HostKeyPolicy,
     /// 申请 PTY 时上报的终端类型,默认 [`DEFAULT_TERM`]。
     pub term: String,
-    /// 额外交给 [`auth`](crate::auth) 尝试的私钥文件(按顺序,先于默认路径)。
-    ///
-    /// 空 = 只用默认路径(`~/.ssh/id_ed25519` / `id_ecdsa` / `id_rsa`)。
+    /// 按顺序尝试指定私钥。仅在未指定私钥和密码时自动查找 agent 和默认文件。
     pub key_files: Vec<PathBuf>,
     /// 用哪个 `known_hosts` 文件;`None` = `~/.ssh/known_hosts`(与 `ssh` 共用同一份)。
     pub known_hosts: Option<PathBuf>,
@@ -52,13 +50,13 @@ impl SshParams {
         format!("{}@{}:{}", self.user, self.host, self.port)
     }
 
-    /// 认证方式:公钥优先,可选追加密码。
+    /// 设置登录密码，仅显式指定的私钥先于此密码尝试。
     pub fn with_password(mut self, password: impl Into<String>) -> Self {
         self.auth = SshAuth::Password(password.into());
         self
     }
 
-    /// 追加一把显式指定的私钥文件（优先于 `~/.ssh/id_*` 尝试）。
+    /// 追加一把显式指定的私钥文件。
     pub fn with_key_file(mut self, path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         if !self.key_files.contains(&path) {
@@ -68,10 +66,7 @@ impl SshParams {
     }
 }
 
-/// 认证方式。
-///
-/// 公钥(agent 与私钥文件)永远先试 —— 这是 OpenSSH 的默认偏好,也让「配好了密钥」
-/// 的用户不必每次输密码。
+/// 指定私钥优先于保存的密码。没有指定凭据时才自动发现密钥。
 #[derive(Clone, Default)]
 pub enum SshAuth {
     /// 只用 ssh-agent 与私钥文件(免密)。
@@ -79,7 +74,7 @@ pub enum SshAuth {
     KeysOnly,
     /// 交互终端没有保存的密码时，可按服务端声明的认证方式请求一次输入。
     PromptPassword,
-    /// 公钥都失败后再用这个密码试一次。
+    /// 没有指定私钥或指定私钥失败时尝试一次。
     Password(String),
 }
 
