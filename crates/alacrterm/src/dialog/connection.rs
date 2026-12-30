@@ -293,6 +293,13 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(folder) = self
+            .sessions
+            .read(cx)
+            .target(folder.as_deref().unwrap_or_default())
+        else {
+            return;
+        };
         let form = match &existing {
             Some(record) => ConnectionForm::from_record(record, window, cx),
             None => ConnectionForm::new(window, cx),
@@ -312,7 +319,6 @@ impl AppRoot {
             let id = id.clone();
             let sessions = sessions.clone();
             let submit = form.clone();
-            let folder = folder.clone();
             let existing = existing.clone();
             dialog
                 .title(title)
@@ -345,7 +351,7 @@ impl AppRoot {
                             record.id = original.id;
                             None
                         } else {
-                            Some(folder.clone().unwrap_or_default())
+                            Some(folder)
                         };
                         let change = if !password.is_empty() {
                             PasswordChange::Set(password.as_str().into())

@@ -12,11 +12,30 @@ use views::sessions::SessionSummary;
 
 const RECENT_SESSION_LIMIT: usize = 10;
 
+/// 在打开表单或排队前捕获 ID，提交时再解析最新路径。
+#[derive(Clone, Copy)]
+pub(crate) enum Target {
+    Root,
+    Entry(u64),
+}
+
+impl Target {
+    fn resolve(self, tree: &SessionTree) -> anyhow::Result<SessionPath> {
+        match self {
+            Self::Root => Ok(Vec::new()),
+            Self::Entry(id) => tree
+                .path_by_id(id)
+                .ok_or_else(|| anyhow::anyhow!("条目已删除")),
+        }
+    }
+}
+
 /// 已保存会话记录的状态。
 pub(crate) struct SessionsState {
+    path: std::path::PathBuf,
     tree: SessionTree,
     revision: u64,
-    expanded: Vec<u64>,
+    pending_commit: Option<Task<()>>,
     recent: Vec<u64>,
     recent_pending: bool,
     writer: StateWriter,
@@ -25,7 +44,11 @@ pub(crate) struct SessionsState {
 
 impl SessionsState {
     pub(crate) fn new() -> Self {
-        let loaded = SessionTree::load();
+        Self::load(settings::sessions_config_path())
+    }
+
+    fn load(path: std::path::PathBuf) -> Self {
+        let loaded = SessionTree::load_from_path(&path);
         let tree = SessionTree::new(loaded.entries);
         let mut recent = Vec::new();
         for id in loaded.recent {
@@ -35,9 +58,10 @@ impl SessionsState {
         }
         recent.truncate(RECENT_SESSION_LIMIT);
         Self {
+            path,
             tree,
             revision: loaded.revision,
-            expanded: loaded.expanded,
+            pending_commit: None,
             recent,
             recent_pending: false,
             writer: Default::default(),
@@ -47,76 +71,106 @@ impl SessionsState {
 
     // Recent-session metadata is best effort. Structural edits must propagate errors.
     fn persist(&mut self) {
-        self.writer.enqueue(
-            self.revision,
-            self.tree.entries(),
-            &self.expanded,
-            &self.recent,
-        );
+        self.writer
+            .enqueue(&self.path, self.revision, self.tree.entries(), &self.recent);
     }
 
-    /// 后台修改快照并原子写入，成功后发布同一棵树。编辑返回需要展开的目录。
+    // 串行等待上一次发布后再取快照。调用方即使放弃等待，也不能取消已经开始的写入。
     fn commit(
-        &self,
+        &mut self,
         cx: &mut Context<Self>,
-        edit: impl FnOnce(&mut SessionTree) -> anyhow::Result<Option<SessionPath>> + Send + 'static,
+        edit: impl FnOnce(&mut SessionTree) -> anyhow::Result<()> + Send + 'static,
     ) -> Task<bool> {
-        let mut tree = self.tree.clone();
-        let revision = self.revision;
-        let system_revision = self.system_revision;
-        let mut expanded = self.expanded.clone();
-        let mut recent = self.recent.clone();
-        let job = cx.background_executor().spawn(async move {
-            let mut write = ProfileWrite::begin(revision)?;
-            if let Some(path) = edit(&mut tree)?
-                && let Some(id) = tree.entry(&path).map(SessionEntry::id)
-                && !expanded.contains(&id)
-            {
-                expanded.push(id);
+        let path = self.path.clone();
+        let previous = self.pending_commit.take();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.pending_commit = Some(cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
             }
-            recent.retain(|id| tree.record_by_id(*id).is_some());
-            let version = write.commit(tree.entries(), &expanded, &recent)?;
-            Ok::<_, anyhow::Error>((tree, expanded, version))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            this.update(cx, |state, cx| {
-                let (mut tree, expanded, version) = match result {
-                    Ok(saved) => saved,
-                    Err(error) => {
-                        crate::app_config::report_error(format!("保存会话失败：{error:#}"), cx);
-                        return false;
+            let Ok((mut tree, revision, system_revision, mut recent)) = this.update(cx, |s, _| {
+                (
+                    s.tree.clone(),
+                    s.revision,
+                    s.system_revision,
+                    s.recent.clone(),
+                )
+            }) else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut write = ProfileWrite::begin(&path, revision)?;
+                    edit(&mut tree)?;
+                    recent.retain(|id| tree.record_by_id(*id).is_some());
+                    let version = write.commit(tree.entries(), &recent)?;
+                    Ok::<_, anyhow::Error>((tree, version, recent))
+                })
+                .await;
+            let saved = this
+                .update(cx, |state, cx| {
+                    let (mut tree, version, saved_recent) = match result {
+                        Ok(saved) => saved,
+                        Err(error) => {
+                            crate::app_config::report_error(format!("保存会话失败：{error:#}"), cx);
+                            return false;
+                        }
+                    };
+                    let changed = state.system_revision != system_revision;
+                    if changed {
+                        tree.merge_systems(&state.tree);
                     }
-                };
-                if state.revision != revision {
-                    return false;
-                }
-                // 探测结果和最近访问列表可以在写入期间独立改变。
-                if state.system_revision != system_revision {
-                    tree.merge_systems(&state.tree);
-                }
-                state.tree = tree;
-                state.revision = version;
-                state.expanded = expanded;
-                state.prune_recent();
-                state.schedule_state_save(cx);
-                cx.notify();
-                true
-            })
-            .unwrap_or(false)
-        })
+                    state.tree = tree;
+                    state.revision = version;
+                    state.prune_recent();
+                    if changed || state.recent != saved_recent {
+                        state.schedule_state_save(cx);
+                    } else {
+                        state.recent_pending = false;
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            let _ = tx.send(saved);
+        }));
+        cx.spawn(async move |_, _| rx.await.unwrap_or(false))
+    }
+
+    pub(crate) fn target(&self, path: &[usize]) -> Option<Target> {
+        if path.is_empty() {
+            Some(Target::Root)
+        } else {
+            self.entry(path).map(|entry| Target::Entry(entry.id()))
+        }
     }
 
     pub(crate) fn commit_record(
-        &self,
-        record: SessionRecord,
-        parent: Option<SessionPath>,
+        &mut self,
+        mut record: SessionRecord,
+        parent: Option<Target>,
         change: PasswordChange,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
+        let expected = parent
+            .is_none()
+            .then(|| self.tree.record_by_id(record.id).cloned())
+            .flatten();
         self.commit(cx, move |tree| {
-            tree.save_record(record, parent.as_deref(), change)?;
-            Ok(parent)
+            let path = parent.map(|target| target.resolve(tree)).transpose()?;
+            if let Some(old) = expected {
+                let current = tree
+                    .record_by_id(old.id)
+                    .ok_or_else(|| anyhow::anyhow!("会话已删除"))?;
+                anyhow::ensure!(current.same_connection(&old), "连接配置已变更，请重试");
+                if record.name == old.name {
+                    record.name = current.name.clone();
+                } else {
+                    anyhow::ensure!(current.name == old.name, "会话名称已变更，请重试");
+                }
+            }
+            tree.save_record(record, path.as_deref(), change)
         })
     }
 
@@ -130,15 +184,10 @@ impl SessionsState {
 
     /// 返回最近打开过的已保存远程连接摘要（按最近打开先后排序，最多 `limit` 条）。
     pub(crate) fn recent_summaries(&self, limit: usize) -> Vec<SessionSummary> {
-        if limit == 0 || self.recent.is_empty() {
-            return Vec::new();
-        }
-        let all = self.summaries();
-        self.recent
-            .iter()
-            .filter_map(|id| all.iter().find(|summary| summary.id == *id).cloned())
-            .take(limit)
-            .collect()
+        SessionSummary::recent(
+            self.tree.entries(),
+            &self.recent[..limit.min(self.recent.len())],
+        )
     }
 
     /// 记录最近打开的会话 ID，并持久化到 `config/sessions.state.json`。
@@ -197,7 +246,7 @@ impl SessionsState {
     }
 
     pub(crate) fn save_login_password(
-        &self,
+        &mut self,
         expected: &SessionRecord,
         password: &str,
         cx: &mut Context<Self>,
@@ -259,35 +308,43 @@ impl SessionsState {
     }
 
     pub(crate) fn add_folder(
-        &self,
+        &mut self,
         name: SharedString,
-        parent: Option<SessionPath>,
+        parent: Target,
         cx: &mut Context<Self>,
     ) {
-        let target = parent.unwrap_or_default();
         self.commit(cx, move |tree| {
-            anyhow::ensure!(tree.add_folder(name.to_string(), &target), "会话目录已变更");
-            Ok(Some(target))
+            let path = parent.resolve(tree)?;
+            anyhow::ensure!(tree.add_folder(name.to_string(), &path), "会话目录已变更");
+            Ok(())
         })
         .detach();
     }
 
-    pub(crate) fn remove_entry(&self, path: &[usize], cx: &mut Context<Self>) {
-        let path = path.to_vec();
+    pub(crate) fn remove_entry(&mut self, path: &[usize], cx: &mut Context<Self>) {
+        let Some(target) = self.target(path) else {
+            return;
+        };
         self.commit(cx, move |tree| {
-            anyhow::ensure!(tree.remove(&path), "条目不存在");
-            Ok(None)
+            let path = target.resolve(tree)?;
+            anyhow::ensure!(tree.remove(&path).is_some(), "条目不存在");
+            Ok(())
         })
         .detach();
     }
 
-    pub(crate) fn move_entry(&self, from: &[usize], into: &[usize], cx: &mut Context<Self>) {
-        let (from, into) = (from.to_vec(), into.to_vec());
+    pub(crate) fn move_entry(&mut self, from: &[usize], into: &[usize], cx: &mut Context<Self>) {
+        let (Some(source), Some(target)) = (self.target(from), self.target(into)) else {
+            return;
+        };
         self.commit(cx, move |tree| {
-            let path = tree
-                .move_entry(&from, &into)
-                .ok_or_else(|| anyhow::anyhow!("无法移动到目标目录"))?;
-            Ok(Some(path))
+            let from = source.resolve(tree)?;
+            let into = target.resolve(tree)?;
+            anyhow::ensure!(
+                tree.move_entry(&from, &into).is_some(),
+                "无法移动到目标目录"
+            );
+            Ok(())
         })
         .detach();
     }
@@ -381,12 +438,45 @@ mod menu_tests {
         })
     }
 
+    #[gpui::test]
+    fn queued_edits_resolve_shifted_paths_and_publish_once_per_edit(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let entries = [
+            record(1, "remove"),
+            record(2, "move"),
+            SessionEntry::Folder(SessionFolder::new(3, "group".into())),
+        ];
+        SessionTree::persist_to_path(&path, 0, &entries, &[1, 2]).unwrap();
+        let state = cx.new(|_| SessionsState::load(path.clone()));
+        state.update(cx, |s, cx| {
+            s.remove_entry(&[0], cx);
+            s.move_entry(&[1], &[2], cx);
+            s.add_folder("nested".into(), Target::Entry(3), cx);
+        });
+        cx.run_until_parked();
+        let loaded = SessionTree::load_from_path(&path);
+        assert_eq!(loaded.revision, 4);
+        assert_eq!(loaded.recent, vec![2]);
+        let tree = SessionTree::new(loaded.entries);
+        assert_eq!(tree.path_by_id(2), Some(vec![0, 0]));
+        assert_eq!(tree.path_by_id(4), Some(vec![0, 1]));
+        assert!(!path.with_extension("state.json").exists());
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.revision, 4);
+            assert!(!s.recent_pending);
+            assert!(Target::Entry(1).resolve(&s.tree).is_err());
+        });
+    }
+
     #[test]
     fn login_snapshot_ignores_other_edits_but_rejects_changed_target() {
         let mut state = SessionsState {
+            path: Default::default(),
             tree: SessionTree::new(vec![record(1, "A"), record(2, "B")]),
             revision: 0,
-            expanded: vec![],
+            pending_commit: None,
             recent: vec![],
             recent_pending: false,
             writer: Default::default(),
@@ -398,10 +488,16 @@ mod menu_tests {
         state.revision += 1;
         let mut current = snapshot.clone();
         current.name = "renamed".into();
-        state.tree.update_record(1, &current);
+        state
+            .tree
+            .save_record(current.clone(), None, PasswordChange::Keep)
+            .unwrap();
         assert_eq!(state.current_connection(&snapshot).unwrap().name, "renamed");
         current.host = "different.invalid".into();
-        state.tree.update_record(1, &current);
+        state
+            .tree
+            .save_record(current, None, PasswordChange::Keep)
+            .unwrap();
         assert!(state.current_connection(&snapshot).is_none());
         assert!(state.login_candidate(1, &params).is_none());
         state.tree.remove(&[0]);
@@ -413,9 +509,10 @@ mod menu_tests {
         let mut folder = SessionFolder::new(1, "Servers".into());
         folder.children.push(record(2, "Nested"));
         let mut state = SessionsState {
+            path: Default::default(),
             tree: SessionTree::new(vec![SessionEntry::Folder(folder), record(3, "Root")]),
             revision: 0,
-            expanded: vec![],
+            pending_commit: None,
             recent: vec![],
             recent_pending: false,
             writer: Default::default(),
@@ -456,6 +553,14 @@ mod menu_tests {
                 .map(|summary| summary.id)
                 .collect::<Vec<_>>(),
             vec![3, 2]
+        );
+        assert_eq!(
+            state.recent_summaries(1),
+            vec![state.summaries()[1].clone()]
+        );
+        assert_eq!(
+            state.recent_summaries(2)[1].folder.as_deref(),
+            Some("Servers")
         );
         assert!(state.tree.move_entry(&[0, 0], &[]).is_some());
         assert_eq!(state.tree.record_by_id(2).unwrap().name.as_str(), "Nested");

@@ -177,7 +177,6 @@ enum PersistedEntry {
 struct PersistedSessions {
     revision: u64,
     entries: Vec<PersistedEntry>,
-    expanded: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recent: Vec<u64>,
 }
@@ -187,7 +186,6 @@ struct PersistedSessions {
 pub struct LoadedSessions {
     pub revision: u64,
     pub entries: Vec<SessionEntry>,
-    pub expanded: Vec<u64>,
     pub recent: Vec<u64>,
 }
 
@@ -291,11 +289,24 @@ fn lock_profiles(path: &Path) -> std::io::Result<ProfileLock> {
 }
 
 impl ProfileWrite {
-    pub fn begin(revision: u64) -> std::io::Result<Self> {
-        Self::at(&crate::sessions_config_path(), revision)
+    /// 仅在后台调用，短暂等待同一配置的元数据写入。版本冲突直接返回。
+    pub fn begin(path: &Path, revision: u64) -> std::io::Result<Self> {
+        let start = std::time::Instant::now();
+        loop {
+            match Self::at(path, revision) {
+                Ok(guard) => return Ok(guard),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && start.elapsed() < std::time::Duration::from_secs(1) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
-    pub(crate) fn at(path: &Path, revision: u64) -> std::io::Result<Self> {
+    fn at(path: &Path, revision: u64) -> std::io::Result<Self> {
         let lock = lock_profiles(path)?;
         let previous: PersistedSessions = match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
@@ -314,12 +325,7 @@ impl ProfileWrite {
         })
     }
 
-    pub fn commit(
-        &mut self,
-        entries: &[SessionEntry],
-        expanded: &[u64],
-        recent: &[u64],
-    ) -> std::io::Result<u64> {
+    pub fn commit(&mut self, entries: &[SessionEntry], recent: &[u64]) -> std::io::Result<u64> {
         let revision = self
             .revision
             .checked_add(1)
@@ -327,7 +333,6 @@ impl ProfileWrite {
         let stored = PersistedSessions {
             revision,
             entries: entries.iter().map(PersistedEntry::from).collect(),
-            expanded: expanded.to_vec(),
             recent: recent.to_vec(),
         };
         let mut bytes = serde_json::to_vec_pretty(&stored)?;
@@ -366,16 +371,12 @@ impl SessionTree {
         &self.entries
     }
 
-    pub fn update_record(&mut self, id: u64, record: &SessionRecord) -> bool {
-        Self::replace_record(&mut self.entries, id, record)
-    }
-
     pub fn path_by_id(&self, id: u64) -> Option<SessionPath> {
         fn find(entries: &[SessionEntry], id: u64, path: &mut SessionPath) -> bool {
             for (ix, entry) in entries.iter().enumerate() {
                 path.push(ix);
                 match entry {
-                    SessionEntry::Session(record) if record.id == id => return true,
+                    entry if entry.id() == id => return true,
                     SessionEntry::Folder(folder) if find(&folder.children, id, path) => {
                         return true;
                     }
@@ -389,7 +390,7 @@ impl SessionTree {
         find(self.entries(), id, &mut path).then_some(path)
     }
 
-    pub fn records(&self) -> impl Iterator<Item = &SessionRecord> {
+    fn records(&self) -> impl Iterator<Item = &SessionRecord> {
         records(&self.entries)
     }
 
@@ -483,7 +484,10 @@ impl SessionTree {
             self.next_id = record.id;
             children.push(SessionEntry::Session(record));
         } else {
-            anyhow::ensure!(self.update_record(record.id, &record), "会话不存在");
+            anyhow::ensure!(
+                Self::replace_record(&mut self.entries, record.id, &record),
+                "会话不存在"
+            );
         }
         Ok(())
     }
@@ -498,12 +502,7 @@ impl SessionTree {
         true
     }
 
-    pub fn remove(&mut self, path: &[usize]) -> bool {
-        Self::take_entry(&mut self.entries, path).is_some()
-    }
-
-    /// 移除指定路径的条目并将其返回。
-    pub fn remove_entry(&mut self, path: &[usize]) -> Option<SessionEntry> {
+    pub fn remove(&mut self, path: &[usize]) -> Option<SessionEntry> {
         Self::take_entry(&mut self.entries, path)
     }
 
@@ -520,10 +519,6 @@ impl SessionTree {
         let entry = Self::take_entry(&mut self.entries, from)?;
         Self::children_mut(&mut self.entries, &destination)?.push(entry);
         Some(destination)
-    }
-
-    pub fn load() -> LoadedSessions {
-        Self::load_from_path(&crate::sessions_config_path())
     }
 
     pub fn load_from_path(path: &Path) -> LoadedSessions {
@@ -543,7 +538,6 @@ impl SessionTree {
                 let mut loaded = LoadedSessions {
                     revision: stored.revision,
                     entries: stored.entries.into_iter().map(Into::into).collect(),
-                    expanded: stored.expanded,
                     recent: stored.recent,
                 };
                 crate::state::restore(path, &mut loaded);
@@ -571,10 +565,9 @@ impl SessionTree {
         path: &Path,
         expected: u64,
         entries: &[SessionEntry],
-        expanded: &[u64],
         recent: &[u64],
     ) -> std::io::Result<u64> {
-        ProfileWrite::at(path, expected)?.commit(entries, expanded, recent)
+        ProfileWrite::at(path, expected)?.commit(entries, recent)
     }
 
     fn children_mut<'a>(
@@ -741,7 +734,7 @@ mod tests {
         tree.encrypt_at(&mut record, password, &key).unwrap();
         assert_ne!(first, serde_json::to_string(&record.password).unwrap());
         let entries = [SessionEntry::Session(record)];
-        SessionTree::persist_to_path(&path, 0, &entries, &[], &[]).unwrap();
+        SessionTree::persist_to_path(&path, 0, &entries, &[]).unwrap();
         let json = std::fs::read_to_string(&path).unwrap();
         let stored: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(stored["entries"][0]["password"].is_string());
@@ -870,13 +863,7 @@ mod tests {
             .encrypt_at(&mut record, "original", &key)
             .unwrap();
         let save = |rev, record: &SessionRecord| {
-            SessionTree::persist_to_path(
-                &path,
-                rev,
-                &[SessionEntry::Session(record.clone())],
-                &[],
-                &[],
-            )
+            SessionTree::persist_to_path(&path, rev, &[SessionEntry::Session(record.clone())], &[])
         };
         let load = || SessionTree::new(SessionTree::load_from_path(&path).entries);
         let rev = save(0, &record).unwrap();
@@ -919,8 +906,8 @@ mod tests {
     fn competing_process_cannot_block_or_overwrite_a_profile_edit() {
         const KEY: &str = "ALACRTERM_TEST_COMPETING_PROFILE";
         if let Some(path) = std::env::var_os(KEY) {
-            let err = SessionTree::persist_to_path(std::path::Path::new(&path), 0, &[], &[], &[])
-                .unwrap_err();
+            let err =
+                SessionTree::persist_to_path(std::path::Path::new(&path), 0, &[], &[]).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
             return;
         }
@@ -949,9 +936,9 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(!path.exists());
-        assert_eq!(guard.commit(&[], &[], &[]).unwrap(), 1);
+        assert_eq!(guard.commit(&[], &[]).unwrap(), 1);
         drop(guard);
-        assert!(SessionTree::persist_to_path(&path, 0, &[], &[], &[]).is_err());
+        assert!(SessionTree::persist_to_path(&path, 0, &[], &[]).is_err());
     }
 
     #[test]
@@ -965,7 +952,7 @@ mod tests {
         assert!(tree.move_entry(&[0], &[0, 0]).is_none());
         tree.add_folder("third".into(), &[]);
         assert_eq!(tree.entry(&[1]).unwrap().id(), 3);
-        assert!(!tree.remove(&[99]));
+        assert!(tree.remove(&[99]).is_none());
     }
 
     #[test]
@@ -1093,7 +1080,6 @@ mod tests {
         let stored = super::PersistedSessions {
             revision: 1,
             entries: Vec::new(),
-            expanded: vec![1],
             recent: vec![5, 2],
         };
         let json = serde_json::to_string(&stored).unwrap();

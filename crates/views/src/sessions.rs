@@ -19,27 +19,48 @@ pub struct SessionSummary {
 impl SessionSummary {
     pub fn from_entries(entries: &[SessionEntry]) -> Vec<Self> {
         let mut out = Vec::new();
-        Self::collect(entries, &mut Vec::new(), &mut out);
+        Self::collect(entries, &mut Vec::new(), None, &mut out);
         out
     }
 
-    fn collect(entries: &[SessionEntry], folders: &mut Vec<String>, out: &mut Vec<Self>) {
+    /// IDs are unique and ordered by most recent use.
+    pub fn recent(entries: &[SessionEntry], ids: &[u64]) -> Vec<Self> {
+        let mut out = Vec::with_capacity(ids.len());
+        Self::collect(entries, &mut Vec::new(), Some(ids), &mut out);
+        out.sort_unstable_by_key(|r| ids.iter().position(|id| *id == r.id));
+        out
+    }
+
+    fn collect<'a>(
+        entries: &'a [SessionEntry],
+        folders: &mut Vec<&'a str>,
+        ids: Option<&[u64]>,
+        out: &mut Vec<Self>,
+    ) {
         for entry in entries {
+            if ids.is_some_and(|ids| out.len() == ids.len()) {
+                return;
+            }
             match entry {
                 SessionEntry::Folder(folder) => {
-                    folders.push(folder.name.clone());
-                    Self::collect(&folder.children, folders, out);
+                    folders.push(&folder.name);
+                    Self::collect(&folder.children, folders, ids, out);
                     folders.pop();
                 }
-                SessionEntry::Session(record) => out.push(Self {
-                    id: record.id,
-                    name: record.name.clone(),
-                    folder: (!folders.is_empty()).then(|| folders.join(" / ")),
-                    user: record.user.clone(),
-                    host: record.host.clone(),
-                    port: record.port,
-                    system: record.system.clone(),
-                }),
+                SessionEntry::Session(record) => {
+                    if ids.is_some_and(|ids| !ids.contains(&record.id)) {
+                        continue;
+                    }
+                    out.push(Self {
+                        id: record.id,
+                        name: record.name.clone(),
+                        folder: (!folders.is_empty()).then(|| folders.join(" / ")),
+                        user: record.user.clone(),
+                        host: record.host.clone(),
+                        port: record.port,
+                        system: record.system.clone(),
+                    });
+                }
             }
         }
     }

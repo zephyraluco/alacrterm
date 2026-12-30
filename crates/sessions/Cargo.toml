@@ -8,7 +8,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-settings.workspace = true
 foundation = { workspace = true, features = ["shell"] }
 serde.workspace = true
 serde_json.workspace = true

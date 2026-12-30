@@ -38,7 +38,6 @@ Alacrterm 是基于 Rust、GPUI 和 gpui-kit 的桌面终端，支持本地 Shel
 flowchart TD
     alacrterm --> views
     alacrterm --> sessions & platform & updater
-    sessions --> settings
     views --> terminal_core & runtime & ui & remote_files
     runtime --> completion & host_info & remote_files & ssh
     completion --> shell & settings
@@ -141,7 +140,7 @@ SSH 先尝试指定的私钥，再尝试保存的密码。已保存密码无法�
 | macOS | `~/Library/Application Support/Alacrterm` |
 | Linux | `$XDG_CONFIG_HOME/alacrterm`，默认 `~/.config/alacrterm` |
 
-最近会话与系统图标按 250 毫秒合并，由后台串行写入 `sessions.state.json`，退出时等待最后一次写入。会话编辑和状态写入使用同一把跨进程文件锁，依据主文件版本拒绝过期写入。凭据变更前先校验版本，提交或回滚后再释放锁。结构变更原子写入 `sessions.json` 并递增版本号。状态文件缺失、损坏或版本过期时使用主文件快照。旧版主文件默认版本为 0。
+最近会话与系统图标按 250 毫秒合并，由后台串行写入 `sessions.state.json`，退出时等待最后一次写入。会话编辑和状态写入使用同一把跨进程文件锁，依据主文件版本拒绝过期写入。凭据变更前先校验版本，提交或回滚后再释放锁。同一实例按提交顺序处理结构变更，按稳定 ID 重新定位条目。结构变更原子写入 `sessions.json` 并递增版本号。主文件已包含最新最近记录和系统图标时，提交后跳过额外的状态写入。状态文件缺失、损坏或版本过期时使用主文件快照。旧版主文件默认版本为 0。
 
 主要文件为 `settings.json`、`sessions.json`、可选 `keymap.json` 和独立的 `update.json`。`settings.json` 顶层保存应用偏好，`terminal` 子项保存终端参数。Debug 构建使用仓库根目录下被 Git 忽略的 `config/`，不与发布配置互相回退。按需创建配置目录。缺少 `settings.json` 时会将同目录的 `app.json` 与 `terminal.json` 合并迁移并保留未知字段，成功写入、校验后删除旧文件；已有有效的 `settings.json` 时仅以新文件为准，并清理残留旧文件。迁移解析失败时不创建新文件，也不覆盖原配置。应用使用统一配置快照与补丁入口：先校验并原子保存，再更新运行时主题和终端；保存失败保持原设置并提示。设置窗口和字号快捷键使用同一套 `Preference` 操作，只写入修改的键。补全开关按 `terminal.suggestions` 内的单个字段更新，保留未知字段和省略的默认值。字号、字重、行高和对比度范围由解析与控件共用。监听配置父目录以支持原子替换，防抖后在后台解析；无效外部修改保留最后有效配置，相同内容（包括自身保存、仅格式变化）不重复应用。
 

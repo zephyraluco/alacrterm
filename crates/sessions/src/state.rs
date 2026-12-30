@@ -6,7 +6,6 @@ use std::{collections::BTreeMap, io, path::Path};
 #[derive(Serialize, Deserialize)]
 struct State {
     revision: u64,
-    expanded: Vec<u64>,
     recent: Vec<u64>,
     systems: BTreeMap<u64, Endpoint>,
 }
@@ -19,20 +18,13 @@ struct Endpoint {
 }
 
 #[cfg(test)]
-fn save(
-    path: &Path,
-    revision: u64,
-    entries: &[SessionEntry],
-    expanded: &[u64],
-    recent: &[u64],
-) -> io::Result<()> {
-    snapshot(revision, entries, expanded, recent).save(path)
+fn save(path: &Path, revision: u64, entries: &[SessionEntry], recent: &[u64]) -> io::Result<()> {
+    snapshot(revision, entries, recent).save(path)
 }
 
-fn snapshot(revision: u64, entries: &[SessionEntry], expanded: &[u64], recent: &[u64]) -> State {
+fn snapshot(revision: u64, entries: &[SessionEntry], recent: &[u64]) -> State {
     State {
         revision,
-        expanded: expanded.to_vec(),
         recent: recent.to_vec(),
         systems: systems(entries),
     }
@@ -56,21 +48,7 @@ fn systems(entries: &[SessionEntry]) -> BTreeMap<u64, Endpoint> {
 
 impl State {
     fn save(&self, path: &Path) -> io::Result<()> {
-        // Only the background writer retries. Never stall the UI or shutdown
-        // indefinitely behind a different profile writer.
-        let start = std::time::Instant::now();
-        let _guard = loop {
-            match crate::session::ProfileWrite::at(path, self.revision) {
-                Ok(guard) => break guard,
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        && start.elapsed() < std::time::Duration::from_secs(1) =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(error) => return Err(error),
-            }
-        };
+        let _guard = crate::session::ProfileWrite::begin(path, self.revision)?;
         foundation::atomic_file::write(
             &path.with_extension("state.json"),
             &serde_json::to_vec(self)?,
@@ -103,7 +81,6 @@ pub(crate) fn restore(path: &Path, loaded: &mut LoadedSessions) {
         && let Ok(state) = serde_json::from_slice::<State>(&bytes)
         && state.revision == loaded.revision
     {
-        loaded.expanded = state.expanded;
         loaded.recent = state.recent;
         apply_systems(&mut loaded.entries, &state.systems);
     }
@@ -119,15 +96,12 @@ pub struct StateWriter {
 impl StateWriter {
     pub fn enqueue(
         &mut self,
+        path: &Path,
         revision: u64,
         entries: &[SessionEntry],
-        expanded: &[u64],
         recent: &[u64],
     ) {
-        self.enqueue_at(
-            crate::sessions_config_path(),
-            snapshot(revision, entries, expanded, recent),
-        );
+        self.enqueue_at(path.to_owned(), snapshot(revision, entries, recent));
     }
 
     fn enqueue_at(&mut self, path: std::path::PathBuf, state: State) {
@@ -169,10 +143,10 @@ mod tests {
     fn shutdown_drains_the_latest_coalesced_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.json");
-        let revision = SessionTree::persist_to_path(&path, 0, &[], &[], &[]).unwrap();
+        let revision = SessionTree::persist_to_path(&path, 0, &[], &[]).unwrap();
         let mut writer = StateWriter::default();
         for id in 1..=100 {
-            writer.enqueue_at(path.clone(), snapshot(revision, &[], &[], &[id]));
+            writer.enqueue_at(path.clone(), snapshot(revision, &[], &[id]));
         }
         drop(writer);
         assert_eq!(SessionTree::load_from_path(&path).recent, [100]);
@@ -189,7 +163,7 @@ mod tests {
                 let barrier = &barrier;
                 scope.spawn(move || {
                     barrier.wait();
-                    SessionTree::persist_to_path(path, 0, &[], &[], &[id])
+                    SessionTree::persist_to_path(path, 0, &[], &[id])
                 })
             });
             assert_eq!(
@@ -200,8 +174,8 @@ mod tests {
                 1
             );
         });
-        save(&path, 1, &[], &[], &[9]).unwrap();
-        assert!(save(&path, 0, &[], &[], &[7]).is_err());
+        save(&path, 1, &[], &[9]).unwrap();
+        assert!(save(&path, 0, &[], &[7]).is_err());
         let loaded = SessionTree::load_from_path(&path);
         assert_eq!(loaded.recent, [9]);
     }
@@ -221,14 +195,9 @@ mod tests {
             key_file: None,
             system: None,
         };
-        let rev = SessionTree::persist_to_path(
-            &path,
-            0,
-            &[SessionEntry::Session(record.clone())],
-            &[],
-            &[],
-        )
-        .unwrap();
+        let rev =
+            SessionTree::persist_to_path(&path, 0, &[SessionEntry::Session(record.clone())], &[])
+                .unwrap();
         let original = std::fs::read(&path).unwrap();
         record
             .seal(
@@ -237,14 +206,7 @@ mod tests {
             )
             .unwrap();
         record.system = Some("ubuntu".into());
-        save(
-            &path,
-            rev,
-            &[SessionEntry::Session(record.clone())],
-            &[],
-            &[1],
-        )
-        .unwrap();
+        save(&path, rev, &[SessionEntry::Session(record.clone())], &[1]).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), original);
         let state = path.with_extension("state.json");
         assert!(
@@ -263,7 +225,7 @@ mod tests {
             Some("ubuntu")
         );
         record.host = "other".into();
-        save(&path, rev, &[SessionEntry::Session(record)], &[], &[1]).unwrap();
+        save(&path, rev, &[SessionEntry::Session(record)], &[1]).unwrap();
         assert!(
             SessionTree::new(load().entries)
                 .record_by_id(1)
@@ -271,7 +233,7 @@ mod tests {
                 .system
                 .is_none()
         );
-        SessionTree::persist_to_path(&path, rev, &[], &[], &[]).unwrap();
+        SessionTree::persist_to_path(&path, rev, &[], &[]).unwrap();
         assert!(load().recent.is_empty());
         std::fs::write(state, b"broken").unwrap();
         assert!(load().recent.is_empty());
