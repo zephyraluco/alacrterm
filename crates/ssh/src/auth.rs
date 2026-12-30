@@ -50,6 +50,7 @@ pub struct KeyboardInteractiveChallenge {
 /// 交互式认证请求类型。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthPromptKind {
+    Password,
     /// 加密私钥需要输入口令解锁。
     KeyPassphrase {
         key_name: String,
@@ -320,7 +321,7 @@ async fn try_key_files(
             Ok(key) => Arc::new(key),
             Err(error) if is_encrypted_key_error(&error) => {
                 let should_prompt = events.is_interactive()
-                    && (is_explicit || matches!(params.auth, SshAuth::KeysOnly));
+                    && (is_explicit || !matches!(params.auth, SshAuth::Password(_)));
                 if !should_prompt {
                     log::debug!("跳过需口令的默认私钥 {}", path.display());
                     continue;
@@ -416,9 +417,34 @@ async fn try_keyboard_interactive(
     for _ in 0..MAX_KBD_INTERACTIVE_ROUNDS {
         match response {
             KeyboardInteractiveAuthResponse::Success => return Ok(true),
-            KeyboardInteractiveAuthResponse::Failure { .. } => {
+            KeyboardInteractiveAuthResponse::Failure {
+                remaining_methods, ..
+            } => {
                 if prompted {
                     *reason = "交互式认证未通过".to_string();
+                } else if matches!(params.auth, SshAuth::PromptPassword)
+                    && remaining_methods.contains(&russh::MethodKind::Password)
+                {
+                    // Some servers offer password but no keyboard-interactive challenge.
+                    tried.push("密码".into());
+                    events.status("等待输入 SSH 登录密码 …");
+                    let answer = ask_auth_prompt(params, AuthPromptKind::Password, events).await?;
+                    let password = match answer {
+                        AuthPromptResponse::Submit(values) => values.into_iter().next(),
+                        AuthPromptResponse::Cancel => None,
+                    };
+                    let Some(password) = password.filter(|p| !p.is_empty()) else {
+                        *reason = "已取消密码认证".into();
+                        return Ok(false);
+                    };
+                    if handle
+                        .authenticate_password(&params.user, password)
+                        .await?
+                        .success()
+                    {
+                        return Ok(true);
+                    }
+                    *reason = "服务端拒绝了密码".into();
                 }
                 return Ok(false);
             }

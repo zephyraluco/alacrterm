@@ -24,7 +24,7 @@
 //!
 //! 按 OpenSSH 的习惯**依次尝试**,任一成功即停(见 [`auth`]):
 //! ssh-agent → 私钥文件([`SshParams::key_files`] 指定的,再是 `~/.ssh/id_{ed25519,ecdsa,rsa}`)
-//! → 密码(仅当 [`SshAuth::Password`] 给了密码)。
+//! → 已保存的密码 → 交互质询。未配置密码且服务端允许密码认证时，[`SshAuth::PromptPassword`] 可请求手动输入。
 //!
 //! ## 主机密钥
 //!

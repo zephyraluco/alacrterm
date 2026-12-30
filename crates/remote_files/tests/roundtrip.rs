@@ -1560,6 +1560,70 @@ async fn encrypted_private_key_prompts_for_passphrase_retries_and_shares_key_wit
 }
 
 #[tokio::test]
+async fn rejected_public_key_falls_back_to_one_password_prompt() {
+    let port = local_server::serve().await.unwrap();
+    let known_hosts = temp_known_hosts("manual-password");
+    let key_path = temp_known_hosts("rejected-ed25519");
+    std::fs::write(&key_path, ENCRYPTED_ED25519_KEY).unwrap();
+    let mut params = SshParams::new("127.0.0.1", port, "tester").with_key_file(&key_path);
+    params.host_key = HostKeyPolicy::AcceptNew;
+    params.known_hosts = Some(known_hosts.clone());
+    params.auth = SshAuth::PromptPassword;
+    for cancel in [false, true] {
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let session = SshSession::connect(params.clone(), SshSize::cells(80, 24), tx).unwrap();
+        let mut prompted = false;
+        let mut text = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            match tokio::time::timeout_at(deadline, rx.next())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                SshEvent::AuthPrompt(prompt) => match &prompt.kind {
+                    AuthPromptKind::KeyPassphrase { .. } => {
+                        prompt.respond(AuthPromptResponse::Submit(vec!["test".into()]))
+                    }
+                    AuthPromptKind::Password => {
+                        assert!(!prompted);
+                        prompted = true;
+                        prompt.respond(if cancel {
+                            AuthPromptResponse::Cancel
+                        } else {
+                            AuthPromptResponse::Submit(vec![PASSWORD.into()])
+                        });
+                    }
+                    other => panic!("unexpected prompt {other:?}"),
+                },
+                SshEvent::Data(bytes) => {
+                    text.push_str(&String::from_utf8_lossy(&bytes));
+                    if text.contains(PROMPT) {
+                        assert!(!cancel);
+                        break;
+                    }
+                }
+                SshEvent::Closed { reason, .. } => {
+                    assert!(
+                        cancel
+                            && reason
+                                .as_deref()
+                                .is_some_and(|r| r.contains("已取消密码认证")),
+                        "{reason:?}"
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(prompted);
+        session.disconnect();
+    }
+    let _ = std::fs::remove_file(key_path);
+    let _ = std::fs::remove_file(known_hosts);
+}
+
+#[tokio::test]
 async fn keyboard_interactive_handles_multi_prompt_and_cancel() {
     let port = local_server::serve_keyboard_interactive("654321")
         .await

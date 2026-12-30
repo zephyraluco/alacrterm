@@ -33,6 +33,10 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         let (title, inputs): (String, Vec<(String, Entity<InputState>)>) = match &prompt.kind {
+            AuthPromptKind::Password => {
+                let input = cx.new(|cx| InputState::new(window, cx).masked(true));
+                ("SSH 密码认证".into(), vec![("登录密码".into(), input)])
+            }
             AuthPromptKind::KeyPassphrase { key_name, .. } => {
                 let input = cx.new(|cx| {
                     InputState::new(window, cx)
@@ -133,6 +137,14 @@ fn auth_prompt_body(
     );
 
     match &prompt.kind {
+        AuthPromptKind::Password => {
+            content = content.child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("仅用于本次登录。要保存密码，请编辑 SSH 会话。"),
+            );
+        }
         AuthPromptKind::KeyPassphrase {
             key_path, error, ..
         } => {

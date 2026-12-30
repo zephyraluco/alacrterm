@@ -104,6 +104,8 @@ impl AppRoot {
                 let mut params = ssh::SshParams::new(host, port, user);
                 if let Some(password) = password {
                     params = params.with_password(password);
+                } else {
+                    params.auth = ssh::SshAuth::PromptPassword;
                 }
                 if let Some(key_file) = key_file {
                     params = params.with_key_file(key_file);

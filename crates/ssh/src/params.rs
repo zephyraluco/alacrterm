@@ -77,6 +77,8 @@ pub enum SshAuth {
     /// 只用 ssh-agent 与私钥文件(免密)。
     #[default]
     KeysOnly,
+    /// 交互终端没有保存的密码时，可按服务端声明的认证方式请求一次输入。
+    PromptPassword,
     /// 公钥都失败后再用这个密码试一次。
     Password(String),
 }
@@ -85,6 +87,7 @@ pub enum SshAuth {
 impl fmt::Debug for SshAuth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::PromptPassword => f.write_str("PromptPassword"),
             Self::KeysOnly => f.write_str("KeysOnly"),
             Self::Password(_) => f.write_str("Password(<隐藏>)"),
         }
