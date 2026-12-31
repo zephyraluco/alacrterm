@@ -121,8 +121,8 @@ Release builds keep user configuration and runtime logs separate from installati
 
 ## Files and resources
 
-- **User files:** `settings.json`, `sessions.json`, `sessions.state.json`, optional `keymap.json`, and `update.json`. Debug builds use `config/` at the repository root (ignored by Git and excluded from installers).
-- **SSH passwords** are encrypted in `sessions.json` and unlocked automatically with a separate [vault.key](docs/architecture.md#ssh-凭据). Keep backups separate. Anyone with both files can read saved passwords. Re-enter old passwords in the session editor after upgrading. System credentials are not imported.
+- **User files:** `settings.json`, `sessions.json`, `vault.key`, optional `keymap.json`, and `update.json`. Debug builds use `config/` at the repository root (ignored by Git and excluded from installers).
+- **SSH passwords** are encrypted in `sessions.json`. The first saved password creates [vault.key](docs/architecture.md#ssh-凭据) in the same folder for automatic unlock. Protect backups of this directory. Anyone with both files can read the passwords. A matching key from the previous local vault is copied automatically. OS keychain entries are not imported.
 - **Themes:** Global UI themes and terminal color schemes live in `themes/global` and `themes/terminal` and support external hot-reloading.
 - **Logs:** Daily UTC rotation with 7-day retention by default (`RUST_LOG` supported). See the [architecture document](./docs/architecture.md#配置资源与日志) for details.
 - **Icons:** File and folder icons use [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) (MIT).

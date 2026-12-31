@@ -121,8 +121,8 @@ sudo apt install ./alacrterm-<版本>-linux-x64.deb
 
 ## 文件与资源
 
-- **用户文件**：`settings.json`、`sessions.json`、`sessions.state.json`、可选 `keymap.json` 和 `update.json`。Debug 构建使用仓库根目录下的 `config/`（Git 忽略，不打进安装包）。
-- **SSH 密码**保存在 `sessions.json` 的加密字段中，应用使用单独的 [vault.key](docs/architecture.md#ssh-凭据) 自动解锁。请分开保管两个文件，持有两者即可读取密码。升级后请在会话编辑器重新保存密码，旧系统凭据不会自动导入。
+- **用户文件**：`settings.json`、`sessions.json`、`vault.key`、可选 `keymap.json` 和 `update.json`。Debug 构建使用仓库根目录下的 `config/`（Git 忽略，不打进安装包）。
+- **SSH 密码**加密保存在 `sessions.json`。首次保存密码时在同一目录生成 [vault.key](docs/architecture.md#ssh-凭据)，用于自动解锁。持有两个文件即可读取密码，请妥善保护整个配置目录及备份。应用会自动复制匹配的旧版本地密钥，不导入系统密钥链条目。
 - **主题资源**：全局界面主题与终端配色位于 `themes/global` 和 `themes/terminal`，支持外部资源热重载。
 - **日志**：按 UTC 每日滚动，默认保留七天，支持 `RUST_LOG` 覆盖，详见[架构文档](./docs/architecture.md#配置资源与日志)。
 - **图标**：文件与文件夹图标采用 [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme)（MIT）。

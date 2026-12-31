@@ -132,9 +132,9 @@ impl SessionRecord {
             && self.password == other.password
     }
 
-    pub fn request(&self) -> anyhow::Result<SessionRequest> {
+    pub fn request(&self, profile: &Path) -> anyhow::Result<SessionRequest> {
         let password = if self.password.is_some() {
-            let bytes = self.decrypt(&vault::cipher(&vault::key_path()?, false)?)?;
+            let bytes = self.decrypt(&vault::cipher(&vault::key_path(profile), false)?)?;
             LoginPassword::Saved(std::str::from_utf8(&bytes)?.into())
         } else {
             LoginPassword::Absent
@@ -182,7 +182,9 @@ enum PersistedEntry {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct PersistedSessions {
-    revision: u64,
+    // Only used to match old sessions.state.json files on import.
+    #[serde(rename = "revision", skip_serializing)]
+    legacy_revision: Option<u64>,
     entries: Vec<PersistedEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recent: Vec<u64>,
@@ -191,7 +193,7 @@ struct PersistedSessions {
 /// Persisted session tree state loaded from `config/sessions.json`.
 #[derive(Default)]
 pub struct LoadedSessions {
-    pub revision: u64,
+    pub fingerprint: Option<u64>,
     pub entries: Vec<SessionEntry>,
     pub recent: Vec<u64>,
 }
@@ -260,7 +262,6 @@ pub struct SessionTree {
 pub struct ProfileWrite {
     _lock: ProfileLock,
     path: std::path::PathBuf,
-    revision: u64,
 }
 
 struct ProfileLock(std::fs::File);
@@ -295,12 +296,20 @@ fn lock_profiles(path: &Path) -> std::io::Result<ProfileLock> {
     Ok(ProfileLock(file))
 }
 
+// In-memory change detection only. Never written to the profile.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hash = DefaultHasher::new();
+    hash.write(bytes);
+    hash.finish()
+}
+
 impl ProfileWrite {
-    /// 仅在后台调用，短暂等待同一配置的元数据写入。版本冲突直接返回。
-    pub fn begin(path: &Path, revision: u64) -> std::io::Result<Self> {
+    /// 仅在后台调用，短暂等待同一配置的元数据写入。文件内容冲突直接返回。
+    pub fn begin(path: &Path, expected: Option<u64>) -> std::io::Result<Self> {
         let start = std::time::Instant::now();
         loop {
-            match Self::at(path, revision) {
+            match Self::at(path, expected) {
                 Ok(guard) => return Ok(guard),
                 Err(error)
                     if error.kind() == std::io::ErrorKind::WouldBlock
@@ -313,14 +322,14 @@ impl ProfileWrite {
         }
     }
 
-    fn at(path: &Path, revision: u64) -> std::io::Result<Self> {
+    fn at(path: &Path, expected: Option<u64>) -> std::io::Result<Self> {
         let lock = lock_profiles(path)?;
-        let previous: PersistedSessions = match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PersistedSessions::default(),
+        let current = match std::fs::read(path) {
+            Ok(bytes) => Some(fingerprint(&bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        if previous.revision != revision {
+        if current != expected {
             return Err(std::io::Error::other(
                 "会话已被其他实例修改，请重新加载后再试",
             ));
@@ -328,25 +337,19 @@ impl ProfileWrite {
         Ok(Self {
             _lock: lock,
             path: path.to_owned(),
-            revision,
         })
     }
 
-    pub fn commit(&mut self, entries: &[SessionEntry], recent: &[u64]) -> std::io::Result<u64> {
-        let revision = self
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| std::io::Error::other("session revision overflow"))?;
+    pub fn commit(self, entries: &[SessionEntry], recent: &[u64]) -> std::io::Result<u64> {
         let stored = PersistedSessions {
-            revision,
+            legacy_revision: None,
             entries: entries.iter().map(PersistedEntry::from).collect(),
             recent: recent.to_vec(),
         };
         let mut bytes = serde_json::to_vec_pretty(&stored)?;
         bytes.push(b'\n');
         foundation::atomic_file::write(&self.path, &bytes)?;
-        self.revision = revision;
-        Ok(revision)
+        Ok(fingerprint(&bytes))
     }
 }
 
@@ -440,6 +443,7 @@ impl SessionTree {
     /// 在配置锁内先确定绑定密文的 ID，验证和加密成功后才修改树。
     pub fn save_record(
         &mut self,
+        profile: &Path,
         mut record: SessionRecord,
         target: SaveTarget<'_>,
         change: PasswordChange,
@@ -489,11 +493,14 @@ impl SessionTree {
             }
             PasswordChange::Clear => record.password = None,
             PasswordChange::Set(secret) => {
-                self.encrypt_at(&mut record, secret.expose(), &vault::key_path()?)?
+                self.encrypt_at(&mut record, secret.expose(), &vault::key_path(profile))?
             }
-            PasswordChange::Repair(secret) => {
-                self.repair_at(existing, &mut record, secret.expose(), &vault::key_path()?)?
-            }
+            PasswordChange::Repair(secret) => self.repair_at(
+                existing,
+                &mut record,
+                secret.expose(),
+                &vault::key_path(profile),
+            )?,
         }
         if let SaveTarget::New(path) = target {
             let children = Self::children_mut(&mut self.entries, path)
@@ -553,11 +560,13 @@ impl SessionTree {
         match serde_json::from_str::<PersistedSessions>(&text) {
             Ok(stored) => {
                 let mut loaded = LoadedSessions {
-                    revision: stored.revision,
+                    fingerprint: Some(fingerprint(text.as_bytes())),
                     entries: stored.entries.into_iter().map(Into::into).collect(),
                     recent: stored.recent,
                 };
-                crate::state::restore(path, &mut loaded);
+                if let Some(legacy) = stored.legacy_revision {
+                    crate::state::restore_legacy(path, legacy, &mut loaded);
+                }
                 loaded
             }
             Err(error) => {
@@ -565,6 +574,22 @@ impl SessionTree {
                 LoadedSessions::default()
             }
         }
+    }
+
+    /// 仅在应用加载自己的配置时尝试导入，普通文件读取不触碰系统用户目录。
+    pub fn import_legacy_key(&self, profile: &Path) -> anyhow::Result<()> {
+        if !self.records().any(|r| r.password.is_some()) {
+            return Ok(());
+        }
+        if let Some(base) = dirs::data_local_dir() {
+            let app = if cfg!(debug_assertions) {
+                "alacrterm-dev-keys"
+            } else {
+                "alacrterm-keys"
+            };
+            vault::import_key(profile, self.entries(), &base.join(app).join("vault.key"))?;
+        }
+        Ok(())
     }
 
     fn max_id(entries: &[SessionEntry]) -> u64 {
@@ -580,7 +605,7 @@ impl SessionTree {
 
     pub fn persist_to_path(
         path: &Path,
-        expected: u64,
+        expected: Option<u64>,
         entries: &[SessionEntry],
         recent: &[u64],
     ) -> std::io::Result<u64> {
@@ -686,9 +711,51 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_profiles_move_with_their_sibling_key() {
+        use super::{LoginPassword, PasswordChange, SessionTarget};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("sessions.json");
+        let mut tree = SessionTree::new(vec![]);
+        let write = super::ProfileWrite::begin(&profile, None).unwrap();
+        tree.save_record(
+            &profile,
+            ssh(),
+            SaveTarget::New(&[]),
+            PasswordChange::Set("test password".into()),
+        )
+        .unwrap();
+        write.commit(tree.entries(), &[1]).unwrap();
+        let key = dir.path().join("vault.key");
+        assert_eq!(std::fs::metadata(&key).unwrap().len(), 32);
+        let other = tempfile::tempdir().unwrap();
+        let moved = other.path().join("sessions.json");
+        std::fs::copy(&profile, &moved).unwrap();
+        let loaded = SessionTree::load_from_path(&moved);
+        let other_tree = SessionTree::new(loaded.entries);
+        let r = other_tree.record_by_id(1).unwrap();
+        assert!(r.request(&moved).is_err());
+        let wrong = dir.path().join("wrong.key");
+        crate::vault::cipher(&wrong, true).unwrap();
+        crate::vault::import_key(&moved, other_tree.entries(), &wrong).unwrap();
+        assert!(!other.path().join("vault.key").exists());
+        crate::vault::import_key(&moved, other_tree.entries(), &key).unwrap();
+        crate::vault::import_key(&moved, other_tree.entries(), &wrong).unwrap();
+        let SessionTarget::Ssh {
+            password: LoginPassword::Saved(secret),
+            ..
+        } = r.request(&moved).unwrap().target
+        else {
+            panic!("missing saved password")
+        };
+        assert_eq!(secret.expose(), "test password");
+        assert!(key.exists());
+    }
+
+    #[test]
     fn edits_preserve_credentials_only_for_the_same_target() {
         use super::PasswordChange::*;
         let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("sessions.json");
         let mut record = ssh();
         let tree = SessionTree::new(vec![]);
         tree.encrypt_at(&mut record, "saved", &dir.path().join("vault.key"))
@@ -697,7 +764,7 @@ mod tests {
         let mut edit = record.clone();
         edit.name = "new name".into();
         edit.password = None;
-        tree.save_record(edit.clone(), SaveTarget::Edit(&record), Keep)
+        tree.save_record(&profile, edit.clone(), SaveTarget::Edit(&record), Keep)
             .unwrap();
         assert!(
             tree.record_by_id(record.id)
@@ -707,13 +774,13 @@ mod tests {
         let mut conflicting = edit.clone();
         conflicting.name = "another name".into();
         assert!(
-            tree.save_record(conflicting, SaveTarget::Edit(&record), Keep)
+            tree.save_record(&profile, conflicting, SaveTarget::Edit(&record), Keep)
                 .is_err()
         );
         let record = tree.record_by_id(record.id).unwrap().clone();
         edit.user.push('x');
         assert!(
-            tree.save_record(edit.clone(), SaveTarget::Edit(&record), Keep)
+            tree.save_record(&profile, edit.clone(), SaveTarget::Edit(&record), Keep)
                 .is_err()
         );
         assert!(
@@ -721,11 +788,11 @@ mod tests {
                 .unwrap()
                 .same_connection(&record)
         );
-        tree.save_record(edit, SaveTarget::Edit(&record), Clear)
+        tree.save_record(&profile, edit, SaveTarget::Edit(&record), Clear)
             .unwrap();
         assert!(tree.record_by_id(record.id).unwrap().password.is_none());
         assert!(
-            tree.save_record(record.clone(), SaveTarget::Edit(&record), Keep)
+            tree.save_record(&profile, record.clone(), SaveTarget::Edit(&record), Keep)
                 .is_err()
         );
     }
@@ -733,15 +800,16 @@ mod tests {
     #[test]
     fn published_tree_merges_probe_results_by_id_and_endpoint() {
         use super::PasswordChange::Clear;
+        let profile = std::path::Path::new("sessions.json");
         let mut current = SessionTree::new(vec![]);
         assert!(current.add_folder("group".into(), &[]));
         assert!(
             current
-                .save_record(ssh(), SaveTarget::New(&[9]), Clear)
+                .save_record(profile, ssh(), SaveTarget::New(&[9]), Clear)
                 .is_err()
         );
         current
-            .save_record(ssh(), SaveTarget::New(&[0]), Clear)
+            .save_record(profile, ssh(), SaveTarget::New(&[0]), Clear)
             .unwrap();
         assert_eq!(current.path_by_id(2), Some(vec![0, 0]));
         let mut next = current.clone();
@@ -755,7 +823,7 @@ mod tests {
         let record = next.record_by_id(2).unwrap().clone();
         let mut edit = record.clone();
         edit.port += 1;
-        next.save_record(edit, SaveTarget::Edit(&record), Clear)
+        next.save_record(profile, edit, SaveTarget::Edit(&record), Clear)
             .unwrap();
         next.merge_systems(&current);
         assert!(next.record_by_id(2).unwrap().system.is_none());
@@ -764,7 +832,7 @@ mod tests {
     #[test]
     fn encrypted_profile_reopens_and_binds_password_to_target() {
         let dir = tempfile::tempdir().unwrap();
-        let key = dir.path().join("security/vault.key");
+        let key = dir.path().join("vault.key");
         let path = dir.path().join("sessions.json");
         let tree = SessionTree::new(vec![]);
         let mut record = ssh();
@@ -774,7 +842,7 @@ mod tests {
         tree.encrypt_at(&mut record, password, &key).unwrap();
         assert_ne!(first, serde_json::to_string(&record.password).unwrap());
         let entries = [SessionEntry::Session(record)];
-        SessionTree::persist_to_path(&path, 0, &entries, &[]).unwrap();
+        SessionTree::persist_to_path(&path, None, &entries, &[]).unwrap();
         let json = std::fs::read_to_string(&path).unwrap();
         let stored: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(stored["entries"][0]["password"].is_string());
@@ -916,21 +984,21 @@ mod tests {
             SessionTree::persist_to_path(&path, rev, &[SessionEntry::Session(record.clone())], &[])
         };
         let load = || SessionTree::new(SessionTree::load_from_path(&path).entries);
-        let rev = save(0, &record).unwrap();
+        let rev = save(None, &record).unwrap();
         load().encrypt_at(&mut record, "replacement", &key).unwrap();
-        assert!(save(0, &record).is_err());
+        assert!(save(None, &record).is_err());
         let cipher = crate::vault::cipher(&key, false).unwrap();
         assert_eq!(
             &**load().record_by_id(7).unwrap().decrypt(&cipher).unwrap(),
             b"original"
         );
-        let rev = save(rev, &record).unwrap();
+        let rev = save(Some(rev), &record).unwrap();
         assert_eq!(
             &**load().record_by_id(7).unwrap().decrypt(&cipher).unwrap(),
             b"replacement"
         );
         record.password = None;
-        save(rev, &record).unwrap();
+        save(Some(rev), &record).unwrap();
         assert!(load().record_by_id(7).unwrap().password.is_none());
         assert!(
             !std::fs::read_to_string(path)
@@ -956,14 +1024,14 @@ mod tests {
     fn competing_process_cannot_block_or_overwrite_a_profile_edit() {
         const KEY: &str = "ALACRTERM_TEST_COMPETING_PROFILE";
         if let Some(path) = std::env::var_os(KEY) {
-            let err =
-                SessionTree::persist_to_path(std::path::Path::new(&path), 0, &[], &[]).unwrap_err();
+            let err = SessionTree::persist_to_path(std::path::Path::new(&path), None, &[], &[])
+                .unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
             return;
         }
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("sessions.json");
-        let mut guard = super::ProfileWrite::at(&path, 0).unwrap();
+        let guard = super::ProfileWrite::at(&path, None).unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -986,9 +1054,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(!path.exists());
-        assert_eq!(guard.commit(&[], &[]).unwrap(), 1);
-        drop(guard);
-        assert!(SessionTree::persist_to_path(&path, 0, &[], &[]).is_err());
+        guard.commit(&[], &[]).unwrap();
+        assert!(SessionTree::persist_to_path(&path, None, &[], &[]).is_err());
     }
 
     #[test]
@@ -1116,7 +1183,7 @@ mod tests {
         assert_eq!(
             tree.record_by_id(5)
                 .unwrap()
-                .request()
+                .request(std::path::Path::new("sessions.json"))
                 .unwrap()
                 .system
                 .as_deref(),
@@ -1131,11 +1198,12 @@ mod tests {
         assert!(legacy.recent.is_empty());
 
         let stored = super::PersistedSessions {
-            revision: 1,
+            legacy_revision: Some(1),
             entries: Vec::new(),
             recent: vec![5, 2],
         };
         let json = serde_json::to_string(&stored).unwrap();
+        assert!(!json.contains("revision"));
         let restored: super::PersistedSessions = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.recent, vec![5, 2]);
     }

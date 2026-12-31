@@ -1,33 +1,20 @@
-//! Frequently changing metadata. Profile commits invalidate older snapshots.
+//! Merge concurrent system probes and read legacy metadata until the next profile save.
 use crate::session::{LoadedSessions, SessionEntry};
-use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io, path::Path};
+use serde::Deserialize;
+use std::{collections::BTreeMap, path::Path};
 
-#[derive(Serialize, Deserialize)]
-struct State {
+#[derive(Deserialize)]
+struct LegacyState {
     revision: u64,
     recent: Vec<u64>,
     systems: BTreeMap<u64, Endpoint>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Endpoint {
     host: String,
     port: u16,
     system: String,
-}
-
-#[cfg(test)]
-fn save(path: &Path, revision: u64, entries: &[SessionEntry], recent: &[u64]) -> io::Result<()> {
-    snapshot(revision, entries, recent).save(path)
-}
-
-fn snapshot(revision: u64, entries: &[SessionEntry], recent: &[u64]) -> State {
-    State {
-        revision,
-        recent: recent.to_vec(),
-        systems: systems(entries),
-    }
 }
 
 fn systems(entries: &[SessionEntry]) -> BTreeMap<u64, Endpoint> {
@@ -44,16 +31,6 @@ fn systems(entries: &[SessionEntry]) -> BTreeMap<u64, Endpoint> {
             ))
         })
         .collect()
-}
-
-impl State {
-    fn save(&self, path: &Path) -> io::Result<()> {
-        let _guard = crate::session::ProfileWrite::begin(path, self.revision)?;
-        foundation::atomic_file::write(
-            &path.with_extension("state.json"),
-            &serde_json::to_vec(self)?,
-        )
-    }
 }
 
 pub(crate) fn merge_systems(entries: &mut [SessionEntry], current: &[SessionEntry]) {
@@ -76,84 +53,22 @@ fn apply_systems(entries: &mut [SessionEntry], systems: &BTreeMap<u64, Endpoint>
     }
 }
 
-pub(crate) fn restore(path: &Path, loaded: &mut LoadedSessions) {
+pub(crate) fn restore_legacy(path: &Path, legacy: u64, loaded: &mut LoadedSessions) {
     if let Ok(bytes) = std::fs::read(path.with_extension("state.json"))
-        && let Ok(state) = serde_json::from_slice::<State>(&bytes)
-        && state.revision == loaded.revision
+        && let Ok(state) = serde_json::from_slice::<LegacyState>(&bytes)
+        && state.revision == legacy
     {
         loaded.recent = state.recent;
         apply_systems(&mut loaded.entries, &state.systems);
     }
 }
 
-/// A single writer and one replaceable pending snapshot. No secrets cross threads.
-#[derive(Default)]
-pub struct StateWriter {
-    pending: std::sync::Arc<std::sync::Mutex<Option<State>>>,
-    worker: Option<(std::sync::mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>,
-}
-
-impl StateWriter {
-    pub fn enqueue(
-        &mut self,
-        path: &Path,
-        revision: u64,
-        entries: &[SessionEntry],
-        recent: &[u64],
-    ) {
-        self.enqueue_at(path.to_owned(), snapshot(revision, entries, recent));
-    }
-
-    fn enqueue_at(&mut self, path: std::path::PathBuf, state: State) {
-        *self.pending.lock().unwrap() = Some(state);
-        let (notify, _) = self.worker.get_or_insert_with(|| {
-            let pending = self.pending.clone();
-            let (notify, wake) = std::sync::mpsc::sync_channel(1);
-            let task = std::thread::spawn(move || {
-                while wake.recv().is_ok() {
-                    let state = pending.lock().unwrap().take();
-                    if let Some(state) = state
-                        && let Err(error) = state.save(&path)
-                    {
-                        eprintln!("[sessions] 保存会话状态失败：{error}");
-                    }
-                }
-            });
-            (notify, task)
-        });
-        // A full wake channel already guarantees the latest snapshot will be taken.
-        let _ = notify.try_send(());
-    }
-}
-impl Drop for StateWriter {
-    fn drop(&mut self) {
-        if let Some((notify, task)) = self.worker.take() {
-            drop(notify);
-            let _ = task.join();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::session::{SessionRecord, SessionTree};
+    use crate::session::SessionTree;
 
     #[test]
-    fn shutdown_drains_the_latest_coalesced_snapshot() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.json");
-        let revision = SessionTree::persist_to_path(&path, 0, &[], &[]).unwrap();
-        let mut writer = StateWriter::default();
-        for id in 1..=100 {
-            writer.enqueue_at(path.clone(), snapshot(revision, &[], &[id]));
-        }
-        drop(writer);
-        assert_eq!(SessionTree::load_from_path(&path).recent, [100]);
-    }
-
-    #[test]
-    fn concurrent_writers_reject_stale_profiles_and_metadata() {
+    fn concurrent_writers_reject_stale_profiles() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.json");
         let barrier = std::sync::Barrier::new(2);
@@ -163,7 +78,7 @@ mod tests {
                 let barrier = &barrier;
                 scope.spawn(move || {
                     barrier.wait();
-                    SessionTree::persist_to_path(path, 0, &[], &[id])
+                    SessionTree::persist_to_path(path, None, &[], &[id])
                 })
             });
             assert_eq!(
@@ -174,46 +89,36 @@ mod tests {
                 1
             );
         });
-        save(&path, 1, &[], &[9]).unwrap();
-        assert!(save(&path, 0, &[], &[7]).is_err());
-        let loaded = SessionTree::load_from_path(&path);
-        assert_eq!(loaded.recent, [9]);
+        assert!(SessionTree::persist_to_path(&path, None, &[], &[7]).is_err());
     }
 
     #[test]
-    fn metadata_survives_restart_without_rewriting_profiles_or_copying_credentials() {
+    fn stale_snapshot_cannot_overwrite_an_external_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        SessionTree::persist_to_path(&path, None, &[], &[]).unwrap();
+        let snapshot = SessionTree::load_from_path(&path);
+        let edited = br#"{"entries":[{"type":"folder","id":1,"name":"new","children":[]}]}"#;
+        std::fs::write(&path, edited).unwrap();
+        assert!(SessionTree::persist_to_path(&path, snapshot.fingerprint, &[], &[]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), edited);
+    }
+
+    #[test]
+    fn legacy_metadata_is_folded_into_the_next_save() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.json");
         let load = || SessionTree::load_from_path(&path);
-        let mut record = SessionRecord {
-            id: 1,
-            name: "server".into(),
-            host: "host".into(),
-            port: 22,
-            user: "me".into(),
-            password: None,
-            key_file: None,
-            system: None,
-        };
-        let rev =
-            SessionTree::persist_to_path(&path, 0, &[SessionEntry::Session(record.clone())], &[])
-                .unwrap();
-        let original = std::fs::read(&path).unwrap();
-        record
-            .seal(
-                &crate::vault::cipher(&dir.path().join("vault.key"), true).unwrap(),
-                "never-store",
-            )
-            .unwrap();
-        record.system = Some("ubuntu".into());
-        save(&path, rev, &[SessionEntry::Session(record.clone())], &[1]).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let original = serde_json::json!({"revision":1,"entries":[{"type":"session","id":1,"name":"server","host":"host","port":22,"user":"me"}]});
+        std::fs::write(&path, original.to_string()).unwrap();
         let state = path.with_extension("state.json");
-        assert!(
-            !std::fs::read_to_string(&state)
-                .unwrap()
-                .contains("\"password\"")
-        );
+        let old=br#"{"revision":1,"recent":[1],"systems":{"1":{"host":"host","port":22,"system":"ubuntu"}}}"#;
+        std::fs::write(&state, old).unwrap();
+        let loaded = load();
+        SessionTree::persist_to_path(&path, loaded.fingerprint, &loaded.entries, &loaded.recent)
+            .unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("revision"));
+        std::fs::write(&state, br#"{"revision":1,"recent":[],"systems":{}}"#).unwrap();
         let loaded = load();
         assert_eq!(loaded.recent, [1]);
         assert_eq!(
@@ -224,18 +129,5 @@ mod tests {
                 .as_deref(),
             Some("ubuntu")
         );
-        record.host = "other".into();
-        save(&path, rev, &[SessionEntry::Session(record)], &[1]).unwrap();
-        assert!(
-            SessionTree::new(load().entries)
-                .record_by_id(1)
-                .unwrap()
-                .system
-                .is_none()
-        );
-        SessionTree::persist_to_path(&path, rev, &[], &[]).unwrap();
-        assert!(load().recent.is_empty());
-        std::fs::write(state, b"broken").unwrap();
-        assert!(load().recent.is_empty());
     }
 }

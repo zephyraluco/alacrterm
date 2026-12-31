@@ -95,9 +95,11 @@ fn application(c: &mut Criterion) {
             })
         })
         .collect();
-    let mut revision = 0;
-    let mut persist =
-        || revision = SessionTree::persist_to_path(&path, revision, &entries, &[1]).unwrap();
+    let mut fingerprint = None;
+    let mut persist = || {
+        fingerprint =
+            Some(SessionTree::persist_to_path(&path, fingerprint, &entries, &[1]).unwrap())
+    };
     persist();
     c.bench_function("save_sessions/1000", |b| b.iter(&mut persist));
 }
